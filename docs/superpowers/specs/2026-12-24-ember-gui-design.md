@@ -1,6 +1,6 @@
 # ember GUI: design
 
-Date: 2026-12-24. Status: draft, waiting for the owner's approval.
+Date: 2026-12-24. Status: second draft after the owner narrowed the scope; waiting for his approval.
 
 ## Intent and why
 
@@ -27,7 +27,7 @@ budget visible and make the measured trade-off (speed against context) a one-cli
 
 ## Non-goals (this version)
 
-- A full chat client (history, personas, prompt library). See "Chat" under open decisions.
+- Chat of any kind, and starting other programs (opencode, a browser).
 - Several models at once, remote access, multi-GPU.
 - An installer, auto-update of ember itself, code signing.
 
@@ -86,148 +86,126 @@ fit" file and why profiles show spare memory.
 
 ## What the owner sees
 
-One window, about 1000 x 680, dark or light following Windows. A sidebar on the left, the page on the
-right, and a memory strip that is always visible at the bottom. Example with the measured `IQ3_S` figures
-and 0.9 GB held by other programs:
+Scope set by the owner on 2026-12-24: **the window downloads models and starts them. Nothing else.** He
+uses the running model from opencode or any other client himself. So there is no chat, no button that
+opens other programs, and measuring, engine updates and settings are kept out of the way.
+
+One window, about 900 x 620, dark or light following Windows. Two pages, Models and Download, and a
+memory strip that is always visible at the bottom. Example with the measured `IQ3_S` figures and 0.9 GB
+held by other programs:
 
 ```
-+-----------+----------------------------------------------------------+
-| ember     |  Run                                                     |
-|           |  Model [ Muse-Glimmer 1.5 30B · IQ3_S            v ]     |
-| > Run     |                                                          |
-|   Models  |  +---------------------+  +---------------------+        |
-|   Download|  | FASTEST          (*)|  | MOST CONTEXT     ( )|        |
-|   Engine  |  | 40 tok/s            |  | 21 tok/s            |        |
-|   Settings|  | 65k context         |  | 131k context        |        |
-|           |  | drafter on          |  | no drafter          |        |
-|           |  | leaves 0.7 GB free  |  | leaves 1.9 GB free  |        |
-|           |  +---------------------+  +---------------------+        |
-|           |                                                          |
-|           |  [        Start        ]      measured on build b13681   |
-|-----------+----------------------------------------------------------|
-| GPU 16 GB [other 0.9][model 11.7][context 0.6][drafter 1.9][work 0.2][free 0.7] |
-+-----------+----------------------------------------------------------+
++------------------------------------------------------------------------+
+| ember      [ Models ]  [ Download ]              engine b13681  [gear] |
+|------------------------------------------------------------------------|
+| Muse-Glimmer 1.5 30B · IQ3_S     12.5 GB   images · drafter            |
+|   (*) Fastest       40 tok/s · 65k context · drafter   leaves 0.7 GB   |
+|   ( ) Most context  21 tok/s · 131k context            leaves 1.9 GB   |
+|   [   Start   ]                                                 [...]  |
+|------------------------------------------------------------------------|
+| gemma-3-4b-it · Q4_K_M           2.5 GB    images     not measured     |
+|   [   Start   ]                                                 [...]  |
+|------------------------------------------------------------------------|
+| [ Add a file from disk ]                                               |
+|------------------------------------------------------------------------|
+| GPU 16 GB [other 0.9][model 11.7][context 0.6][drafter 1.9][free 0.7]  |
++------------------------------------------------------------------------+
 ```
 
-The same page when other programs hold 2.3 GB, so the drafter no longer fits:
+When other programs hold too much for the drafter, the choices change instead of greying out, and one
+line says what is being missed:
 
 ```
-|  +---------------------+  +---------------------+                    |
-|  | FASTEST          (*)|  | MOST CONTEXT     ( )|                    |
-|  | 21 tok/s            |  | 21 tok/s            |                    |
-|  | 65k context         |  | 131k context        |                    |
-|  | no drafter          |  | no drafter          |                    |
-|  +---------------------+  +---------------------+                    |
-|  Free 1.2 GB of GPU memory to get 40 tok/s instead of 21.            |
-|  Holding it now: chrome 1.1 GB · discord 0.4 GB · steam 0.3 GB       |
+|   (*) Fastest       21 tok/s · 65k context             leaves 1.1 GB   |
+|   ( ) Most context  21 tok/s · 131k context            leaves 0.2 GB   |
+|   Free 1.2 GB of GPU memory to get 40 tok/s instead of 21.             |
+|   Holding it now: chrome 1.1 GB · discord 0.4 GB · steam 0.3 GB        |
 ```
 
-While a model runs, the Run page becomes:
+The running model's row:
 
 ```
-|  Running  Muse-Glimmer 1.5 30B · IQ3_S      up 12 min                |
-|  40.3 tok/s (last answer)     context 3,120 of 65,536 used  [=     ] |
-|  http://127.0.0.1:9931/v1  [copy]                                    |
-|  [  Stop  ]   [ Open chat ]   [ Use in opencode ]   [ Log ]          |
+| Muse-Glimmer 1.5 30B · IQ3_S     RUNNING · 40.3 tok/s · up 12 min      |
+|   context 3,120 of 65,536 used   http://127.0.0.1:9931/v1  [copy]      |
+|   [   Stop   ]     [ Set up opencode ]                                 |
 ```
-
-### Run (the home page)
-
-- A model picker and two cards, **computed from what fits right now**, never greyed out: "Fastest" and
-  "Most context". Each shows speed, context, whether the drafter is used, and the memory it leaves free.
-  When both are the same result, one card is shown. The cards are recomputed whenever the memory held by
-  other programs changes (checked every few seconds while the window is visible and no model runs).
-- **The locked gain.** When a faster measured result exists but does not fit now, a line says what
-  freeing memory would buy ("Free 1.2 GB to get 40 tok/s instead of 21") and lists the programs holding
-  GPU memory, largest first. The list comes from Windows' per-process GPU counters; if they cannot be
-  read, the line shows the amount only.
-- The owner's last choice of card per model is remembered. "Custom" (context, cache precision, drafter,
-  image input) stays available for the rare manual case.
-- A model that was never measured shows one card, "Safe defaults", and a button to measure it.
-- Start shows the load in steps (engine, model, ready) and then the running view. Stop is always one click
-  and reports the memory given back.
-- While running: speed of the last answer and context used (read from the engine every second while
-  visible), the local address with a copy button, Open chat (the engine's own chat page in the browser),
-  Use in opencode, and Log (a drawer with the engine log, live).
-- If the engine dies, the page says so with the last log lines and offers "Start again" and, when the
-  drafter was on, "Start without the drafter" (llama.cpp has open crash reports for this drafter on
-  Windows).
-- **Use in opencode** writes the asking agent as today, says what it did, and offers "Open opencode in a
-  folder" with a folder picker.
-
-### The memory strip
-
-- Always visible. Segments: other programs, model, context cache, drafter, image projector (when on the
-  GPU), working buffers, free. A mark shows the safety margin. Before Start it previews the selected
-  card from what was measured; after Start it shows real use.
-- The split comes from the engine's own memory report at load, saved with every measured run. What the
-  report does not account for (the measured total minus the report) is the "working buffers" segment.
-- Before Start, a choice that does not fit is described truthfully: the engine moves layers to the CPU,
-  so the message is "will run slower, part on the CPU", not "will overflow".
-- While running, if shared GPU memory used by the engine **grows after loading** (another program took
-  memory), the strip turns red and a banner offers "Restart with a smaller profile" and "Stop".
 
 ### Models
 
-- One row per registered model: name, size, what it has (images, drafter), headline measured numbers,
-  the build it was measured on. Actions: Start, Measure, Remove (unregisters; offers to delete the file
-  only when ember downloaded it).
-- "Add a file" opens the Windows file dialog; dropping a `.gguf` on the window does the same. The
-  projector and drafter in the same folder are picked up, and shown so the owner can correct them.
-- **Measure** opens a live view: the list of runs with the current one in progress, each result landing
-  in a table (settings, tok/s, GPU memory, note), time left, and Cancel.
-- Cancel stops the engine at once. The run in progress is dropped, not recorded as a failure, and a
-  cancelled measurement never replaces an earlier complete one.
-- Results are kept per engine build, so going back to an older build brings its numbers back.
+- One row per model: name, size, what it has (images, drafter), and its Start button.
+- A measured model shows two choices **computed from what fits right now**, never greyed out: "Fastest"
+  and "Most context", each with speed, context, whether the drafter is used, and the memory it leaves
+  free. When both are the same result, one line is shown. They are recomputed when the memory held by
+  other programs changes (checked every few seconds while the window is visible and no model runs). The
+  last choice per model is remembered.
+- **The locked gain.** When a faster measured result exists but does not fit now, a line says what
+  freeing memory would buy and lists the programs holding GPU memory, largest first (from Windows'
+  per-process GPU counters; the amount only if they cannot be read).
+- **Measuring is part of Start, not a page.** The first Start of a model asks once: "Measure first
+  (about 8 minutes, recommended)" or "Start now with safe defaults". Measuring shows the runs as they
+  finish (settings, tok/s, GPU memory) with the time left and Cancel, then starts the model. Cancel stops
+  the engine at once; a cancelled measurement never replaces an earlier complete one. "Measure again"
+  is in the row's [...] menu, next to Remove.
+- Start shows the load in steps (engine, model, ready). Stop is always one click and reports the memory
+  given back. Only one model runs at a time: Start on another row offers "Stop X and start Y".
+- The running row shows speed of the last answer, context used, the local address with a copy button,
+  and **Set up opencode**: it writes the asking agent into opencode's config and says what it did. It
+  does not start opencode.
+- If the engine dies, the row says so with the last log lines and offers "Start again" and, when the
+  drafter was on, "Start without the drafter".
+- "Add a file from disk" opens the Windows file dialog; dropping a `.gguf` on the window does the same.
+  The projector and drafter in the same folder are picked up, and shown so the owner can correct them.
+- Remove unregisters a model and offers to delete the file only when ember downloaded it.
 
 ### Download
 
 - A search box, an "Uncensored only" switch, sort by trending or downloads. Results show repository,
   downloads, last update, and whether it takes images.
-- Opening a repository lists its files with a fit bar per file, labelled as an estimate (file size plus
-  allowances; only a measurement is exact), and marks one "Best fit for your card": the largest file
-  expected to fit together with its drafter and the safety margin, else the largest that fits alone.
-  "Your card" here means the card minus what other programs typically hold: the median ember has seen
-  at its own starts, or 2 GB before there is any history.
-- Download shows speed and time left in a strip that stays visible on every page; it can be cancelled and
+- Opening a repository lists its files with a fit bar per file, labelled as an estimate, and marks one
+  "Best fit for your card": the largest file expected to fit together with its drafter and the safety
+  margin, else the largest that fits alone. "Your card" means the card minus what other programs
+  typically hold: the median ember has seen at its own starts, or 2 GB before there is any history.
+- Download shows speed and time left in a strip that stays visible on both pages; it can be cancelled and
   resumes where it stopped. Projector and drafter are ticked by default when the repository has them.
-- When it finishes: "Measure now" and "Start".
+- When it finishes the model is in Models, ready to Start.
 
-### Engine
+### The memory strip
 
-- The active build and its date. On opening the page ember checks for a newer build in the background
-  and shows "b13702 is available (3 hours old)" with "Install and switch".
-- Installed builds with Use and Remove. After a switch, the cards say "not measured on this build" and
-  offer to measure.
-- **Overflow protection card.** Explains the NVIDIA "Prefer No Sysmem Fallback" setting in three steps,
-  with the path of the active `llama-server.exe` and a copy button, and reappears after each new build
-  (each build is a new program for that setting).
-- A custom llama.cpp build is added from the command line only.
+- Always visible. Segments: other programs, model, context cache, drafter, image projector (when on the
+  GPU), working buffers, free. A mark shows the safety margin. Before Start it previews the selected
+  choice from what was measured; after Start it shows real use.
+- The split comes from the engine's own memory report at load, saved with every measured run. What the
+  report does not account for is the "working buffers" segment.
+- A choice that does not fit is described truthfully before Start: "will run slower, part on the CPU".
+- While running, if shared GPU memory used by the engine grows after loading, the strip turns red and a
+  banner offers "Restart with a smaller choice" and "Stop".
 
-### Settings
+### Engine and settings (out of the way)
 
-- Safety margin, smallest context, port, what closing the window does, where ember keeps its files
-  (with "Open folder").
+- The engine is fetched on the first Start, with a progress bar. The top bar shows the active build.
+  When a newer one exists it shows "b13702 available" as a button: one click installs and switches, and
+  the models then say "not measured on this build". Going back to a previous build is in the gear menu.
+  Measured results are kept per build.
+- The gear opens one small dialog: safety margin, smallest context, port, what closing the window does,
+  "Open ember's folder", previous engine builds, and the three-step note on NVIDIA's "Prefer No Sysmem
+  Fallback" setting with the engine's path to copy.
 
 ### Rules
 
-- Nothing starts with Windows. No background service.
-- One ember window at a time; starting it again brings the first to the front.
+- Nothing starts with Windows. No background service. One ember window at a time.
 - **The window holds no GPU memory.** It is drawn on the CPU (Rune's CPU renderer, no Direct3D device),
   and redraws only when a shown value changes.
 - **Closing the window.** With a model running it asks once: "Stop the model and quit" (default) or "Keep
   it running"; kept running means a tray icon with Show and Stop, and the tray icon exists only then.
   With a measurement running it asks "Stop measuring and quit" or "Stay". With a download running it
   asks "Quit (the download resumes next time)" or "Stay".
-- **One GPU job at a time.** Measuring needs the card to itself: while a measurement runs, Start is
-  disabled and says why; pressing Measure while a model runs offers "Stop the model and measure".
-  Downloads and engine installs run alongside anything.
+- **One GPU job at a time.** Measuring needs the card to itself. Downloads and engine installs run
+  alongside anything.
 - The window never blocks: measuring, downloading and installing run in the background with progress
   and Cancel.
-- No console window ever flashes: every helper program ember runs (nvidia-smi, the engine, opencode's
-  version check) is started hidden.
-- First run with nothing set up: a single page, "Add a model file you already have" (drop target and
-  button) or "Find one to download". The engine is fetched on first Start, with a progress bar.
+- No console window ever flashes: every helper program ember runs is started hidden.
+- First run with nothing set up: the Models page shows "Add a model file you already have" (drop target
+  and button) and "Find one to download".
 
 ## Shape of the code (decided here, details left to the builder)
 
@@ -258,32 +236,30 @@ While a model runs, the Run page becomes:
   is started from Explorer, while it still behaves normally in a terminal. On an older Windows 11 a
   console would appear on double-click; ember hides it at once there. With no arguments it opens the
   window; with arguments it is the command line of 0.1.
-- **First delivery is a real slice that is also the Windows check**: the window, the Run page with Add
-  file, Start and Stop on the owner's existing model, the memory strip, the close question and the tray
-  icon. It exercises everything that cannot be tested from Linux (window, file dialog, drop, tray,
+- **First delivery is a real slice that is also the Windows check**: the window, the Models page with
+  Add file, Start and Stop on the owner's existing model, the memory strip, the close question and the
+  tray icon. It exercises everything that cannot be tested from Linux (window, file dialog, drop, tray,
   hidden helper programs, CPU drawing). The owner runs it and says what he sees before the rest is built.
-- Then: (2) Measure with live table and Cancel, cards and the locked gain; (3) Download; (4) Engine,
-  Settings, opencode folder picker. Screenshots of each stage rendered on Linux go to the owner with
-  each exe.
+- Then: (2) measuring inside Start, the two choices and the locked gain; (3) Download; (4) engine
+  update button, gear dialog, Set up opencode. Screenshots rendered on Linux go to the owner with each exe.
 
 ## Reviewed
 
-An independent review (Opus 5.6, 2026-12-24) read this design against the code and the Rune repository.
-Taken from it: cards computed from what fits now plus the locked-gain line; corrected mock-up numbers;
-one exe through the console allocation manifest; the first delivery as the Windows check; CPU drawing
-by default; rules for closing and for jobs that collide; results per build and safe cancel; the
-drafter-crash, opencode folder and overflow-protection additions; hidden helper programs; config
-merging. Cut on its advice: the speed-against-context chart, adding a build from a folder in the
-window, and the drawing setting. It confirmed the Rune pieces used here exist for Windows at the pinned
-revision (sidebar shell, table, progress, dialog, toast, tray, file dialog, file drop, single instance).
+An independent review (Opus 5.6, 2026-12-24) read the first draft against the code and the Rune
+repository. Taken from it: choices computed from what fits now plus the locked-gain line; corrected
+mock-up numbers; one exe through the console allocation manifest; the first delivery as the Windows
+check; CPU drawing by default; rules for closing and for jobs that collide; results per build and safe
+cancel; "Start without the drafter"; the overflow-protection note; hidden helper programs; config
+merging. It confirmed the Rune pieces used here exist for Windows at the pinned revision (table,
+progress, dialog, toast, tray, file dialog, file drop, single instance). The owner then narrowed the
+scope to download and start, which removed the sidebar, the separate Run, Engine and Settings pages,
+"Open chat" and the opencode folder picker.
 
-## Open decisions for the owner
+## Decisions the owner made
 
-a. **Chat.** Proposed: "Open chat" opens the engine's own chat page in the browser (streaming, image
-   upload, already there). A chat page inside the window is feasible with Rune's kit and would come
-   after the stages above.
-b. **opencode.** "Open opencode in a folder" starts the terminal version of opencode in a new terminal
-   window. If the owner uses opencode's desktop app instead, the button only writes the setup.
+- Framework: Rune (his proposal).
+- Scope: download and start only. No chat, in the window or planned. opencode is his to run; ember only
+  writes the setup on request.
 
 ## What cannot be checked from here
 
