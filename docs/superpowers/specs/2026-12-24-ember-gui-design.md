@@ -1,6 +1,7 @@
 # ember GUI: design
 
-Date: 2026-12-24. Status: second draft after the owner narrowed the scope; waiting for his approval.
+Date: 2026-12-24. Status: approved by the owner on 2026-12-24, with the window drawn on the GPU.
+Plan for the first delivery: `docs/superpowers/plans/2026-12-24-gui-first-delivery.md`.
 
 ## Intent and why
 
