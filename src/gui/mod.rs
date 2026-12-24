@@ -152,8 +152,6 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let spec = AppSpec::<AppState> {
         min_size: Some(MIN_SIZE),
         scenes: scenes::ALL,
-        fonts: rune_theme_opencode::FONTS,
-        families: rune_theme_opencode::FAMILIES,
         poll: if headless { None } else { Some(poll) },
         ..AppSpec::new("ember", SIZE, idle_state, view::root)
     };

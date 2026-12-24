@@ -10,6 +10,8 @@ use crate::paths::State;
 use crate::run::{Started, Stopped};
 use crate::server::{Live, SpeedMeter};
 use rune::TextEdit;
+use rune_kit::CopyButtonState;
+use rune_kit::shell::PaneState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -123,7 +125,7 @@ pub enum Phase {
     Done(String),
 }
 
-/// The one download, shown on both pages.
+/// The one download, shown in the sidebar.
 #[derive(Clone, Debug)]
 pub struct Transfer {
     pub what: Pending,
@@ -236,6 +238,12 @@ pub struct Ticks {
 
 pub struct AppState {
     pub page: Page,
+    /// The model whose page is shown. Read it through `selected`.
+    selected: Option<String>,
+    /// The sidebar's width, and whether it is open.
+    pub sidebar: PaneState,
+    /// The copy button beside the address, while it says "copied".
+    pub copy: CopyButtonState,
     /// The paste box.
     pub link: TextEdit,
     pub listing: Listing,
@@ -252,8 +260,6 @@ pub struct AppState {
     pub dialog: Option<Dialog>,
     /// One line about the last thing that happened.
     pub notice: Option<String>,
-    /// The model whose row menu is open.
-    pub menu: Option<String>,
     /// The window is hidden and a tray icon stands for it.
     pub in_tray: bool,
     /// The first snapshot has arrived.
@@ -278,6 +284,9 @@ impl AppState {
     pub fn new(jobs: JobSink) -> AppState {
         AppState {
             page: Page::Models,
+            selected: None,
+            sidebar: PaneState::new(256.0).range(216.0, 360.0),
+            copy: CopyButtonState::new(),
             link: TextEdit::new(""),
             listing: Listing::Empty,
             transfer: None,
@@ -290,13 +299,34 @@ impl AppState {
             run: Run::Idle,
             dialog: None,
             notice: None,
-            menu: None,
             in_tray: false,
             loaded: false,
             now_unix: 0,
             ticks: Ticks::default(),
             jobs,
             meter: SpeedMeter::default(),
+        }
+    }
+
+    /// The model whose page is shown.
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Shows a model's page.
+    pub fn select(&mut self, model: &str) {
+        self.selected = Some(model.to_string());
+        self.show_page(Page::Models);
+    }
+
+    /// With nothing selected, or a model that is gone: the running model, else the first one.
+    fn settle_selection(&mut self) {
+        let gone = self
+            .selected()
+            .is_none_or(|name| self.active_model() != Some(name) && !self.models.iter().any(|m| m.name == name));
+        if gone {
+            self.selected =
+                self.active_model().map(String::from).or_else(|| self.models.first().map(|m| m.name.clone()));
         }
     }
 
@@ -310,6 +340,39 @@ impl AppState {
             Run::Idle | Run::Failed { .. } => None,
             Run::Starting { model, .. } | Run::Running { model, .. } | Run::Stopping { model, .. } => Some(model),
         }
+    }
+
+    /// The slot, when it is about this model.
+    pub fn slot(&self, name: &str) -> Option<&Run> {
+        let owner = match &self.run {
+            Run::Idle => None,
+            Run::Starting { model, .. }
+            | Run::Running { model, .. }
+            | Run::Stopping { model, .. }
+            | Run::Failed { model, .. } => Some(model.as_str()),
+        };
+        (owner == Some(name)).then_some(&self.run)
+    }
+
+    /// A model that runs but is not registered (started from the command line, then removed):
+    /// it still gets a row and a page, so Stop is always there.
+    pub fn stray(&self) -> Option<ModelInfo> {
+        let name = self.active_model()?;
+        if self.models.iter().any(|m| m.name == name) {
+            return None;
+        }
+        Some(ModelInfo {
+            name: name.to_string(),
+            file: String::new(),
+            size_bytes: 0,
+            images: None,
+            drafter: None,
+            found_images: None,
+            found_drafter: None,
+            measured_tps: None,
+            missing: false,
+            downloaded: false,
+        })
     }
 
     /// The memory strip's blocks, or nothing when the card cannot be read.
@@ -330,31 +393,13 @@ impl AppState {
     /// Takes in a result from the core. `now` is when it arrived.
     pub fn apply(&mut self, msg: Msg, now: Instant) -> Next {
         match msg {
-            Msg::Snapshot(snap) => {
-                self.models = snap.models;
-                self.engine = snap.engine;
-                self.gpu = snap.gpu;
-                self.safety_mib = snap.safety_mib;
-                self.loaded = true;
-                match (&mut self.transfer, snap.pending) {
-                    (None, Some((what, arrived))) => {
-                        self.transfer = Some(Transfer::new(what, Phase::Stopped { error: None }, arrived));
-                    }
-                    // the last progress reports were skipped: the disk knows how much arrived
-                    (Some(transfer), Some((what, arrived)))
-                        if transfer.what == what && matches!(transfer.phase, Phase::Stopped { .. }) =>
-                    {
-                        transfer.done = arrived;
-                    }
-                    (Some(_), _) | (None, None) => {}
-                }
-                if let Some(state) = snap.running
-                    && matches!(self.run, Run::Idle | Run::Failed { .. })
-                {
-                    self.show_running(state, false);
+            Msg::Snapshot(snap) => self.snapshot(*snap),
+            Msg::Reading(reading) => {
+                self.read(reading, now);
+                if self.selected.is_none() {
+                    self.settle_selection();
                 }
             }
-            Msg::Reading(reading) => self.read(reading, now),
             Msg::Event(event) => {
                 if let Run::Starting { step, progress, .. } = &mut self.run {
                     match event {
@@ -397,6 +442,7 @@ impl AppState {
             }
             Msg::Added(Ok(name)) => {
                 self.notice = Some(format!("Added {name}."));
+                self.select(&name);
                 self.send(Job::Refresh);
             }
             Msg::Added(Err(text)) => self.notice = Some(text),
@@ -429,6 +475,33 @@ impl AppState {
         Next::Nothing
     }
 
+    /// Takes in the list of models, the card and what runs or was left half downloaded.
+    fn snapshot(&mut self, snap: Snapshot) {
+        self.models = snap.models;
+        self.engine = snap.engine;
+        self.gpu = snap.gpu;
+        self.safety_mib = snap.safety_mib;
+        self.loaded = true;
+        match (&mut self.transfer, snap.pending) {
+            (None, Some((what, arrived))) => {
+                self.transfer = Some(Transfer::new(what, Phase::Stopped { error: None }, arrived));
+            }
+            // the last progress reports were skipped: the disk knows how much arrived
+            (Some(transfer), Some((what, arrived)))
+                if transfer.what == what && matches!(transfer.phase, Phase::Stopped { .. }) =>
+            {
+                transfer.done = arrived;
+            }
+            (Some(_), _) | (None, None) => {}
+        }
+        if let Some(state) = snap.running
+            && matches!(self.run, Run::Idle | Run::Failed { .. })
+        {
+            self.show_running(state, false);
+        }
+        self.settle_selection();
+    }
+
     /// What other programs hold on the card now, or 2 GB when it cannot be read.
     pub fn others_mib(&self) -> u64 {
         const UNKNOWN: u64 = 2048;
@@ -450,7 +523,6 @@ impl AppState {
     }
 
     pub fn show_page(&mut self, page: Page) {
-        self.menu = None;
         self.page = page;
     }
 
@@ -579,9 +651,13 @@ impl AppState {
         self.transfer.take_if(|t| matches!(t.phase, Phase::Done(_)));
     }
 
+    /// Opens the page of the model that was just downloaded.
     pub fn show_downloaded(&mut self) {
-        self.dismiss_download();
-        self.show_page(Page::Models);
+        if let Some(Transfer { phase: Phase::Done(name), .. }) = &self.transfer {
+            let name = name.clone();
+            self.dismiss_download();
+            self.select(&name);
+        }
     }
 
     fn read(&mut self, reading: Reading, now: Instant) {
@@ -654,9 +730,8 @@ impl AppState {
         self.send(Job::Start { model: model.to_string(), without_draft, cancel });
     }
 
-    /// Start on a row. A second press while one start is under way does nothing.
+    /// Start on a model. A second press while one start is under way does nothing.
     pub fn press_start(&mut self, model: &str, without_draft: bool) {
-        self.menu = None;
         match &self.run {
             Run::Idle | Run::Failed { .. } => self.begin_start(model, without_draft),
             Run::Running { model: current, .. } if current != model => {
@@ -781,9 +856,8 @@ impl AppState {
         }
     }
 
-    /// Remove on a row. For a file ember downloaded it first asks what becomes of the file.
+    /// Remove on a model. For a file ember downloaded it first asks what becomes of the file.
     pub fn remove(&mut self, model: &str) {
-        self.menu = None;
         if self.active_model() == Some(model) {
             self.notice = Some(format!("Stop {model} before removing it."));
         } else if self.models.iter().any(|m| m.name == model && m.downloaded && !m.missing) {
@@ -823,17 +897,8 @@ impl AppState {
         self.notice = Some(text);
     }
 
-    pub fn close_menu(&mut self) {
-        self.menu = None;
-    }
-
     pub fn set_companions(&mut self, model: &str, images: bool, drafter: bool) {
-        self.menu = None;
         self.send(Job::SetCompanions { model: model.to_string(), images, drafter });
-    }
-
-    pub fn toggle_menu(&mut self, model: &str) {
-        self.menu = if self.menu.as_deref() == Some(model) { None } else { Some(model.to_string()) };
     }
 
     pub fn refresh(&self) {

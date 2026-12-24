@@ -1,12 +1,12 @@
-//! The Download page: links to Hugging Face's listings, a paste box, and a model's versions with
-//! how each is expected to fit the card.
+//! The Download page: a paste box, a model's versions with how each is expected to fit the card, and
+//! links to Hugging Face's listings.
 
-use super::theme::{NUMBER, TITLE, accent, accent_text, action, card, quiet, size};
-use super::{PAD, scroller};
+use super::group::{group, quiet, setting, setting_with, size};
+use super::scroller;
 use crate::gui::state::{AppState, Listing, Offer, gb};
-use crate::hf::{self, Fit, Version};
-use rune::{Align, Color, El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Spinner, TextInput};
+use crate::hf::{Fit, Version};
+use rune::{Color, El, Tx, col, el, icon, row, text};
+use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Field, Kit, RadioItem, Spinner, Switch, TextInput};
 use rune_theme_opencode::icons;
 
 /// Hugging Face's own listings, filtered to GGUF files.
@@ -31,249 +31,192 @@ pub const LISTINGS: [(&str, &str, &str); 5] = [
 ];
 
 pub fn page(s: &AppState, k: &Kit) -> El {
-    let below = match &s.listing {
-        Listing::Empty => hint(
-            icon(&icons::DOWNLOAD, 28.0).color(k.c.icon_muted),
-            "Paste a model to see its versions",
-            "ember marks the one that fits your card best.",
-            k,
-        ),
+    let mut groups = vec![paste_box(s, k)];
+    match &s.listing {
+        Listing::Empty => groups.push(browse(k)),
         Listing::Loading { repo, .. } => {
-            hint(Spinner::new().size(24.0).color(accent(k)).build(k), "Reading the versions…", repo, k)
+            groups.push(
+                row().px(16.0).gap(10.0).center_y().child(Spinner::new().color(k.c.icon_muted).build(k)).child(
+                    text(format!("Reading the versions of {repo}…")).font(k.ty.ui).color(k.c.text_muted).truncate(),
+                ),
+            );
         }
         Listing::Failed(why) => {
-            hint(icon(&icons::OUTLINE_HEXAGONAL_WARNING, 28.0).color(k.c.danger.icon), "No versions to show", why, k)
-                .key("listing:failed")
+            groups.push(
+                Callout::warning()
+                    .title("No versions to show")
+                    .description(why.as_str())
+                    .build(k)
+                    .key("listing:failed"),
+            );
+            groups.push(browse(k));
         }
-        Listing::Ready(offer) => versions(s, offer, k),
-    };
-    scroller("download", s).child(paste_card(s, k)).child(below)
+        Listing::Ready(offer) => {
+            groups.push(versions(s, offer, k));
+            groups.extend(companions(s, k));
+        }
+    }
+    col().w_full().child(scroller("download", groups)).children(footer(s, k))
 }
 
-fn hint(glyph: El, title: &str, line: &str, k: &Kit) -> El {
-    col()
-        .key("listing:hint")
-        .w_full()
-        .py(34.0)
-        .gap(8.0)
-        .items_center()
-        .child(glyph)
-        .child(text(title).font(TITLE).color(k.c.text_base))
-        .child(text(line).font(k.ty.text_small).color(k.c.text_muted).align(Align::Center).wrap().max_w(520.0))
-}
-
-fn paste_card(s: &AppState, k: &Kit) -> El {
+fn paste_box(s: &AppState, k: &Kit) -> El {
     let input = TextInput::new(&s.link)
-        .placeholder("Hugging Face link, or owner/model")
-        .label("Model link or name")
+        .placeholder("https://huggingface.co/owner/name")
+        .label("Hugging Face link or owner/name")
         .large()
-        .height(30.0)
         .width(None)
-        .leading_icon(&icons::LINK)
         .on_edit(|s: &mut AppState| &mut s.link)
         .on_submit(|s: &mut AppState, _: &mut Tx| s.look_up())
         .build(k)
         .key("link");
-    let show = action("Show versions", &icons::MAGNIFYING_GLASS, ButtonVariant::Submit)
+    // one primary button at a time: with versions listed it is Download
+    let listed = matches!(s.listing, Listing::Ready(_));
+    let variant = if listed { ButtonVariant::Neutral } else { ButtonVariant::Submit };
+    let show = Button::new("Show versions")
+        .variant(variant)
+        .control_size(ControlSize::Large)
         .disabled(s.link.text.trim().is_empty())
         .on_press(AppState::look_up)
         .build(k)
         .key("look-up");
-    let mut body = card(col(), k)
-        .padding(16.0)
-        .gap(12.0)
-        .child(text("Add a model from Hugging Face").font(TITLE).color(k.c.text_base))
-        .child(row().w_full().gap(10.0).items_center().child(el().grow(1.0).min_w(0.0).child(input)).child(show));
-    if let Some(link) = &s.clipboard {
-        body = body.child(clipboard_offer(link, k));
-    }
-    let mut listings = row().w_full().flex_wrap().gaps(6.0, 6.0).items_center().child(quiet("Browse:", k));
-    for (key, label, url) in LISTINGS {
-        listings = listings.child(
-            Button::new(label)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .trailing_with(|ink| icon(&icons::ARROW_UP_RIGHT, 14.0).color(ink))
-                .help("Opens in your browser")
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if let Err(why) = tx.open_url(url) {
-                        s.say(format!("The browser could not be opened: {why}"));
-                    }
-                })
-                .build(k)
-                .key(format!("browse:{key}")),
-        );
-    }
-    body.child(listings)
+    let line = row().w_full().gap(8.0).center_y().child(el().grow(1.0).min_w(0.0).child(input)).child(show);
+    let field = Field::new().label("Hugging Face link or owner/name").control(line).build(k);
+    col().w_full().gap(8.0).child(field).children(s.clipboard.as_ref().map(|link| clipboard_offer(link, k)))
 }
 
 fn clipboard_offer(link: &str, k: &Kit) -> El {
     let short = link.split_once("://").map_or(link, |(_, rest)| rest);
     row()
-        .key("clipboard")
-        .role("button")
-        .label(format!("Use the copied link {short}"))
         .w_full()
-        .h(34.0)
-        .px(12.0)
         .gap(8.0)
-        .items_center()
-        .radius(8.0)
-        .fill(accent(k).alpha(0.10))
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press(AppState::use_clipboard)
-        .child(icon(&icons::COPY, 16.0).color(accent_text(k)))
-        .child(text("Use the copied link").font(k.ty.text_small_medium).color(accent_text(k)).nowrap())
-        .child(text(short).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().shrink())
+        .center_y()
+        .child(
+            Button::new("Use the copied link")
+                .variant(ButtonVariant::Outline)
+                .on_press(AppState::use_clipboard)
+                .build(k)
+                .key("clipboard"),
+        )
+        .child(quiet(short, k).truncate().shrink())
+}
+
+fn browse(k: &Kit) -> El {
+    let rows = LISTINGS.map(|(key, label, url)| {
+        setting(label, icon(&icons::ARROW_UP_RIGHT, 16.0).color(k.c.icon_muted), k)
+            .key(format!("browse:{key}"))
+            .role("link")
+            .label(label)
+            .focusable(true)
+            .radius(k.radius.lg)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if let Err(why) = tx.open_url(url) {
+                    s.say(format!("The browser could not be opened: {why}"));
+                }
+            })
+    });
+    group("Browse on Hugging Face", rows, k)
 }
 
 fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
     let best = s.best_of(&offer.versions);
+    // the best fit first, then the others from large to small
+    let others = (0..offer.versions.len()).filter(|i| best != Some(*i));
+    let rows = best
+        .into_iter()
+        .chain(others)
+        .map(|i| version_row(s, &offer.versions[i], i, i == offer.chosen, best == Some(i), k));
+    let list = group(&offer.repo, rows, k).key("versions").role("radiogroup").label("Versions");
     let room = s.card_free_mib().map_or_else(
         || "The card's memory cannot be read, so nothing is said about what fits.".to_string(),
         |free| format!("Estimates, for the {} GB your card has beside other programs.", gb(free)),
     );
-    let head = col()
-        .w_full()
-        .px(16.0)
-        .pt(14.0)
-        .pb(10.0)
-        .gap(4.0)
-        .child(text(offer.repo.as_str()).font(TITLE).color(k.c.text_base).truncate())
-        .child(quiet(room, k));
-    let mut list = col().key("versions").role("radiogroup").label("Versions").w_full().px(8.0).pb(8.0).gap(2.0);
-    // the best fit first, then the others from large to small
-    let others = (0..offer.versions.len()).filter(|i| best != Some(*i));
-    for i in best.into_iter().chain(others) {
-        list = list.child(version_row(s, &offer.versions[i], i, i == offer.chosen, best == Some(i), k));
-    }
-    card(col(), k).key("offer").child(head).child(list)
+    list.child(quiet(room, k).wrap().mx(16.0))
 }
 
 fn fit_words(fit: Fit, k: &Kit) -> (&'static str, Color) {
     match fit {
-        Fit::WithDrafter => ("fits with drafter", k.c.success.icon),
-        Fit::Fits => ("fits", k.c.success.icon),
-        Fit::Tight => ("tight", k.c.warning.icon),
-        Fit::TooBig => ("too big", k.c.danger.icon),
+        Fit::WithDrafter => ("fits with drafter", k.c.text_base),
+        Fit::Fits => ("fits", k.c.text_base),
+        Fit::Tight => ("tight", k.c.warning.fg),
+        Fit::TooBig => ("too big", k.c.text_faint),
     }
-}
-
-fn radio(chosen: bool, k: &Kit) -> El {
-    let ring = el().size(16.0, 16.0).radius(8.0).center();
-    if chosen {
-        ring.fill(accent(k)).child(el().size(6.0, 6.0).radius(3.0).fill(super::ink()))
-    } else {
-        ring.border(1.5, k.c.border_strong)
-    }
-}
-
-/// How much of the room the version needs, in the colour of its verdict.
-fn fit_bar(need: u64, free: u64, ink: Color, k: &Kit) -> El {
-    let share = if free == 0 { 1.0 } else { (need as f32 / free as f32).min(1.0) };
-    el().grow(1.0)
-        .min_w(60.0)
-        .h(6.0)
-        .radius(3.0)
-        .fill(k.c.layer_02)
-        .child(el().w_frac(share).h_full().radius(3.0).fill(ink))
 }
 
 fn version_row(s: &AppState, version: &Version, index: usize, chosen: bool, best: bool, k: &Kit) -> El {
-    let accent = accent(k);
-    let mut name = row()
-        .w(230.0)
-        .gap(8.0)
-        .items_center()
-        .child(text(version.label.as_str()).font(k.ty.text_small_medium).color(k.c.text_base).truncate().shrink());
-    if best {
-        name = name.child(
-            row()
-                .h(18.0)
-                .px(7.0)
-                .items_center()
-                .radius(9.0)
-                .fill(accent)
-                .child(text("Best fit").font(super::theme::EYEBROW).color(super::ink()).nowrap()),
-        );
-    }
-    let mut line = row()
+    let radio = RadioItem::new(version.label.as_str(), chosen)
         .key(format!("version:{}", version.label))
-        .role("radio")
-        .checked(chosen)
-        .label(version.label.clone())
+        .on_select(move |s: &mut AppState| s.choose_version(index))
+        .build(k);
+    let mut line = row()
         .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(12.0)
-        .items_center()
-        .radius(9.0)
-        .hover(k.c.hover)
-        .press(k.c.pressed)
+        .h(44.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        // the whole line answers to a click, not only the control
         .on_press(move |s: &mut AppState| s.choose_version(index))
-        .child(radio(chosen, k))
-        .child(name)
-        .child(
-            row().w(58.0).justify_end().child(text(size(version.size())).font(NUMBER).color(k.c.text_muted).nowrap()),
-        );
-    if chosen {
-        line = line.fill(accent.alpha(if k.dark { 0.12 } else { 0.08 })).border(1.0, accent.alpha(0.45));
+        .role("group")
+        .child(radio);
+    if best {
+        line = line.child(Badge::new("Best fit").build(k));
     }
-    if let (Some(fit), Some(free)) = (s.fit_of(version), s.card_free_mib()) {
+    let figure = |words: String, ink: Color, width: f32| {
+        row().w(width).justify_end().child(quiet(words, k).font(k.ty.ui.features("'tnum' 1")).color(ink).nowrap())
+    };
+    line = line.child(el().grow(1.0)).child(figure(size(version.size()), k.c.text_muted, 64.0));
+    if let Some(fit) = s.fit_of(version) {
         let (words, ink) = fit_words(fit, k);
-        line = line
-            .child(fit_bar(hf::needs_mib(version), free, if fit == Fit::TooBig { ink.alpha(0.45) } else { ink }, k))
-            .child(
-                row()
-                    .w(118.0)
-                    .gap(7.0)
-                    .items_center()
-                    .child(el().size(7.0, 7.0).radius(3.5).fill(ink))
-                    .child(text(words).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap()),
-            );
+        line = line.child(figure(words.into(), ink, 108.0));
     }
     line
 }
 
-/// What comes along and the Download button, always in reach under the list.
-pub fn footer(s: &AppState, k: &Kit) -> Option<El> {
+/// What can come along with the chosen version.
+fn companions(s: &AppState, k: &Kit) -> Option<El> {
     let offer = s.downloadable()?;
     let version = offer.version()?;
-    let mut total = version.size();
-    let mut bar = row()
-        .key("offer-footer")
-        .w_full()
-        .px(PAD)
-        .py(12.0)
-        .gap(20.0)
-        .items_center()
-        .fill(k.c.bg_base)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+    let mut rows = Vec::new();
     if let Some(file) = &version.images {
-        total += if offer.images { file.size } else { 0 };
-        bar = bar.child(
-            Checkbox::new(offer.images)
-                .label(format!("Image projector, {}", size(file.size)))
-                .on_toggle(AppState::toggle_images)
-                .build(k)
-                .key("with:images"),
-        );
+        let switch = Switch::new(offer.images)
+            .key("with:images")
+            .label("Image projector")
+            .hide_label()
+            .on_toggle(AppState::toggle_images)
+            .build(k);
+        rows.push(setting_with(
+            "Image projector",
+            &format!("{}, lets the model read images", size(file.size)),
+            switch,
+            k,
+        ));
     }
     if let Some(file) = &version.drafter {
-        total += if offer.drafter { file.size } else { 0 };
-        bar = bar.child(
-            Checkbox::new(offer.drafter)
-                .label(format!("Drafter, {}", size(file.size)))
-                .on_toggle(AppState::toggle_drafter)
-                .build(k)
-                .key("with:drafter"),
-        );
+        let switch = Switch::new(offer.drafter)
+            .key("with:drafter")
+            .label("Drafter")
+            .hide_label()
+            .on_toggle(AppState::toggle_drafter)
+            .build(k);
+        rows.push(setting_with("Drafter", &format!("{}, makes answers faster", size(file.size)), switch, k));
     }
-    let words = format!("Download {}, {}", version.label, size(total));
-    let download = action(&words, &icons::DOWNLOAD, ButtonVariant::Submit)
+    (!rows.is_empty()).then(|| group("Download with it", rows, k))
+}
+
+/// The Download button, always in reach under the list.
+fn footer(s: &AppState, k: &Kit) -> Option<El> {
+    let offer = s.downloadable()?;
+    let version = offer.version()?;
+    let images = version.images.as_ref().filter(|_| offer.images).map_or(0, |f| f.size);
+    let drafter = version.drafter.as_ref().filter(|_| offer.drafter).map_or(0, |f| f.size);
+    let total = version.size() + images + drafter;
+    let download = Button::new(format!("Download {}, {}", version.label, size(total)))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Large)
         .on_press(AppState::press_download)
         .build(k)
         .key("download-start");
-    Some(bar.child(el().grow(1.0)).child(download))
+    let line = row().w_full().max_w(640.0).justify_end().child(download);
+    Some(col().key("offer-footer").w_full().px(24.0).py(16.0).items_center().child(line))
 }

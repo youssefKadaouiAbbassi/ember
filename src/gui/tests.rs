@@ -464,14 +464,42 @@ fn companions_are_changed_through_a_job() {
 }
 
 #[test]
-fn a_row_menu_opens_closes_and_gives_way_to_another() {
-    let (mut s, _, _) = app();
-    s.toggle_menu("A");
-    assert_eq!(s.menu.as_deref(), Some("A"));
-    s.toggle_menu("B");
-    assert_eq!(s.menu.as_deref(), Some("B"));
-    s.toggle_menu("B");
-    assert_eq!(s.menu, None);
+fn the_running_model_is_shown_first_and_else_the_first_one() {
+    let (s, _, _) = app();
+    assert_eq!(s.selected(), Some("A"));
+    let mut s = AppState::new(Jobs::default().sink());
+    assert_eq!(s.selected(), None);
+    let now = Instant::now();
+    s.apply(Msg::Snapshot(Box::new(snapshot(Some("B")))), now);
+    assert_eq!(s.selected(), Some("B"));
+    // stopping it does not jump to another page
+    s.press_stop();
+    s.apply(Msg::Stopped(stopped()), now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(None))), now);
+    assert_eq!(s.selected(), Some("B"));
+}
+
+#[test]
+fn a_selection_stays_until_its_model_is_gone() {
+    let (mut s, _, now) = app();
+    s.show_page(Page::Download);
+    s.select("B");
+    assert_eq!((s.selected(), s.page), (Some("B"), Page::Models));
+    running(&mut s, "A", now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(None))), now);
+    assert_eq!(s.selected(), Some("B"));
+    let mut without = snapshot(None);
+    without.models.retain(|m| m.name != "B");
+    s.apply(Msg::Snapshot(Box::new(without)), now);
+    assert_eq!(s.selected(), Some("A"));
+}
+
+#[test]
+fn an_added_model_is_shown() {
+    let (mut s, _, now) = app();
+    s.show_page(Page::Download);
+    s.apply(Msg::Added(Ok("B".into())), now);
+    assert_eq!((s.selected(), s.page), (Some("B"), Page::Models));
 }
 
 #[test]
@@ -747,9 +775,9 @@ fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
 fn the_empty_state_offers_add_and_find() {
     let (s, _) = scene("empty");
     let mut rt = window(s);
-    assert_shows(&rt, "Add a file you already have");
-    assert_shows(&rt, "Find one to download");
-    assert!(rt.find("add-file").is_some());
+    assert_shows(&rt, "Add a file from disk");
+    assert_shows(&rt, "Drop a model here");
+    assert!(rt.find("add-file").is_some() && rt.find("add-file:page").is_some());
     rt.click("find-model");
     assert_eq!(rt.state.page, Page::Download);
     rt.frame(1.0 / 60.0);
@@ -766,12 +794,47 @@ fn tapping_start_sends_one_start_job() {
 }
 
 #[test]
-fn a_running_row_shows_speed_context_and_address() {
+fn a_sidebar_row_opens_the_page_of_its_model() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    assert!(rt.find("start:B").is_none());
+    rt.click("page:download");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("start:A").is_none());
+    rt.click("select:B");
+    rt.frame(2.0 / 60.0);
+    rt.click("start:B");
+    assert_eq!(jobs.starts(), ["B"]);
+}
+
+#[test]
+fn the_switches_change_the_companions_only_while_the_model_is_stopped() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("drafter");
+    assert!(matches!(&jobs.take()[..], [Job::SetCompanions { model, images: false, drafter: false }] if model == "A"));
+    let (s, jobs) = scene("running");
+    let mut rt = window(s);
+    assert!(is_disabled(&rt, "drafter"));
+    rt.click("drafter");
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn remove_is_on_the_page_of_the_model() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("remove:A");
+    assert!(matches!(&jobs.take()[..], [Job::Remove { model, delete_files: false }] if model == "A"));
+}
+
+#[test]
+fn a_running_model_shows_speed_context_and_address() {
     let (s, _) = scene("running");
     let rt = window(s);
-    assert_shows(&rt, "RUNNING · up 12 min");
-    assert_shows(&rt, "40.3");
-    assert_shows(&rt, "3,120 of 65,536 used");
+    assert_shows(&rt, "Running · up 12 min");
+    assert_shows(&rt, "40.3 tok/s");
+    assert_shows(&rt, "3,120 of 65,536");
     assert_shows(&rt, "http://127.0.0.1:9931/v1");
 }
 
@@ -797,8 +860,7 @@ fn the_strip_blocks_are_as_wide_as_their_share() {
     let rt = window(s);
     let share = rect(&rt, "seg:model")[2] / rect(&rt, "strip")[2];
     assert!((share - 14089.0 / 16380.0).abs() < 0.01, "{share}");
-    assert_shows(&rt, "of 16.0 GB");
-    for label in ["other 1.0", "model 13.8", "free 1.2"] {
+    for label in ["1.2 GB free of 16.0 GB", "Other programs", "1.0 GB", "13.8 GB", "Safety margin"] {
         assert_shows(&rt, label);
     }
 }
@@ -873,7 +935,7 @@ fn the_switch_question_stops_the_running_model() {
 }
 
 #[test]
-fn a_failed_row_offers_both_ways_to_start_again() {
+fn a_failed_model_offers_both_ways_to_start_again() {
     let (s, jobs) = scene("failed");
     let mut rt = window(s);
     assert_shows(&rt, "The engine stopped: ");
@@ -911,15 +973,20 @@ fn inside_the_smallest_window(r: [f32; 4]) -> bool {
 }
 
 #[test]
-fn nothing_overlaps_at_the_smallest_window() {
+fn a_running_model_fits_the_smallest_window() {
     let (s, _) = scene("running");
     let rt = window_of(s, SMALLEST);
-    for e in rt.elements() {
-        let Some(key) = &e.key else { continue };
-        assert!(inside_the_smallest_window(e.rect), "{key} leaves the window: {:?}", e.rect);
-        assert!(!e.text_cut, "{key} is cut: {:?}", e.text);
+    let first = ["status", "stop", "speed", "context", "address", "copy-url", "strip", "engine"];
+    for (i, key) in first.iter().enumerate() {
+        assert!(inside_the_smallest_window(rect(&rt, key)), "{key} leaves the window");
+        for other in &first[i + 1..] {
+            assert!(!overlap(rect(&rt, key), rect(&rt, other)), "{key} is over {other}");
+        }
     }
-    assert!(!overlap(rect(&rt, "stop"), rect(&rt, "copy-url")));
+    // only a long name in the sidebar is shortened: the page's title has it whole
+    let cut: Vec<String> = rt.elements().into_iter().filter(|e| e.text_cut).filter_map(|e| e.text).collect();
+    assert_eq!(cut, ["Muse-Glimmer-1.5-30B-Uncensored"]);
+    assert_shows(&rt, "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S");
 }
 
 #[test]
@@ -927,7 +994,7 @@ fn the_download_page_keeps_its_controls_in_the_smallest_window() {
     // the list scrolls and may be cut; what stays in place may not
     let (s, _) = scene("downloading");
     let rt = window_of(s, SMALLEST);
-    for key in ["top", "link", "look-up", "transfer", "transfer:cancel", "strip"] {
+    for key in ["link", "look-up", "transfer", "transfer:cancel", "strip"] {
         assert!(inside_the_smallest_window(rect(&rt, key)), "{key}");
     }
     assert!(!overlap(rect(&rt, "transfer"), rect(&rt, "strip")));
@@ -941,11 +1008,11 @@ fn every_scene_draws_in_both_themes_and_sizes() {
                 let (s, _) = scene(name);
                 let mut rt = Runtime::new(s, view::root, size, Env::new(dark, 1.0));
                 rt.frame(0.0);
-                assert!(rt.find("strip").is_some() || rt.state.gpu.is_none(), "{name}");
+                assert!(rt.find("strip").is_some(), "{name}");
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 20);
+    assert_eq!(scenes::ALL.len(), 21);
 }
 
 #[test]
@@ -1111,14 +1178,14 @@ fn a_download_that_breaks_says_why_and_can_be_discarded() {
 }
 
 #[test]
-fn a_finished_download_leads_to_the_models_page() {
+fn a_finished_download_leads_to_the_page_of_its_model() {
     let (mut s, _, now) = listed(REPO);
     s.press_download();
     s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
     assert!(matches!(&s.transfer.as_ref().unwrap().phase, Phase::Done(n) if n == "Muse-IQ3_S"));
     assert!(s.close_requested(), "nothing is downloading any more");
     s.show_downloaded();
-    assert!(s.transfer.is_none() && s.page == Page::Models);
+    assert!(s.transfer.is_none() && s.page == Page::Models && s.selected() == Some("Muse-IQ3_S"));
 }
 
 #[test]
@@ -1235,11 +1302,11 @@ fn pasting_a_name_and_return_asks_for_its_versions() {
 }
 
 #[test]
-fn the_download_strip_is_on_both_pages_and_cancels() {
+fn the_download_shows_on_every_page_and_cancels() {
     let (mut s, _) = scene("downloading");
     s.show_page(Page::Models);
     let mut rt = window(s);
-    assert_shows(&rt, "5.2 GB of 16.7 GB · 48.3 MB/s · 5 min left");
+    assert_shows(&rt, "5.2 of 16.7 GB · 48.3 MB/s · 5 min left");
     rt.click("transfer:cancel");
     assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
 }

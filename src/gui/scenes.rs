@@ -16,6 +16,7 @@ type Scene = (&'static str, fn(&mut AppState));
 pub const ALL: &[Scene] = &[
     ("empty", empty),
     ("idle", idle),
+    ("notice", notice),
     ("fetching", fetching),
     ("loading", loading),
     ("running", running),
@@ -91,6 +92,12 @@ fn idle(s: &mut AppState) {
     empty(s);
     s.models = models();
     s.engine = Some("b13681".into());
+    s.select(MUSE);
+}
+
+fn notice(s: &mut AppState) {
+    idle(s);
+    s.notice = Some("Stopped. 13.8 GB of GPU memory is free again.".into());
 }
 
 fn fetching(s: &mut AppState) {
@@ -187,6 +194,7 @@ fn missing(s: &mut AppState) {
     if let Some(model) = s.models.iter_mut().find(|m| m.name == GEMMA) {
         model.missing = true;
     }
+    s.select(GEMMA);
 }
 
 fn drop_hover(s: &mut AppState) {
@@ -196,6 +204,7 @@ fn drop_hover(s: &mut AppState) {
 
 fn remove(s: &mut AppState) {
     idle(s);
+    s.select(GEMMA);
     s.dialog = Some(Dialog::Remove { model: GEMMA.into() });
 }
 
