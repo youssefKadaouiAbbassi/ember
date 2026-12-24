@@ -385,14 +385,13 @@ fn start(req: &StartRequest) -> Result<State> {
         out!("{} is already running at http://127.0.0.1:{}/v1", st.model, st.port);
         return Ok(st);
     }
-    let overridden = req.ctx.is_some() || req.kv.is_some() || req.spec.is_some() || req.vision.is_some();
     let meter = RefCell::new(None);
     let s = run::start(req, &Cancel::default(), &|e| print_event(&meter, e))?;
     let (state, port) = (&s.state, s.state.port);
 
     out!("Running {} in {:.0} s", state.model, s.seconds);
     out!("  settings: {}{}", s.settings.label(), if state.vision { ", image input on" } else { "" });
-    if let (Some(r), false) = (&s.measured, overridden) {
+    if let Some(r) = &s.measured {
         out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
     out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");

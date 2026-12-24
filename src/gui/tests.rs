@@ -54,6 +54,9 @@ fn info(name: &str) -> ModelInfo {
         measured_tps: Some(40.0),
         measured_mib: None,
         drafter_bytes: 1_500_000_000,
+        ctx: None,
+        auto_ctx: 65536,
+        max_ctx: Some(131_072),
         missing: false,
         downloaded: false,
     }
@@ -590,6 +593,10 @@ impl Core for FakeCore {
         self.call(format!("add {}", path.display()));
         Err(anyhow!("not a chat model"))
     }
+    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
+        self.call(format!("context {model} {ctx:?}"));
+        Ok(())
+    }
     fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()> {
         self.call(format!("companions {model} {images} {drafter}"));
         Ok(())
@@ -752,6 +759,10 @@ fn companions_found_next_to_the_model_can_be_turned_off_and_on_again() {
     assert_eq!((off.images, off.drafter), (None, None));
     assert_eq!(off.found_drafter.as_deref(), Some("dflash-Muse-Glimmer-Q4_0.gguf"));
 
+    assert_eq!((off.ctx, off.auto_ctx), (None, 8192), "no more than the model was made for");
+    RealCore.set_context("Muse-Glimmer-Q4", Some(4096)).unwrap();
+    assert_eq!(RealCore.snapshot().unwrap().models[0].ctx, Some(4096));
+
     RealCore.set_companions("Muse-Glimmer-Q4", true, true).unwrap();
     let on = RealCore.snapshot().unwrap().models.remove(0);
     assert_eq!(on.images.as_deref(), Some("mmproj-Muse-Glimmer-F16.gguf"));
@@ -833,6 +844,30 @@ fn the_title_bar_leaves_room_for_the_buttons_of_the_window() {
     assert!((add - at(&rt, "page:add") - buttons).abs() < 1.0);
     assert!((name - at(&rt, "name")).abs() < 1.0, "the name stays in the middle");
     assert!(at(&rt, "update") + 90.0 < at(&rt, "name"), "the update button does not reach the name");
+}
+
+#[test]
+fn the_context_is_set_in_the_options_and_moves_the_forecast() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.apply(Msg::Stopped(stopped()), now);
+    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false }));
+    jobs.take();
+    let mut rt = window(s);
+    rt.click("options");
+    rt.frame(1.0 / 60.0);
+    // Auto, 8K, 16K, 32K, 64K, 128K: as far as this model goes
+    assert!(rt.find("ctx:5").is_some() && rt.find("ctx:6").is_none());
+    rt.click("ctx:5");
+    assert!(matches!(&jobs.take()[..], [Job::SetContext { model, ctx: Some(131_072) }] if model == "A"));
+    rt.click("ctx:0");
+    assert!(matches!(&jobs.take()[..], [Job::SetContext { ctx: None, .. }]));
+    // twice the context: its 929 MiB once more
+    rt.state.models[0].ctx = Some(131_072);
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true }));
+    running(&mut rt.state, "A", now);
+    rt.state.set_context("A", None);
+    assert!(rt.state.notice.as_deref().is_some_and(|n| n.contains("next Start")));
 }
 
 #[test]

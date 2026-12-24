@@ -2,6 +2,7 @@
 //! logic can be tested against a fake one, with no GPU and no network.
 
 use crate::events::{Cancel, Event};
+use crate::gguf;
 use crate::gpu::{self, Gpu};
 use crate::hf::{self, Pending, Version};
 use crate::paths::{self, Config, ModelEntry, State};
@@ -32,6 +33,12 @@ pub struct ModelInfo {
     pub measured_mib: Option<(bool, u64)>,
     /// Size of the drafter that is in use or would be used.
     pub drafter_bytes: u64,
+    /// The context the user set, in tokens.
+    pub ctx: Option<u32>,
+    /// The context it starts with when none is set.
+    pub auto_ctx: u32,
+    /// The most the model was made for, when its file says so.
+    pub max_ctx: Option<u32>,
     /// The file was moved or deleted.
     pub missing: bool,
     /// ember downloaded it into its own folder, so it may delete it again.
@@ -67,6 +74,8 @@ pub trait Core: Send + Sync {
     /// Registers a model file and returns the model's name.
     fn add(&self, path: &Path) -> Result<String>;
     fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()>;
+    /// The context to start with, in tokens. None: ember chooses.
+    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()>;
     /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
     fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
     /// The versions of a model on Hugging Face, largest first.
@@ -97,7 +106,11 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
     let measured = tune::TuneFile::load(model);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
     let found_drafter = model.draft.clone().or(found_drafter);
+    let max_ctx = gguf::read(&model.path).ok().and_then(|g| g.ctx_train()).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
+        ctx: model.ctx,
+        auto_ctx: best.map_or(cfg.min_ctx.min(max_ctx.unwrap_or(u32::MAX)), |r| r.settings.ctx),
+        max_ctx,
         name: model.name.clone(),
         file: model.path.display().to_string(),
         size_bytes: std::fs::metadata(&model.path).map_or(0, |m| m.len()),
@@ -178,6 +191,15 @@ impl Core for RealCore {
             if let Some(m) = c.models.iter_mut().find(|m| m.name == model) {
                 m.mmproj = if images { m.mmproj.take().or(found_images) } else { None };
                 m.draft = if drafter { m.draft.take().or(found_drafter) } else { None };
+            }
+        })?;
+        Ok(())
+    }
+
+    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
+        Config::update(|c| {
+            if let Some(m) = c.models.iter_mut().find(|m| m.name == model) {
+                m.ctx = ctx;
             }
         })?;
         Ok(())

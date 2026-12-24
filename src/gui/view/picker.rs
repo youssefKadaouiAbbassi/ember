@@ -1,12 +1,15 @@
 //! The model in the launcher: the list it is picked from, and the options beside it.
 
-use super::group::{button, dot, ember, quiet, rows, setting, size};
+use super::group::{button, dot, ember, quiet, rows, segments, setting, size};
 use crate::gui::core::ModelInfo;
 use crate::gui::state::{AppState, Over, Run, gb};
 use crate::hf;
 use rune::{El, col, icon, row, text};
 use rune_kit::headless::{Select, SelectOption};
-use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Switch, glyphs};
+use rune_kit::{
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Switch,
+    glyphs,
+};
 
 pub const WIDTH: f32 = 400.0;
 
@@ -84,7 +87,31 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(layer)
 }
 
-/// Image projector, drafter and Remove. What an engine loads is settled when it starts.
+/// "Auto" and the sizes this model can have. The user's own size, set elsewhere, marks none.
+fn context(m: &ModelInfo, k: &Kit) -> El {
+    let sizes = AppState::contexts(m);
+    let labels: Vec<String> =
+        std::iter::once("Auto".to_string()).chain(sizes.iter().map(|n| format!("{}K", n / 1024))).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let chosen = m.ctx.map_or(Some(0), |ctx| sizes.iter().position(|n| *n == ctx).map(|i| i + 1));
+    let name = m.name.clone();
+    let mut pick = SegmentedControl::new(&labels, chosen).label("Context").width(Some(WIDTH - 30.0));
+    for i in 0..labels.len() {
+        pick = pick.segment_key(i, format!("ctx:{i}"));
+    }
+    let values = sizes.clone();
+    let pick = pick
+        .on_pick(move |s: &mut AppState, i, _| s.set_context(&name, i.checked_sub(1).map(|i| values[i])))
+        .build(&segments(k));
+    let about = format!(
+        "How much of a chat the model keeps in mind. More uses more GPU memory. Auto is {}K.",
+        m.auto_ctx / 1024
+    );
+    let words = col().w_full().child(text("Context").font(k.ty.ui).color(k.c.text_base)).child(quiet(about, k).wrap());
+    col().w_full().px(12.0).py(8.0).gap(8.0).child(words).child(pick)
+}
+
+/// Image projector, drafter, context and Remove. What an engine loads is settled when it starts.
 fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     let busy = matches!(s.slot(&m.name), Some(Run::Starting { .. } | Run::Running { .. } | Run::Stopping { .. }));
     let (images, drafter) = (m.images.is_some(), m.drafter.is_some());
@@ -105,6 +132,7 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         let more = gb((m.drafter_bytes >> 20) + hf::WORK_MIB);
         lines.push(setting("Drafter", Some(&format!("Makes answers faster, uses about {more} GB more")), control, k));
     }
+    lines.push(context(m, k));
     let name = m.name.clone();
     let remove = button("Remove", ButtonVariant::Danger)
         .on_press(move |s: &mut AppState| s.remove(&name))

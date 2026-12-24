@@ -97,6 +97,8 @@ pub struct ModelEntry {
     pub mmproj: Option<PathBuf>,
     pub draft: Option<PathBuf>,
     pub repo: Option<String>,
+    /// Context to start with, in tokens. None: the measured best, else `Config::min_ctx`.
+    pub ctx: Option<u32>,
     /// Extra llama-server arguments always added for this model.
     pub extra_args: Vec<String>,
 }

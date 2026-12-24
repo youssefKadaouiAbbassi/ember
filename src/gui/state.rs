@@ -96,6 +96,16 @@ pub struct Forecast {
     pub estimate: bool,
 }
 
+/// What a model took of the card the last time it ran, with or without its drafter.
+struct Taken {
+    model: String,
+    drafter: bool,
+    mib: u64,
+    ctx: u32,
+    /// The part that grows with the context.
+    context_mib: u64,
+}
+
 /// What the Add page knows of the model asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Listing {
@@ -201,6 +211,10 @@ pub enum Job {
     /// Read the end of the engine's log.
     Log,
     Add(PathBuf),
+    SetContext {
+        model: String,
+        ctx: Option<u32>,
+    },
     SetCompanions {
         model: String,
         images: bool,
@@ -315,7 +329,7 @@ pub struct AppState {
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
-    taken: Vec<(String, bool, u64)>,
+    taken: Vec<Taken>,
 }
 
 /// MiB as GB with one decimal, the way every size is shown.
@@ -454,6 +468,9 @@ impl AppState {
             measured_tps: None,
             measured_mib: None,
             drafter_bytes: 0,
+            ctx: None,
+            auto_ctx: 0,
+            max_ctx: None,
             missing: false,
             downloaded: false,
         })
@@ -473,9 +490,7 @@ impl AppState {
         // the first start fetches the engine
         self.engine = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
-        if let Some(mib) = state.own_mib {
-            self.remember_taken(&state.model, state.label.contains("+draft"), mib);
-        }
+        self.remember_taken(&state);
         self.run = Run::Running { model: state.model.clone(), state: Box::new(state), live: None, tps: None, overflow };
     }
 
@@ -789,9 +804,17 @@ impl AppState {
         hf::needs_mib(version) + drafter.map_or(0, |d| (d.size >> 20) + hf::WORK_MIB)
     }
 
-    fn remember_taken(&mut self, model: &str, drafter: bool, mib: u64) {
-        self.taken.retain(|(name, with, _)| name != model || *with != drafter);
-        self.taken.push((model.to_string(), drafter, mib));
+    fn remember_taken(&mut self, state: &State) {
+        let Some(mib) = state.own_mib else { return };
+        let drafter = state.label.contains("+draft");
+        self.taken.retain(|t| t.model != state.model || t.drafter != drafter);
+        self.taken.push(Taken {
+            model: state.model.clone(),
+            drafter,
+            mib,
+            ctx: state.ctx,
+            context_mib: state.report.as_ref().map_or(0, |r| r.context),
+        });
     }
 
     /// What a model will take once it is started: what it took before, else an estimate.
@@ -800,16 +823,18 @@ impl AppState {
             return None;
         }
         let drafter = m.drafter.is_some();
-        let taken = self.taken.iter().find(|(name, with, _)| *name == m.name && *with == drafter);
-        let measured = taken.map(|(_, _, mib)| *mib);
-        let tuned = m.measured_mib.filter(|(with, _)| *with == drafter).map(|(_, mib)| mib);
-        Some(measured.or(tuned).map_or_else(
-            || {
-                let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
-                Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true }
-            },
-            |mib| Forecast { mib, estimate: false },
-        ))
+        let ctx = m.ctx.unwrap_or(m.auto_ctx);
+        let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
+            // the context's part grows evenly with it, the rest stays
+            let context = t.context_mib * u64::from(ctx) / u64::from(t.ctx.max(1));
+            Forecast { mib: t.mib.saturating_sub(t.context_mib) + context, estimate: t.ctx != ctx }
+        });
+        let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
+        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx });
+        Some(taken.or(tuned).unwrap_or_else(|| {
+            let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
+            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true }
+        }))
     }
 
     pub fn is_downloading(&self) -> bool {
@@ -1120,6 +1145,19 @@ impl AppState {
 
     pub fn set_companions(&mut self, model: &str, images: bool, drafter: bool) {
         self.send(Job::SetCompanions { model: model.to_string(), images, drafter });
+    }
+
+    /// The contexts offered for a model: doublings up to what it was made for.
+    pub fn contexts(m: &ModelInfo) -> Vec<u32> {
+        let most = m.max_ctx.unwrap_or(131_072);
+        (13..=18).map(|n| 1 << n).filter(|ctx| *ctx <= most).collect()
+    }
+
+    pub fn set_context(&mut self, model: &str, ctx: Option<u32>) {
+        self.send(Job::SetContext { model: model.to_string(), ctx });
+        if matches!(self.slot(model), Some(Run::Starting { .. } | Run::Running { .. })) {
+            self.notice = Some("The new context counts from the next Start.".into());
+        }
     }
 
     pub fn refresh(&self) {

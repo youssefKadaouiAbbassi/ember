@@ -83,10 +83,12 @@ pub fn pick_settings(
     avail: Option<u64>,
     without_draft: bool,
 ) -> Result<(Settings, Option<tune::RunResult>)> {
+    let without_draft = without_draft || model.draft.is_none();
     let Some(tuned) = tuned else {
         let train = gguf::read(&model.path)?.ctx_train().unwrap_or(u64::MAX);
         let ctx = u32::try_from(u64::from(cfg.min_ctx).min(train)).unwrap_or(cfg.min_ctx);
-        return Ok((Settings { ctx, kv: "f16".into(), spec: Spec::None, vision: default_vision(model) }, None));
+        let spec = if without_draft { Spec::None } else { Spec::Draft };
+        return Ok((Settings { ctx, kv: "f16".into(), spec, vision: default_vision(model) }, None));
     };
     let plain: Vec<tune::RunResult> =
         tuned.results.iter().filter(|r| !uses_draft_model(r.settings.spec)).cloned().collect();
@@ -140,7 +142,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         note("warning: other programs hold more GPU memory than when this model was tuned;");
         note("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
     }
-    if let Some(v) = req.ctx {
+    if let Some(v) = req.ctx.or(m.ctx) {
         settings.ctx = v;
     }
     if let Some(v) = &req.kv {
@@ -152,6 +154,8 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     if let Some(v) = req.vision {
         settings.vision = v;
     }
+
+    let measured = measured.filter(|r| r.settings == settings);
 
     let alias = paths::slug(&m.name);
     let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
@@ -283,6 +287,9 @@ mod tests {
         let (s, r) = pick_settings(&cfg, &m, Some(&t), Some(16000), true).unwrap();
         assert_eq!((s.ctx, s.spec), (65536, Spec::None));
         assert!(r.is_none(), "that combination was never measured");
+        // the drafter was switched off after the measuring
+        let bare = ModelEntry { draft: None, ..m };
+        assert_eq!(pick_settings(&cfg, &bare, Some(&t), Some(16000), false).unwrap().0.spec, Spec::None);
     }
 
     #[test]
@@ -293,8 +300,11 @@ mod tests {
         std::fs::write(&path, crate::gguf::tests::sample("muse", 8192)).unwrap();
         let cfg = Config { min_ctx: 16384, ..Config::default() };
         let (s, r) = pick_settings(&cfg, &entry(&path), None, Some(16000), false).unwrap();
-        assert_eq!((s.ctx, s.kv.as_str(), s.spec, s.vision), (8192, "f16", Spec::None, Vision::Off));
+        assert_eq!((s.ctx, s.kv.as_str(), s.spec, s.vision), (8192, "f16", Spec::Draft, Vision::Off));
         assert!(r.is_none());
+        let spec_of = |m: &ModelEntry, without| pick_settings(&cfg, m, None, Some(16000), without).unwrap().0.spec;
+        assert_eq!(spec_of(&entry(&path), true), Spec::None);
+        assert_eq!(spec_of(&ModelEntry { draft: None, ..entry(&path) }, false), Spec::None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

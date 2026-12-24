@@ -1,7 +1,7 @@
 //! The Add page. First which model: a paste box and links to Hugging Face's listings. Then its
 //! versions, with what each is expected to leave free, and the one chosen beside them.
 
-use super::group::{button, figures, heading, muted, panel, quiet, rows, size};
+use super::group::{button, figures, heading, muted, panel, quiet, rows, segments, size};
 use super::{choose_file, memory};
 use crate::gui::state::{AppState, Listing, Offer, gb};
 use crate::hf::{Fit, Version};
@@ -148,14 +148,8 @@ fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
         .children(choice)
 }
 
-/// "Fits your card" or all of them, each segment as wide as its words.
+/// "Fits your card" or all of them.
 fn which(offer: &Offer, k: &Kit) -> El {
-    let mut k = k.clone();
-    k.segments_fit_labels = true;
-    k.ty.ui = TextStyle::new(12.0, 500.0).lh(16.0);
-    if let Some(look) = &mut k.metrics.segmented_look {
-        look.inactive_ink = k.c.text_base.alpha(0.85);
-    }
     let all = format!("All {}", offer.versions.len());
     SegmentedControl::new(&["Fits your card", all.as_str()], Some(usize::from(offer.all)))
         .label("Versions shown")
@@ -163,7 +157,7 @@ fn which(offer: &Offer, k: &Kit) -> El {
         .segment_key(1, "show:all")
         .width(Some(184.0))
         .on_pick(|s: &mut AppState, i, _| s.show_all_versions(i == 1))
-        .build(&k)
+        .build(&segments(k))
 }
 
 /// What the card would have left with this version on it, in few words.

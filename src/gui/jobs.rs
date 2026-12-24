@@ -40,6 +40,12 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             }
             snapshot();
         }
+        Job::SetContext { model, ctx } => {
+            if let Err(e) = core.set_context(&model, ctx) {
+                send(failed(e));
+            }
+            snapshot();
+        }
         Job::Remove { model, delete_files } => {
             if let Err(e) = core.remove(&model, delete_files) {
                 send(failed(e));

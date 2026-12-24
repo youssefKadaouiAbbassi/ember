@@ -4,7 +4,7 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Released: pre-release `v0.2.0-alpha.6` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
+Released: pre-release `v0.2.0-alpha.7` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.
@@ -31,6 +31,9 @@ when a start succeeds. On the owner's PC Q3_K_M took 12.3 GB, 0.9 GB less than t
 
 alpha.6: both windows draw their own title bar (`App::titlebar`); `title_bar` in `src/gui/view.rs` leaves room for the
 Windows buttons through `chrome_insets`.
+
+alpha.7: context per model in the options card (`ModelEntry::ctx`; None is Auto), used at the next start. A model that was
+never tuned now starts with its drafter when that is switched on; before, `pick_settings` always left it out.
 
 Open for the owner: signing. SignPath Foundation is free for open source, but the owner must apply.
 

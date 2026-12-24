@@ -57,6 +57,17 @@ pub fn button(label: &str, variant: ButtonVariant) -> Button {
         .label_with(move |font, ink| text(words).font(TextStyle::new(12.0, 500.0).lh(font.line_height)).color(ink))
 }
 
+/// The look of a segmented control: each segment is as wide as its words, so none is cut.
+pub fn segments(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.segments_fit_labels = true;
+    k.ty.ui = TextStyle::new(12.0, 500.0).lh(16.0);
+    if let Some(look) = &mut k.metrics.segmented_look {
+        look.inactive_ink = k.c.text_base.alpha(0.85);
+    }
+    k
+}
+
 /// ember's own colour. It marks the running model and nothing else.
 pub fn ember(k: &Kit) -> Color {
     Color::srgb(if k.dark { 0x00e7_6624 } else { 0x00d9_5a1b })

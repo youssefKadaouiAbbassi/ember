@@ -107,6 +107,7 @@ pub fn add(
             mmproj: mmproj.or(found_proj),
             draft: draft.or(found_draft),
             repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
+            ctx: old.as_ref().and_then(|m| m.ctx),
             extra_args: old.map_or_default(|m| m.extra_args),
         };
         c.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);
