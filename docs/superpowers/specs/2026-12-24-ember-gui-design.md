@@ -72,7 +72,7 @@ ember logic out of the UI layer (see "Shape of the code").
   own system libraries once the C runtime is linked statically.
 - A Rune window (the small example) holds 21 MiB on the NVIDIA card, measured with `nvidia-smi` on Linux,
   and the same after 20 s at rest. With no GPU adapter offered it stays on Rune's CPU renderer and holds
-  nothing on the card. So "never use the main GPU" is a real setting, not a hope.
+  nothing on the card, which is the fallback when the card has no room for the window.
 - Not checked: the window on real Windows, and the memory of ember's full window (more text and
   components than the example).
 
@@ -219,8 +219,12 @@ The owner browses on Hugging Face itself and brings the model back by pasting it
 ### Rules
 
 - Nothing starts with Windows. No background service. One ember window at a time.
-- **The window holds no GPU memory.** It is drawn on the CPU (Rune's CPU renderer, no Direct3D device),
-  and redraws only when a shown value changes.
+- **The window is drawn on the GPU** (owner's choice, for Rune's full look: glass, blur, smooth motion).
+  It costs a few tens of MiB of the card (21 MiB measured for Rune's small example on Linux; ember's own
+  window is measured and reported with the first screenshots). That memory is taken when ember opens,
+  before any model loads, so it is counted with the other programs when ember works out what fits. The
+  window redraws only when a shown value changes. If the card cannot give it a surface, it falls back to
+  Rune's CPU renderer and still opens.
 - **Closing the window.** With a model running it asks once: "Stop the model and quit" (default) or "Keep
   it running"; kept running means a tray icon with Show and Stop, and the tray icon exists only then.
   With a measurement running it asks "Stop measuring and quit" or "Stay". With a download running it
@@ -265,7 +269,7 @@ The owner browses on Hugging Face itself and brings the model back by pasting it
 - **First delivery is a real slice that is also the Windows check**: the window, the Models page with
   Add file, Start and Stop on the owner's existing model, the memory strip, the close question and the
   tray icon. It exercises everything that cannot be tested from Linux (window, file dialog, drop, tray,
-  hidden helper programs, CPU drawing). The owner runs it and says what he sees before the rest is built.
+  hidden helper programs, GPU drawing and what it holds on the card). The owner runs it and says what he sees before the rest is built.
 - Then: (2) measuring inside Start, the two choices and the locked gain; (3) Download; (4) engine
   update button, gear dialog, Open opencode. Screenshots rendered on Linux go to the owner with each exe.
 
@@ -274,7 +278,7 @@ The owner browses on Hugging Face itself and brings the model back by pasting it
 An independent review (Opus 5.6, 2026-12-24) read the first draft against the code and the Rune
 repository. Taken from it: choices computed from what fits now plus the locked-gain line; corrected
 mock-up numbers; one exe through the console allocation manifest; the first delivery as the Windows
-check; CPU drawing by default; rules for closing and for jobs that collide; results per build and safe
+check; CPU drawing by default (later overruled by the owner, see the decisions); rules for closing and for jobs that collide; results per build and safe
 cancel; "Start without the drafter"; the overflow-protection note; hidden helper programs; config
 merging. It confirmed the Rune pieces used here exist for Windows at the pinned revision (table,
 progress, dialog, toast, tray, file dialog, file drop, single instance). The owner then narrowed the
@@ -286,6 +290,8 @@ scope to download and start, which removed the sidebar, the separate Run, Engine
 - Framework: Rune (his proposal).
 - Scope: download and start only. No chat, in the window or planned.
 - opencode: an "Open opencode" button that opens the desktop app, not the terminal version.
+- Drawing: on the GPU, for the full look; the small cost in GPU memory is accepted (the review had
+  proposed CPU drawing).
 - Finding models: links out to Hugging Face listings (trending, trending uncensored and so on) and a
   paste box that lists a model's versions to choose from. No search inside ember.
 
