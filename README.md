@@ -161,10 +161,10 @@ against the repository's SHA-256. Set `HF_TOKEN` for gated repositories.
   `Q3_K_M` (13.1 GB loaded) that leaves room only when other programs use less than about 1 GB.
 - Without the draft, context is nearly free for this model: 131072 tokens cost 1.6 GB more than 16384 and no
   speed. `ember start --spec none --ctx 131072` trades the draft's speed for that context.
-- The repository's `IQ3_S` file is 1.2 GB smaller than `Q3_K_M` and scores slightly better on the model card's
-  own quality table. It is the file most likely to hold the draft on a 16 GB card with other programs open:
+- **Use the `IQ3_S` file with the draft model.** It is 1.2 GB smaller than `Q3_K_M`, scores slightly better on
+  the model card's own quality table, and leaves room for the draft with the whole model on the GPU. Measured on
+  the same card: 40 tokens/s at 65536 context with the draft (14.8 GB), against 21 without it.
   `ember pull AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_S --vision --draft`, then `ember tune`.
-  Not measured here.
 - Images are read at up to 1024 tokens by default; the model supports 4096 (finer detail, more memory):
   `ember start -- --image-max-tokens 4096`, or put it in `models[].extra_args`.
 - The model thinks before it answers (its template defaults to the highest reasoning effort), so short
@@ -184,6 +184,17 @@ draft model:
 | ctx 131072, f16, ngram | 19.7 | 14652 |
 | ctx 16384, f16, draft on GPU | 28.5 | 15032 |
 | ctx 131072, f16, draft on CPU | 9.1 | 14936 |
+
+The smaller `IQ3_S` file of the same model, same card and engine:
+
+| settings | tokens/s | GPU MiB |
+| --- | --- | --- |
+| ctx 16384, f16 | 21.2 | 11974 |
+| ctx 131072, f16 | 20.6 | 13545 |
+| ctx 131072, f16, ngram | 21.5 | 13544 |
+| ctx 16384, f16, draft on GPU | 39.6 | 14181 |
+| ctx 65536, f16, draft on GPU (kept) | 40.1 | 14780 |
+| ctx 131072, f16, draft on CPU | 7.0 | 14067 |
 
 Also run there: engine install, search, files, pull (resume not exercised), add, start, stop (GPU memory back
 to its idle level, no process left), image questions with the projector in system RAM, and opencode 1.19.6

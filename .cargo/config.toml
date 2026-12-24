@@ -1,0 +1,6 @@
+# The Windows exe carries the C runtime inside it, so it runs on a PC without the
+# Visual C++ redistributable (VCRUNTIME140.dll).
+# /IGNORE:4099: the static runtime's debug symbol files are not shipped with the cross-build
+# libraries; the linker only notes that it cannot find them.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]
