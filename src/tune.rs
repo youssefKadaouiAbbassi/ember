@@ -1,0 +1,515 @@
+//! Measure-and-keep: run the model under different settings on this GPU, record speed, memory
+//! and stability for each, and pick the fastest one that is safe.
+
+use crate::engine::Caps;
+use crate::gpu;
+use crate::paths::{self, ModelEntry};
+use crate::server::{self, Settings, Spec, Vision};
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RunResult {
+    pub settings: Settings,
+    pub ok: bool,
+    pub error: Option<String>,
+    /// Generated tokens per second.
+    pub gen_tps: f64,
+    /// Prompt tokens read per second.
+    pub prompt_tps: f64,
+    /// GPU memory the model itself took (MiB), other apps excluded.
+    pub own_vram_mib: Option<u64>,
+    /// System RAM used as overflow GPU memory (Windows only).
+    pub shared_mib: Option<u64>,
+    /// The card ran out and Windows moved part of the model to system RAM.
+    pub spilled: bool,
+    /// Layers on the GPU / all layers, when the engine reports it.
+    pub offload: Option<(u32, u32)>,
+    pub load_secs: f64,
+}
+
+impl RunResult {
+    pub fn usable(&self) -> bool {
+        self.ok && !self.spilled
+    }
+    pub fn full_gpu(&self) -> Option<bool> {
+        self.offload.map(|(a, b)| a >= b)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TuneFile {
+    pub model_path: PathBuf,
+    pub model_size: u64,
+    pub engine: String,
+    pub gpu: String,
+    pub total_mib: Option<u64>,
+    pub base_used_mib: Option<u64>,
+    pub tuned_unix: u64,
+    pub results: Vec<RunResult>,
+}
+
+impl TuneFile {
+    pub fn load(model: &ModelEntry) -> Option<TuneFile> {
+        let t: TuneFile = paths::load_json(&paths::tune_file(&model.name)).ok()??;
+        let size = std::fs::metadata(&model.path).map(|m| m.len()).unwrap_or(0);
+        // results for another file under the same name are worthless
+        (t.model_path == model.path && t.model_size == size).then_some(t)
+    }
+}
+
+/// Speeds within this share of the fastest count as equally fast; context then decides.
+const NEAR: f64 = 0.90;
+/// Speculative decoding must be this much faster than plain decoding to be worth its risk.
+const SPEC_EDGE: f64 = 1.05;
+
+/// Pick the result to run with. `avail_mib` is the GPU memory free for the model right now
+/// (None when unknown). Among usable results that fit and reach `min_ctx`, the fastest wins;
+/// results within 10% of it compete on context size.
+pub fn choose(results: &[RunResult], avail_mib: Option<u64>, min_ctx: u32) -> Option<usize> {
+    let fits = |r: &RunResult| match (avail_mib, r.own_vram_mib) {
+        (Some(avail), Some(own)) => own <= avail,
+        _ => true,
+    };
+    let mut pool: Vec<usize> = (0..results.len()).filter(|&i| results[i].usable() && fits(&results[i])).collect();
+    if pool.iter().any(|&i| results[i].settings.ctx >= min_ctx) {
+        pool.retain(|&i| results[i].settings.ctx >= min_ctx);
+    }
+    let best = pool.iter().map(|&i| results[i].gen_tps).fold(0.0, f64::max);
+    let score = |i: usize| {
+        let r = &results[i];
+        if r.settings.spec == Spec::None { r.gen_tps * SPEC_EDGE } else { r.gen_tps }
+    };
+    pool.into_iter().filter(|&i| results[i].gen_tps >= best * NEAR).max_by(|&a, &b| {
+        (results[a].settings.ctx, score(a))
+            .partial_cmp(&(results[b].settings.ctx, score(b)))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+pub struct Plan {
+    pub min_ctx: u32,
+    pub max_ctx: u32,
+    /// KV cache types to try, in order (first is the reference).
+    pub kvs: Vec<String>,
+    pub vision: Vision,
+    /// Speculative decoding variants to try on top of the best plain result.
+    pub specs: Vec<Spec>,
+    /// Fewer runs: no half-steps and no CPU draft.
+    pub quick: bool,
+}
+
+/// The search itself, independent of how a run is executed. Context doubles from `min_ctx`
+/// while speed holds; the next KV type continues where the previous one stopped.
+pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<RunResult> {
+    let mut results: Vec<RunResult> = Vec::new();
+    let mut best = 0.0f64;
+    let mut resume_at = Some(plan.min_ctx);
+
+    for kv in &plan.kvs {
+        let Some(mut ctx) = resume_at else { break };
+        let (mut last_pass, mut fail) = (None, None);
+        loop {
+            let s = Settings { ctx, kv: kv.clone(), spec: Spec::None, vision: plan.vision };
+            let r = run(&s);
+            if r.usable() {
+                best = best.max(r.gen_tps);
+            }
+            let pass = r.usable() && r.gen_tps >= best * NEAR;
+            let partial = r.usable() && r.full_gpu() == Some(false);
+            results.push(r);
+            // a model that already needs the CPU at the smallest context gains nothing from more
+            if !pass || (partial && ctx == plan.min_ctx) {
+                fail = Some(ctx);
+                break;
+            }
+            last_pass = Some(ctx);
+            if ctx >= plan.max_ctx {
+                break;
+            }
+            ctx = ctx.saturating_mul(2).min(plan.max_ctx);
+        }
+        if let (Some(lo), Some(hi), false) = (last_pass, fail, plan.quick) {
+            let mid = (lo / 2 + hi / 2) / 1024 * 1024;
+            if mid > lo && mid < hi {
+                let r = run(&Settings { ctx: mid, kv: kv.clone(), spec: Spec::None, vision: plan.vision });
+                if r.usable() {
+                    best = best.max(r.gen_tps);
+                }
+                results.push(r);
+            }
+        }
+        // the next (smaller) KV type starts at the context this one could not hold
+        resume_at = fail;
+    }
+
+    let Some(base) = choose(&results, None, plan.min_ctx).map(|i| results[i].clone()) else {
+        return results;
+    };
+    for &spec in &plan.specs {
+        if plan.quick && spec == Spec::DraftCpu {
+            continue;
+        }
+        let at = |ctx| Settings { ctx, kv: base.settings.kv.clone(), spec, vision: plan.vision };
+        let r = run(&at(base.settings.ctx));
+        // a GPU draft needs memory of its own: if it did not pay off at the large context,
+        // see whether it does at the smallest one
+        let retry =
+            spec == Spec::Draft && base.settings.ctx > plan.min_ctx && !(r.usable() && r.gen_tps >= base.gen_tps);
+        results.push(r);
+        if retry {
+            results.push(run(&at(plan.min_ctx)));
+        }
+    }
+    results
+}
+
+fn long_prompt() -> String {
+    let mut s =
+        String::from("Here is a Python module. Explain in detail what it does and suggest three improvements.\n\n");
+    for i in 0..60 {
+        s.push_str(&format!(
+            "def handler_{i}(request, retries={}):\n    \"\"\"Process batch {i} of the ingest queue.\"\"\"\n    return dispatch(request, shard={}, timeout={})\n\n",
+            i % 7,
+            i * 37 % 101,
+            i % 13 + 1
+        ));
+    }
+    s
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Speed {
+    pub gen_tokens: f64,
+    pub gen_ms: f64,
+    pub prompt_tokens: f64,
+    pub prompt_ms: f64,
+}
+
+impl Speed {
+    pub fn gen_tps(&self) -> f64 {
+        if self.gen_ms > 0.0 { self.gen_tokens * 1000.0 / self.gen_ms } else { 0.0 }
+    }
+    pub fn prompt_tps(&self) -> f64 {
+        if self.prompt_ms > 0.0 { self.prompt_tokens * 1000.0 / self.prompt_ms } else { 0.0 }
+    }
+    fn add(&mut self, o: Speed) {
+        self.gen_tokens += o.gen_tokens;
+        self.gen_ms += o.gen_ms;
+        self.prompt_tokens += o.prompt_tokens;
+        self.prompt_ms += o.prompt_ms;
+    }
+}
+
+/// Timings of one answer: the engine's own numbers when present, the wall clock otherwise.
+pub fn speed_of(resp: &Value, wall: Duration) -> Speed {
+    let t = &resp["timings"];
+    match (t["predicted_n"].as_f64(), t["predicted_ms"].as_f64()) {
+        (Some(n), Some(ms)) if ms > 0.0 => Speed {
+            gen_tokens: n,
+            gen_ms: ms,
+            prompt_tokens: t["prompt_n"].as_f64().unwrap_or(0.0),
+            prompt_ms: t["prompt_ms"].as_f64().unwrap_or(0.0),
+        },
+        _ => Speed {
+            gen_tokens: resp["usage"]["completion_tokens"].as_f64().unwrap_or(0.0),
+            gen_ms: wall.as_secs_f64() * 1000.0,
+            ..Default::default()
+        },
+    }
+}
+
+fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32) -> Result<Speed> {
+    let body = json!({
+        "model": alias,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "seed": seed,
+        "stream": false,
+        "cache_prompt": false,
+    });
+    let start = Instant::now();
+    let resp = server::chat(port, &body, 900)?;
+    let speed = speed_of(&resp, start.elapsed());
+    if speed.gen_tokens < 1.0 {
+        return Err(anyhow!("the model returned no tokens"));
+    }
+    Ok(speed)
+}
+
+const CODE_PROMPT: &str = "Write a complete Python module that implements an LRU cache with per-entry TTL, with type hints, docstrings and unit tests. Output the code only.";
+
+/// The standard measurement: a code-writing answer and a long prompt. `soak` adds longer
+/// generations, which is where an unstable draft model crashes.
+pub fn bench(port: u16, alias: &str, soak: bool) -> Result<Speed> {
+    one_chat(port, alias, "Say hello.", 8, 1)?;
+    let mut total = Speed::default();
+    total.add(one_chat(port, alias, CODE_PROMPT, 400, 42)?);
+    total.add(one_chat(port, alias, &long_prompt(), 256, 42)?);
+    if soak {
+        for seed in [7, 8, 9] {
+            total.add(one_chat(port, alias, CODE_PROMPT, 700, seed)?);
+        }
+    }
+    Ok(total)
+}
+
+pub struct Runner<'a> {
+    pub server: &'a Path,
+    pub caps: &'a Caps,
+    pub model: &'a ModelEntry,
+    pub port: u16,
+    pub safety_mib: u64,
+    pub gpu_index: u32,
+}
+
+impl Runner<'_> {
+    /// Start the model with `s`, measure it, and shut it down again.
+    pub fn run(&self, s: &Settings) -> RunResult {
+        let mut r = RunResult {
+            settings: s.clone(),
+            ok: false,
+            error: None,
+            gen_tps: 0.0,
+            prompt_tps: 0.0,
+            own_vram_mib: None,
+            shared_mib: None,
+            spilled: false,
+            offload: None,
+            load_secs: 0.0,
+        };
+        eprint!("  {:<34}", s.label());
+        let alias = paths::slug(&self.model.name);
+        let args = match server::build_args(self.caps, self.model, s, self.port, &alias, self.safety_mib) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                r.error = Some(e.to_string());
+                return r;
+            }
+        };
+        let log = paths::logs_dir().join(format!("tune-{}.log", paths::slug(&s.label())));
+        let before = gpu::query(self.gpu_index);
+        let start = Instant::now();
+        let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
+            let mut child = server::spawn(self.server, &args, &log)?;
+            let sampler = gpu::Sampler::start(self.gpu_index, child.id());
+            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_secs(900)).and_then(|()| {
+                r.load_secs = start.elapsed().as_secs_f64();
+                let speed = bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu));
+                match child.try_wait() {
+                    Ok(Some(status)) => Err(anyhow!("the engine crashed ({status})")),
+                    _ => speed,
+                }
+            });
+            let peaks = sampler.finish();
+            child.kill().ok();
+            child.wait().ok();
+            Ok((measured?, peaks))
+        })();
+        r.offload = std::fs::read(&log).ok().and_then(|b| server::parse_offload(&String::from_utf8_lossy(&b)));
+        self.wait_for_release(before.as_ref());
+
+        match outcome {
+            Ok((speed, peaks)) => {
+                r.ok = true;
+                r.gen_tps = speed.gen_tps();
+                r.prompt_tps = speed.prompt_tps();
+                r.shared_mib = peaks.shared_mib;
+                if let (Some(b), Some(peak)) = (&before, peaks.used_mib) {
+                    r.own_vram_mib = Some(peak.saturating_sub(b.used_mib));
+                    // without the Windows counter, a card filled to the brim is the only sign
+                    let brim = cfg!(windows) && peaks.shared_mib.is_none() && b.total_mib.saturating_sub(peak) < 150;
+                    r.spilled = peaks.shared_mib.is_some_and(|m| m > 300) || brim;
+                }
+                let vram = r.own_vram_mib.map_or("? MiB".into(), |m| format!("{m} MiB"));
+                let layers = r.offload.map_or(String::new(), |(a, b)| format!("  {a}/{b} layers on GPU"));
+                let spill = if r.spilled { "  SPILLED into system RAM" } else { "" };
+                eprintln!("{:>6.1} tok/s  prompt {:>5.0} tok/s  {vram}{layers}{spill}", r.gen_tps, r.prompt_tps);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("failed: {}", msg.lines().next().unwrap_or(""));
+                r.error = Some(msg);
+            }
+        }
+        r
+    }
+
+    /// Give the driver a moment to hand the memory back before the next run measures its baseline.
+    fn wait_for_release(&self, before: Option<&gpu::Gpu>) {
+        let Some(before) = before else { return };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            match gpu::query(self.gpu_index) {
+                Some(now) if now.used_mib > before.used_mib + 200 => std::thread::sleep(Duration::from_millis(300)),
+                _ => return,
+            }
+        }
+    }
+}
+
+pub fn print_table(results: &[RunResult], chosen: Option<usize>) {
+    eprintln!("\n  {:<34}{:>10}{:>12}{:>12}  note", "settings", "tok/s", "prompt t/s", "GPU MiB");
+    for (i, r) in results.iter().enumerate() {
+        let note = if Some(i) == chosen {
+            "<- kept"
+        } else if !r.ok {
+            "failed"
+        } else if r.spilled {
+            "spilled"
+        } else if r.full_gpu() == Some(false) {
+            "partly on CPU"
+        } else {
+            ""
+        };
+        let vram = r.own_vram_mib.map_or("?".into(), |m| m.to_string());
+        eprintln!("  {:<34}{:>10.1}{:>12.0}{:>12}  {note}", r.settings.label(), r.gen_tps, r.prompt_tps, vram);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(ctx: u32, kv: &str, spec: Spec, tps: f64, vram: u64) -> RunResult {
+        RunResult {
+            settings: Settings { ctx, kv: kv.into(), spec, vision: Vision::Off },
+            ok: true,
+            error: None,
+            gen_tps: tps,
+            prompt_tps: 1000.0,
+            own_vram_mib: Some(vram),
+            shared_mib: None,
+            spilled: false,
+            offload: Some((53, 53)),
+            load_secs: 1.0,
+        }
+    }
+
+    #[test]
+    fn prefers_larger_context_among_equally_fast_results() {
+        let r = vec![
+            res(16384, "f16", Spec::None, 52.0, 13500),
+            res(32768, "f16", Spec::None, 51.0, 13900),
+            res(65536, "f16", Spec::None, 30.0, 14400),
+        ];
+        assert_eq!(choose(&r, None, 16384), Some(1));
+    }
+
+    #[test]
+    fn only_picks_what_fits_right_now_and_never_a_spilled_or_failed_run() {
+        let mut r = vec![
+            res(16384, "f16", Spec::None, 50.0, 13500),
+            res(32768, "f16", Spec::None, 50.0, 13900),
+            res(65536, "q8_0", Spec::None, 49.0, 14300),
+        ];
+        assert_eq!(choose(&r, Some(14000), 16384), Some(1));
+        assert_eq!(choose(&r, Some(13000), 16384), None);
+        r[2].spilled = true;
+        r[1].ok = false;
+        assert_eq!(choose(&r, None, 16384), Some(0));
+    }
+
+    #[test]
+    fn a_draft_must_be_clearly_faster_to_win() {
+        let r = vec![res(32768, "f16", Spec::None, 50.0, 13900), res(32768, "f16", Spec::Ngram, 51.0, 13900)];
+        assert_eq!(choose(&r, None, 16384), Some(0));
+        let r = vec![res(32768, "f16", Spec::None, 50.0, 13900), res(32768, "f16", Spec::Draft, 70.0, 15400)];
+        assert_eq!(choose(&r, None, 16384), Some(1));
+        // a fast draft at a small context beats a slow large context: speed comes first
+        let r = vec![res(65536, "f16", Spec::None, 50.0, 14500), res(16384, "f16", Spec::Draft, 75.0, 15000)];
+        assert_eq!(choose(&r, None, 16384), Some(1));
+    }
+
+    #[test]
+    fn falls_back_below_min_ctx_only_when_nothing_else_works() {
+        let r = vec![res(8192, "f16", Spec::None, 60.0, 13000), res(16384, "f16", Spec::None, 20.0, 13900)];
+        assert_eq!(choose(&r, None, 16384), Some(1));
+        assert_eq!(choose(&r, Some(13500), 16384), Some(0));
+    }
+
+    /// A pretend GPU: 14000 MiB for the model, memory grows with context, f16 costs twice q8_0,
+    /// and whatever does not fit is moved to the CPU and runs slowly.
+    fn fake(s: &Settings) -> RunResult {
+        let per_k = if s.kv == "f16" { 20 } else { 10 };
+        let draft = if s.spec == Spec::Draft { 1600 } else { 0 };
+        let need = 12800 + (s.ctx as u64 / 1024) * per_k + draft;
+        let fits = need <= 14000;
+        let mut tps = if fits { 50.0 } else { 18.0 };
+        tps *= match s.spec {
+            Spec::Draft => 1.5,
+            Spec::DraftCpu => 0.8,
+            Spec::Ngram => 1.02,
+            Spec::None => 1.0,
+        };
+        let mut r = res(s.ctx, &s.kv, s.spec, tps, need.min(14000));
+        r.offload = Some((if fits { 53 } else { 40 }, 53));
+        r
+    }
+
+    #[test]
+    fn search_climbs_context_then_switches_kv_type_then_tries_drafts() {
+        let plan = Plan {
+            min_ctx: 16384,
+            max_ctx: 262144,
+            kvs: vec!["f16".into(), "q8_0".into()],
+            vision: Vision::Off,
+            specs: vec![Spec::Ngram, Spec::Draft, Spec::DraftCpu],
+            quick: false,
+        };
+        let mut order = Vec::new();
+        let results = search(&plan, |s| {
+            order.push(s.label());
+            fake(s)
+        });
+        assert_eq!(
+            order,
+            [
+                "ctx 16384 kv f16",
+                "ctx 32768 kv f16",
+                "ctx 65536 kv f16",  // 14080 MiB: no longer fits
+                "ctx 49152 kv f16",  // half-step between the last good and the first bad
+                "ctx 65536 kv q8_0", // quantized cache continues where f16 stopped
+                "ctx 131072 kv q8_0",
+                "ctx 98304 kv q8_0",
+                "ctx 98304 kv q8_0 +ngram",
+                "ctx 98304 kv q8_0 +draft", // draft does not fit beside this context
+                "ctx 16384 kv q8_0 +draft", // so it is retried at the smallest one
+                "ctx 98304 kv q8_0 +draft(cpu)",
+            ]
+        );
+        let kept = &results[choose(&results, None, plan.min_ctx).unwrap()];
+        assert_eq!(kept.settings.label(), "ctx 98304 kv q8_0");
+    }
+
+    #[test]
+    fn search_stops_at_once_when_the_smallest_context_already_needs_the_cpu() {
+        let plan = Plan {
+            min_ctx: 131072,
+            max_ctx: 262144,
+            kvs: vec!["f16".into()],
+            vision: Vision::Off,
+            specs: vec![],
+            quick: true,
+        };
+        let mut runs = 0;
+        search(&plan, |s| {
+            runs += 1;
+            fake(s)
+        });
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn speed_uses_engine_timings_and_falls_back_to_the_clock() {
+        let with = json!({"timings": {"predicted_n": 100, "predicted_ms": 2000.0, "prompt_n": 50, "prompt_ms": 100.0}});
+        let s = speed_of(&with, Duration::from_secs(9));
+        assert_eq!((s.gen_tps(), s.prompt_tps()), (50.0, 500.0));
+        let without = json!({"usage": {"completion_tokens": 30}});
+        assert_eq!(speed_of(&without, Duration::from_secs(3)).gen_tps(), 10.0);
+    }
+}

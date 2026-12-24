@@ -1,0 +1,421 @@
+//! Engines: llama.cpp `llama-server` builds, downloaded from GitHub releases or added from disk.
+//! Flags change between builds, so ember reads each build's `--help` and only uses what it has.
+
+use crate::http;
+use crate::paths::{self, Config, EngineEntry};
+use anyhow::{Context, Result, anyhow, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const DEFAULT_REPO: &str = "ggml-org/llama.cpp";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Os {
+    Windows,
+    Linux,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(windows) { Os::Windows } else { Os::Linux }
+    }
+}
+
+pub fn server_file_name() -> &'static str {
+    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Picked {
+    pub main: String,
+    /// Separate archive with the CUDA runtime libraries, when the release ships one.
+    pub runtime: Option<String>,
+    pub label: String,
+}
+
+fn version_of(name: &str) -> Option<(u32, u32, String)> {
+    let rest = &name[name.find("cuda-")? + 5..];
+    let text: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut parts = text.trim_end_matches('.').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    Some((major, minor, text.trim_end_matches('.').to_string()))
+}
+
+/// Choose the release archive for this machine. `cuda` pins a CUDA version such as "12.4";
+/// without it the newest one wins.
+pub fn pick_assets(names: &[String], os: Os, backend: &str, cuda: Option<&str>) -> Option<Picked> {
+    let os_ok = |n: &str| match os {
+        Os::Windows => n.contains("-win-"),
+        Os::Linux => n.contains("-ubuntu-") || n.contains("-linux-"),
+    };
+    let base_ok = |n: &str| {
+        os_ok(n)
+            && n.contains("x64")
+            && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
+            && !["arm64", "s390x", "android", "snapdragon", "xcframework"].iter().any(|t| n.contains(t))
+    };
+    let other_backends = ["cuda", "vulkan", "sycl", "openvino", "rocm", "opencl", "zdnn", "hip", "metal"];
+    let mut best: Option<(u32, u32, String, &String)> = None;
+    for name in names {
+        let n = name.to_lowercase();
+        if !base_ok(&n) || n.starts_with("cudart") {
+            continue;
+        }
+        let candidate = match backend {
+            "cuda" => match version_of(&n) {
+                Some((ma, mi, text)) if cuda.is_none_or(|want| want == text) => Some((ma, mi, text)),
+                _ => None,
+            },
+            "cpu" => {
+                (n.contains("-cpu-") || !other_backends.iter().any(|b| n.contains(b))).then(|| (0, 0, String::new()))
+            }
+            other => n.contains(other).then(|| (0, 0, String::new())),
+        };
+        if let Some((ma, mi, text)) = candidate
+            && best.as_ref().is_none_or(|b| (ma, mi) > (b.0, b.1))
+        {
+            best = Some((ma, mi, text, name));
+        }
+    }
+    let (_, _, text, main) = best?;
+    let runtime = (backend == "cuda")
+        .then(|| {
+            names.iter().find(|name| {
+                let n = name.to_lowercase();
+                n.starts_with("cudart") && base_ok(&n) && version_of(&n).is_some_and(|v| v.2 == text)
+            })
+        })
+        .flatten()
+        .cloned();
+    Some(Picked { main: main.clone(), runtime, label: format!("{backend}{text}") })
+}
+
+/// What a build of llama-server supports, read from its `--help` text.
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    help: String,
+}
+
+impl Caps {
+    pub fn from_help(help: impl Into<String>) -> Caps {
+        Caps { help: help.into() }
+    }
+
+    pub fn contains(&self, text: &str) -> bool {
+        self.help.contains(text)
+    }
+
+    /// True when `word` appears as a whole flag or value: `--fit` does not match `--fit-target`.
+    pub fn has(&self, word: &str) -> bool {
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let mut from = 0;
+        while let Some(i) = self.help[from..].find(word) {
+            let (start, end) = (from + i, from + i + word.len());
+            let before = self.help[..start].chars().next_back();
+            let after = self.help[end..].chars().next();
+            if !before.is_some_and(part) && !after.is_some_and(part) {
+                return true;
+            }
+            from = end;
+        }
+        false
+    }
+}
+
+fn github_json(url: &str) -> Result<serde_json::Value> {
+    let token = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")).ok();
+    http::get_json(url, token.as_deref())
+}
+
+fn asset_list(release: &serde_json::Value) -> Vec<(String, String)> {
+    release["assets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(p),
+                Ok(_) if entry.file_name() == name => return Some(p),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract(archive: &Path, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::File::open(archive)?;
+    let name = archive.to_string_lossy();
+    if name.ends_with(".zip") {
+        zip::ZipArchive::new(file)?.extract(dir)?;
+    } else {
+        tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(dir)?;
+    }
+    Ok(())
+}
+
+/// Move every file below `from` so it sits next to the server binary.
+fn flatten_into(from: &Path, to: &Path) -> Result<()> {
+    let mut stack = vec![from.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)?.flatten() {
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
+            } else {
+                let target = to.join(entry.file_name());
+                if !target.exists() {
+                    std::fs::rename(entry.path(), target)?;
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(from).ok();
+    Ok(())
+}
+
+fn help_file(server: &Path) -> PathBuf {
+    server.with_file_name("ember-help.txt")
+}
+
+/// Run `llama-server --help`, which also proves the binary starts on this machine.
+fn probe(server: &Path) -> Result<Caps> {
+    let out =
+        Command::new(server).arg("--help").output().with_context(|| format!("cannot run {}", server.display()))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !text.contains("--port") {
+        bail!(
+            "{} did not print its help (exit {:?}). A missing DLL or an old GPU driver is the usual cause.\n{}",
+            server.display(),
+            out.status.code(),
+            text.lines().rev().take(8).collect::<Vec<_>>().join("\n")
+        );
+    }
+    std::fs::write(help_file(server), &text).ok();
+    Ok(Caps::from_help(text))
+}
+
+pub fn caps(entry: &EngineEntry) -> Result<Caps> {
+    match std::fs::read_to_string(help_file(&entry.server)) {
+        Ok(text) if text.contains("--port") => Ok(Caps::from_help(text)),
+        _ => probe(&entry.server),
+    }
+}
+
+pub struct InstallOpts {
+    pub repo: String,
+    pub tag: Option<String>,
+    pub stable: bool,
+    pub backend: String,
+    pub cuda: Option<String>,
+}
+
+impl Default for InstallOpts {
+    fn default() -> Self {
+        InstallOpts { repo: DEFAULT_REPO.into(), tag: None, stable: false, backend: "cuda".into(), cuda: None }
+    }
+}
+
+/// Download a build, unpack it, check that it runs and make it the active engine.
+pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
+    let api = format!("https://api.github.com/repos/{}", opts.repo);
+    let os = Os::current();
+    let pick = |rel: &serde_json::Value| {
+        let assets = asset_list(rel);
+        let names: Vec<String> = assets.iter().map(|a| a.0.clone()).collect();
+        pick_assets(&names, os, &opts.backend, opts.cuda.as_deref()).map(|p| (p, assets))
+    };
+
+    let mut tag = opts.tag.clone();
+    if tag.is_none() && opts.stable {
+        let latest = github_json(&format!("{api}/releases/latest"))?;
+        // llama.cpp's versioned releases carry only a pointer to the build they were cut from
+        tag = match asset_list(&latest).into_iter().find(|a| a.0 == "nightly-tag.txt") {
+            Some((_, url)) => {
+                let mut resp = http::agent(30).get(&url).call()?;
+                Some(resp.body_mut().read_to_string()?.trim().to_string())
+            }
+            None => latest["tag_name"].as_str().map(str::to_string),
+        };
+    }
+    let release = match &tag {
+        Some(t) => github_json(&format!("{api}/releases/tags/{t}"))?,
+        None => github_json(&format!("{api}/releases?per_page=20"))?
+            .as_array()
+            .and_then(|list| list.iter().find(|r| pick(r).is_some()).cloned())
+            .ok_or_else(|| {
+                anyhow!("no recent release of {} has a {} build for this system", opts.repo, opts.backend)
+            })?,
+    };
+    let tag = release["tag_name"].as_str().unwrap_or("unknown").to_string();
+    let (picked, assets) = pick(&release).ok_or_else(|| {
+        anyhow!(
+            "release {tag} of {} has no {} build for this system (see `--backend`, `--cuda`)",
+            opts.repo,
+            opts.backend
+        )
+    })?;
+    let url_of = |name: &str| assets.iter().find(|a| a.0 == name).map(|a| a.1.clone()).unwrap();
+
+    let owner = opts.repo.split('/').next().unwrap_or("");
+    let prefix = if opts.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
+    let name = format!("{prefix}{}-{}", paths::slug(&tag), picked.label);
+    let dir = paths::engines_dir().join(&name);
+
+    if find_file(&dir, server_file_name()).is_none() {
+        eprintln!("Downloading engine {name} from {}", opts.repo);
+        let tmp = paths::engines_dir().join("_download");
+        let main_archive = tmp.join(&picked.main);
+        http::download(&url_of(&picked.main), &main_archive, None)?;
+        extract(&main_archive, &dir).with_context(|| format!("cannot unpack {}", picked.main))?;
+        let server = find_file(&dir, server_file_name())
+            .ok_or_else(|| anyhow!("{} has no {}", picked.main, server_file_name()))?;
+        if let Some(rt) = &picked.runtime {
+            let rt_archive = tmp.join(rt);
+            http::download(&url_of(rt), &rt_archive, None)?;
+            let rt_dir = dir.join("_runtime");
+            extract(&rt_archive, &rt_dir).with_context(|| format!("cannot unpack {rt}"))?;
+            flatten_into(&rt_dir, server.parent().unwrap())?;
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+    let server = find_file(&dir, server_file_name()).context("engine has no server binary")?;
+    probe(&server)?;
+    cfg.engines.insert(name.clone(), EngineEntry { server, tag, source: opts.repo.clone() });
+    cfg.engine = Some(name.clone());
+    cfg.save()?;
+    Ok(name)
+}
+
+/// Register a build that is already on disk (a folder or the server binary itself).
+pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String> {
+    let server = if path.is_dir() {
+        find_file(path, server_file_name())
+            .ok_or_else(|| anyhow!("no {} under {}", server_file_name(), path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    let server = std::path::absolute(&server)?;
+    probe(&server)?;
+    let name = name.unwrap_or_else(|| {
+        paths::slug(&server.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy())
+    });
+    cfg.engines.insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into() });
+    cfg.engine = Some(name.clone());
+    cfg.save()?;
+    Ok(name)
+}
+
+pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
+    if cfg.engines.remove(name).is_none() {
+        bail!("no engine named {name}");
+    }
+    let dir = paths::engines_dir().join(name);
+    if dir.starts_with(paths::engines_dir()) && dir.is_dir() {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("cannot delete {}", dir.display()))?;
+    }
+    if cfg.engine.as_deref() == Some(name) {
+        cfg.engine = cfg.engines.keys().next_back().cloned();
+    }
+    cfg.save()
+}
+
+/// The active engine, installing the newest llama.cpp build first when there is none.
+pub fn active(cfg: &mut Config) -> Result<(String, EngineEntry)> {
+    if let Some(name) = &cfg.engine
+        && let Some(e) = cfg.engines.get(name)
+    {
+        if !e.server.exists() {
+            bail!("engine {name} is missing ({}); run `ember engine install`", e.server.display());
+        }
+        return Ok((name.clone(), e.clone()));
+    }
+    eprintln!("No engine installed yet.");
+    let name = install(cfg, &InstallOpts::default())?;
+    Ok((name.clone(), cfg.engines[&name].clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names() -> Vec<String> {
+        [
+            "cudart-llama-b13681-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "cudart-llama-b13681-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+            "cudart-llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "cudart-llama-bin-win-cuda-12.4-x64.zip",
+            "cudart-llama-bin-win-cuda-13.5-arm64.zip",
+            "cudart-llama-bin-win-cuda-13.5-x64.zip",
+            "llama-b13681-bin-macos-arm64.tar.gz",
+            "llama-b13681-bin-ubuntu-26.04-s390x.tar.gz",
+            "llama-b13681-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "llama-b13681-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+            "llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "llama-b13681-bin-ubuntu-vulkan-x64.tar.gz",
+            "llama-b13681-bin-ubuntu-x64.tar.gz",
+            "llama-b13681-bin-win-cpu-arm64.zip",
+            "llama-b13681-bin-win-cpu-x64.zip",
+            "llama-b13681-bin-win-cuda-12.4-x64.zip",
+            "llama-b13681-bin-win-cuda-13.5-arm64.zip",
+            "llama-b13681-bin-win-cuda-13.5-x64.zip",
+            "llama-b13681-bin-win-vulkan-x64.zip",
+            "llama-b13681-ui.tar.gz",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn picks_newest_cuda_build_with_its_runtime() {
+        let p = pick_assets(&names(), Os::Windows, "cuda", None).unwrap();
+        assert_eq!(p.main, "llama-b13681-bin-win-cuda-13.5-x64.zip");
+        assert_eq!(p.runtime.as_deref(), Some("cudart-llama-bin-win-cuda-13.5-x64.zip"));
+        assert_eq!(p.label, "cuda13.5");
+        let l = pick_assets(&names(), Os::Linux, "cuda", None).unwrap();
+        assert_eq!(l.main, "llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz");
+        assert_eq!(l.runtime.as_deref(), Some("cudart-llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz"));
+    }
+
+    #[test]
+    fn honours_a_pinned_cuda_version_and_other_backends() {
+        let p = pick_assets(&names(), Os::Windows, "cuda", Some("12.4")).unwrap();
+        assert_eq!(p.main, "llama-b13681-bin-win-cuda-12.4-x64.zip");
+        assert_eq!(p.runtime.as_deref(), Some("cudart-llama-bin-win-cuda-12.4-x64.zip"));
+        assert_eq!(pick_assets(&names(), Os::Windows, "cuda", Some("11.7")), None);
+        assert_eq!(
+            pick_assets(&names(), Os::Windows, "vulkan", None).unwrap().main,
+            "llama-b13681-bin-win-vulkan-x64.zip"
+        );
+        assert_eq!(pick_assets(&names(), Os::Windows, "cpu", None).unwrap().main, "llama-b13681-bin-win-cpu-x64.zip");
+        assert_eq!(pick_assets(&names(), Os::Linux, "cpu", None).unwrap().main, "llama-b13681-bin-ubuntu-x64.tar.gz");
+    }
+
+    #[test]
+    fn flags_match_whole_words_only() {
+        let c = Caps::from_help(
+            "-fit, --fit [on|off]   adjust\n-fitt, --fit-target MiB\n--spec-type none,draft-simple,draft-dflash2,ngram-mod\n--draft, --draft-n N  removed",
+        );
+        assert!(c.has("--fit"));
+        assert!(c.has("--fit-target"));
+        assert!(c.has("draft-dflash2"));
+        assert!(!c.has("draft-dflash"));
+        assert!(c.has("ngram-mod"));
+        assert!(!c.has("--fit-ctx"));
+        assert!(!Caps::default().has("--fit"));
+    }
+}

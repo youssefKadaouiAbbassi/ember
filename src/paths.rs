@@ -1,0 +1,185 @@
+//! Where ember keeps its files, and the config and state it stores there.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub fn user_home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    PathBuf::from(std::env::var_os(var).unwrap_or_else(|| ".".into()))
+}
+
+/// Root of everything ember stores. `EMBER_HOME` overrides the per-user default.
+pub fn home() -> PathBuf {
+    if let Some(p) = std::env::var_os("EMBER_HOME") {
+        return PathBuf::from(p);
+    }
+    if cfg!(windows)
+        && let Some(p) = std::env::var_os("LOCALAPPDATA")
+    {
+        return PathBuf::from(p).join("ember");
+    }
+    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(p).join("ember");
+    }
+    user_home().join(".local").join("share").join("ember")
+}
+
+pub fn engines_dir() -> PathBuf {
+    home().join("engines")
+}
+pub fn models_dir() -> PathBuf {
+    home().join("models")
+}
+pub fn logs_dir() -> PathBuf {
+    home().join("logs")
+}
+pub fn tune_file(model: &str) -> PathBuf {
+    home().join("tune").join(format!("{}.json", slug(model)))
+}
+fn config_file() -> PathBuf {
+    home().join("config.json")
+}
+fn state_file() -> PathBuf {
+    home().join("state.json")
+}
+
+/// Lowercase letters, digits and dashes only: safe as a file name, an API alias and a config key.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct EngineEntry {
+    /// Absolute path of the llama-server binary.
+    pub server: PathBuf,
+    pub tag: String,
+    pub source: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ModelEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub mmproj: Option<PathBuf>,
+    pub draft: Option<PathBuf>,
+    pub repo: Option<String>,
+    /// Extra llama-server arguments always added for this model.
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub engine: Option<String>,
+    pub engines: BTreeMap<String, EngineEntry>,
+    pub models: Vec<ModelEntry>,
+    pub default_model: Option<String>,
+    pub port: u16,
+    /// GPU memory (MiB) that must stay free after the model is loaded.
+    pub safety_mib: u64,
+    /// Smallest context ember accepts when picking settings.
+    pub min_ctx: u32,
+    pub gpu_index: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            engine: None,
+            engines: BTreeMap::new(),
+            models: Vec::new(),
+            default_model: None,
+            port: 9931,
+            safety_mib: 512,
+            min_ctx: 16384,
+            gpu_index: 0,
+        }
+    }
+}
+
+/// The server ember started, if any.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct State {
+    pub pid: u32,
+    pub port: u16,
+    pub model: String,
+    pub alias: String,
+    pub engine: String,
+    pub ctx: u32,
+    pub label: String,
+    pub vision: bool,
+    pub args: Vec<String>,
+    pub started_unix: u64,
+    pub log: PathBuf,
+}
+
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(serde_json::from_str(&s).with_context(|| format!("{} is not valid", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// Write through a temporary file so a crash never leaves a half-written file.
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
+        .with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
+impl Config {
+    pub fn load() -> Result<Config> {
+        Ok(load_json(&config_file())?.unwrap_or_default())
+    }
+    pub fn save(&self) -> Result<()> {
+        save_json(&config_file(), self)
+    }
+}
+
+impl State {
+    pub fn load() -> Result<Option<State>> {
+        load_json(&state_file())
+    }
+    pub fn save(&self) -> Result<()> {
+        save_json(&state_file(), self)
+    }
+    pub fn clear() {
+        let _ = std::fs::remove_file(state_file());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_is_safe_for_files_and_aliases() {
+        assert_eq!(slug("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M"), "muse-glimmer-1.5-30b-uncensored-q3-k-m");
+        assert_eq!(slug("  a//b  "), "a-b");
+    }
+
+    #[test]
+    fn old_config_without_new_fields_still_loads() {
+        let c: Config = serde_json::from_str(r#"{"port": 1234}"#).unwrap();
+        assert_eq!(c.port, 1234);
+        assert_eq!(c.min_ctx, 16384);
+        assert_eq!(c.safety_mib, 512);
+    }
+}

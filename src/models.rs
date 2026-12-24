@@ -1,0 +1,200 @@
+//! The models ember knows about: files it downloaded and files registered from anywhere on disk.
+
+use crate::gguf;
+use crate::paths::{Config, ModelEntry};
+use anyhow::{Result, anyhow, bail};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Kind {
+    Model,
+    Projector,
+    Draft,
+}
+
+pub fn classify(file_name: &str) -> Kind {
+    let n = file_name.to_lowercase();
+    if n.contains("mmproj") {
+        Kind::Projector
+    } else if ["dflash", "dspark", "eagle3", "draft"].iter().any(|t| n.contains(t)) {
+        Kind::Draft
+    } else {
+        Kind::Model
+    }
+}
+
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count()
+}
+
+fn base_name(file_name: &str) -> &str {
+    let n = file_name;
+    for prefix in ["mmproj-", "dflash-", "dspark-", "draft-"] {
+        if n.len() > prefix.len() && n[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return &n[prefix.len()..];
+        }
+    }
+    n
+}
+
+/// From the files next to a model, pick its image projector and its draft model.
+/// `files` holds (file name, size in bytes).
+pub fn pick_companions(model: &str, files: &[(String, u64)]) -> (Option<String>, Option<String>) {
+    let related = |kind: Kind| -> Vec<&(String, u64)> {
+        let all: Vec<_> =
+            files.iter().filter(|f| f.0.to_lowercase().ends_with(".gguf") && classify(&f.0) == kind).collect();
+        // in a folder shared by several models, only take files named after this one
+        let named: Vec<_> = all.iter().copied().filter(|f| common_prefix(base_name(&f.0), model) >= 8).collect();
+        if named.is_empty() && all.len() == 1 { all } else { named }
+    };
+    let is_plain_f16 = |n: &str| {
+        let n = n.to_lowercase();
+        n.contains("f16") && !n.contains("bf16")
+    };
+    // plain F16 projectors also run well on the CPU, where ember puts them by default
+    let projector = related(Kind::Projector)
+        .into_iter()
+        .max_by_key(|f| (common_prefix(base_name(&f.0), model), is_plain_f16(&f.0)))
+        .map(|f| f.0.clone());
+    let draft = related(Kind::Draft)
+        .into_iter()
+        .max_by_key(|f| (common_prefix(base_name(&f.0), model), std::cmp::Reverse(f.1)))
+        .map(|f| f.0.clone());
+    (projector, draft)
+}
+
+fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(dir) = model.parent() else {
+        return (None, None);
+    };
+    let files: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len()))).collect()
+        })
+        .unwrap_or_default();
+    let name = model.file_name().unwrap_or_default().to_string_lossy();
+    let (p, d) = pick_companions(&name, &files);
+    (p.map(|f| dir.join(f)), d.map(|f| dir.join(f)))
+}
+
+/// Register a GGUF file that is already on disk. Nothing is copied.
+pub fn add(
+    cfg: &mut Config,
+    path: &Path,
+    name: Option<String>,
+    mmproj: Option<PathBuf>,
+    draft: Option<PathBuf>,
+    repo: Option<String>,
+) -> Result<ModelEntry> {
+    let path = std::path::absolute(path)?;
+    let meta = gguf::read(&path)?;
+    if meta.is_projector() || classify(&path.file_name().unwrap_or_default().to_string_lossy()) != Kind::Model {
+        bail!("{} is an image projector or a draft model, not a chat model; add the main model file", path.display());
+    }
+    if !meta.has_chat_template() {
+        eprintln!("note: this file carries no chat template; chat may need `--chat-template-file` in its extra_args");
+    }
+    for extra in [&mmproj, &draft].into_iter().flatten() {
+        gguf::read(extra)?;
+    }
+    let (found_proj, found_draft) = discover(&path);
+    let name = name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let old = cfg.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
+    let entry = ModelEntry {
+        name: name.clone(),
+        path: path.clone(),
+        mmproj: mmproj.or(found_proj),
+        draft: draft.or(found_draft),
+        repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
+        extra_args: old.map(|m| m.extra_args).unwrap_or_default(),
+    };
+    cfg.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);
+    cfg.models.push(entry.clone());
+    if cfg.default_model.is_none() {
+        cfg.default_model = Some(name);
+    }
+    cfg.save()?;
+    Ok(entry)
+}
+
+/// Find a model by name (exact, then unique partial match) or by file path.
+pub fn resolve(cfg: &mut Config, query: Option<&str>) -> Result<ModelEntry> {
+    let list = || cfg.models.iter().map(|m| format!("  {}", m.name)).collect::<Vec<_>>().join("\n");
+    let Some(q) = query else {
+        if let Some(d) = &cfg.default_model
+            && let Some(m) = cfg.models.iter().find(|m| &m.name == d)
+        {
+            return Ok(m.clone());
+        }
+        return match cfg.models.len() {
+            0 => Err(anyhow!("no model yet: `ember add <file.gguf>` or `ember pull <repo>`")),
+            1 => Ok(cfg.models[0].clone()),
+            _ => Err(anyhow!("several models are registered, name one:\n{}", list())),
+        };
+    };
+    if let Some(m) = cfg.models.iter().find(|m| m.name.eq_ignore_ascii_case(q)) {
+        return Ok(m.clone());
+    }
+    let path = Path::new(q);
+    if path.is_file() {
+        let abs = std::path::absolute(path)?;
+        if let Some(m) = cfg.models.iter().find(|m| m.path == abs) {
+            return Ok(m.clone());
+        }
+        return add(cfg, path, None, None, None, None);
+    }
+    let ql = q.to_lowercase();
+    let hits: Vec<_> = cfg.models.iter().filter(|m| m.name.to_lowercase().contains(&ql)).collect();
+    match hits.len() {
+        1 => Ok(hits[0].clone()),
+        0 => Err(anyhow!("no model matches \"{q}\". Registered:\n{}", list())),
+        _ => Err(anyhow!("\"{q}\" matches several models, be more specific:\n{}", list())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(names: &[(&str, u64)]) -> Vec<(String, u64)> {
+        names.iter().map(|(n, s)| (n.to_string(), *s)).collect()
+    }
+
+    #[test]
+    fn finds_projector_and_smallest_draft_for_the_test_model() {
+        let files = f(&[
+            ("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M.gguf", 13_680_542_176),
+            ("Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", 15_218_454_464),
+            ("mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf", 3_852_786_720),
+            ("mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf", 3_849_174_048),
+            ("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2_959_526_912),
+            ("dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", 1_573_620_736),
+            ("README.md", 19_064),
+        ]);
+        let (p, d) = pick_companions("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M.gguf", &files);
+        assert_eq!(p.as_deref(), Some("mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf"));
+        assert_eq!(d.as_deref(), Some("dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"));
+    }
+
+    #[test]
+    fn ignores_companions_of_other_models_in_a_shared_folder() {
+        let files = f(&[
+            ("Qwen4-35B-Q4_K_M.gguf", 1),
+            ("mmproj-Gemma-5-12B-F16.gguf", 1),
+            ("mmproj-Llava-Next-F16.gguf", 1),
+            ("dflash-Gemma-5-12B-Q4_0.gguf", 1),
+            ("dflash-Other-Q4_0.gguf", 1),
+        ]);
+        assert_eq!(pick_companions("Qwen4-35B-Q4_K_M.gguf", &files), (None, None));
+        // a lone projector in the model's own folder is taken even when named differently
+        let lone = f(&[("model-q4.gguf", 1), ("mmproj-model-f16.gguf", 1)]);
+        assert_eq!(pick_companions("model-q4.gguf", &lone).0.as_deref(), Some("mmproj-model-f16.gguf"));
+    }
+
+    #[test]
+    fn classifies_file_names() {
+        assert_eq!(classify("mmproj-X-BF16.gguf"), Kind::Projector);
+        assert_eq!(classify("dflash-X-Q4_0.gguf"), Kind::Draft);
+        assert_eq!(classify("X-Uncensored-Q3_K_M.gguf"), Kind::Model);
+    }
+}

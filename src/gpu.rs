@@ -1,0 +1,160 @@
+//! GPU memory readings: dedicated memory from nvidia-smi (ships with the driver) and, on
+//! Windows, the "shared" memory a process spilled into when the card ran out.
+
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gpu {
+    pub name: String,
+    pub total_mib: u64,
+    pub used_mib: u64,
+    pub driver: String,
+}
+
+/// Parses one line of `nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version
+/// --format=csv,noheader,nounits`.
+pub fn parse_smi(line: &str) -> Option<Gpu> {
+    let f: Vec<&str> = line.trim().split(',').map(str::trim).collect();
+    if f.len() < 4 {
+        return None;
+    }
+    Some(Gpu {
+        name: f[0].to_string(),
+        total_mib: f[1].parse().ok()?,
+        used_mib: f[2].parse().ok()?,
+        driver: f[3].to_string(),
+    })
+}
+
+/// None when there is no NVIDIA card or nvidia-smi cannot be run.
+pub fn query(index: u32) -> Option<Gpu> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
+        .arg(format!("--id={index}"))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_smi(String::from_utf8_lossy(&out.stdout).lines().next()?)
+}
+
+/// System RAM (MiB) that process `pid` is using as overflow GPU memory. Windows only; a value
+/// well above zero means the model no longer fits on the card and everything slows down.
+#[cfg(windows)]
+pub fn shared_mib(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::System::Performance::*;
+    let path: Vec<u16> = "\\GPU Process Memory(*)\\Shared Usage\0".encode_utf16().collect();
+    let prefix: Vec<u16> = format!("pid_{pid}_").encode_utf16().collect();
+    // SAFETY: plain PDH calls on handles owned by this function; the item buffer is sized and
+    // aligned as PDH asks, and item names are NUL-terminated strings inside that buffer.
+    unsafe {
+        let mut query: PDH_HQUERY = std::ptr::null_mut();
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+            return None;
+        }
+        let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
+        let mut result = None;
+        if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0 && PdhCollectQueryData(query) == 0 {
+            let (mut size, mut count) = (0u32, 0u32);
+            let rc = PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, std::ptr::null_mut());
+            if rc == PDH_MORE_DATA && size > 0 {
+                let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, items) == 0 {
+                    let mut bytes = 0u64;
+                    for i in 0..count as usize {
+                        let item = &*items.add(i);
+                        let mut len = 0;
+                        while *item.szName.add(len) != 0 {
+                            len += 1;
+                        }
+                        let name = std::slice::from_raw_parts(item.szName, len);
+                        if name.starts_with(&prefix) && item.FmtValue.CStatus == 0 {
+                            bytes += item.FmtValue.Anonymous.largeValue.max(0) as u64;
+                        }
+                    }
+                    result = Some(bytes >> 20);
+                }
+            }
+        }
+        PdhCloseQuery(query);
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shared_mib(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Watches GPU memory in the background while a model loads and runs, keeping the peaks.
+pub struct Sampler {
+    stop: Arc<AtomicBool>,
+    peak_used: Arc<AtomicU64>,
+    peak_shared: Arc<AtomicU64>,
+    saw_shared: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub struct Peaks {
+    pub used_mib: Option<u64>,
+    pub shared_mib: Option<u64>,
+}
+
+impl Sampler {
+    pub fn start(gpu_index: u32, pid: u32) -> Sampler {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak_used = Arc::new(AtomicU64::new(0));
+        let peak_shared = Arc::new(AtomicU64::new(0));
+        let saw_shared = Arc::new(AtomicBool::new(false));
+        let (s, u, sh, saw) = (stop.clone(), peak_used.clone(), peak_shared.clone(), saw_shared.clone());
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                if let Some(g) = query(gpu_index) {
+                    u.fetch_max(g.used_mib, Ordering::Relaxed);
+                }
+                if let Some(v) = shared_mib(pid) {
+                    saw.store(true, Ordering::Relaxed);
+                    sh.fetch_max(v, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        Sampler { stop, peak_used, peak_shared, saw_shared, thread: Some(thread) }
+    }
+
+    pub fn finish(mut self) -> Peaks {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let used = self.peak_used.load(Ordering::Relaxed);
+        Peaks {
+            used_mib: (used > 0).then_some(used),
+            shared_mib: self.saw_shared.load(Ordering::Relaxed).then(|| self.peak_shared.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nvidia_smi_csv() {
+        let g = parse_smi("NVIDIA GeForce RTX 4080 SUPER, 16376, 1432, 620.85\r\n").unwrap();
+        assert_eq!((g.total_mib, g.used_mib), (16376, 1432));
+        assert_eq!(g.name, "NVIDIA GeForce RTX 4080 SUPER");
+        assert_eq!(g.driver, "620.85");
+    }
+
+    #[test]
+    fn rejects_error_text() {
+        assert_eq!(parse_smi("NVIDIA-SMI has failed because it couldn't communicate with the driver"), None);
+        assert_eq!(parse_smi("GPU, [N/A], [N/A], 1.0"), None);
+    }
+}

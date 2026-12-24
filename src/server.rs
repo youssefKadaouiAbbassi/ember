@@ -1,0 +1,365 @@
+//! Building the llama-server command line, starting it detached, and stopping it for good.
+
+use crate::engine::Caps;
+use crate::paths::{self, ModelEntry, State};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Spec {
+    /// no speculative decoding
+    None,
+    /// guesses repeated text from the conversation itself; needs no extra model or memory
+    Ngram,
+    /// draft model on the GPU
+    Draft,
+    /// draft model on the CPU
+    DraftCpu,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Vision {
+    /// no image input
+    Off,
+    /// image projector in system RAM (costs no GPU memory)
+    Cpu,
+    /// image projector on the GPU
+    Gpu,
+}
+
+/// One way of running a model: what ember measures and remembers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub ctx: u32,
+    /// KV cache type: f16 (full precision), q8_0, q4_0 ...
+    pub kv: String,
+    pub spec: Spec,
+    pub vision: Vision,
+}
+
+impl Settings {
+    pub fn label(&self) -> String {
+        let spec = match self.spec {
+            Spec::None => "",
+            Spec::Ngram => " +ngram",
+            Spec::Draft => " +draft",
+            Spec::DraftCpu => " +draft(cpu)",
+        };
+        format!("ctx {} kv {}{spec}", self.ctx, self.kv)
+    }
+}
+
+pub fn build_args(
+    caps: &Caps,
+    model: &ModelEntry,
+    s: &Settings,
+    port: u16,
+    alias: &str,
+    safety_mib: u64,
+) -> Result<Vec<String>> {
+    let mut a: Vec<String> = Vec::new();
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+
+    push(&["-m", &path(&model.path), "--host", "127.0.0.1", "--port", &port.to_string()]);
+    push(&["--alias", alias, "-c", &s.ctx.to_string(), "-np", "1"]);
+    if caps.has("--jinja") {
+        push(&["--jinja"]);
+    }
+    if caps.has("--log-verbosity") {
+        // level 4 is where the engine reports how many layers went to the GPU
+        push(&["-lv", "4"]);
+    }
+    if caps.has("--flash-attn") {
+        // older builds take the flag alone, newer ones want a value
+        if caps.contains("--flash-attn [") { push(&["-fa", "on"]) } else { push(&["-fa"]) }
+    }
+    if s.kv != "f16" {
+        push(&["-ctk", &s.kv, "-ctv", &s.kv]);
+    }
+    if caps.has("--fit") {
+        // llama.cpp keeps every layer on the GPU when it fits and moves the rest to the CPU
+        // when it does not, always leaving `safety_mib` free
+        push(&["--fit", "on", "--fit-target", &safety_mib.to_string()]);
+    } else {
+        push(&["-ngl", "99"]);
+    }
+
+    if s.vision != Vision::Off {
+        let proj = model.mmproj.as_ref().ok_or_else(|| {
+            anyhow!("{} has no image projector; add one with `ember add <model> --mmproj <file>`", model.name)
+        })?;
+        push(&["--mmproj", &path(proj)]);
+        if s.vision == Vision::Cpu && caps.has("--no-mmproj-offload") {
+            push(&["--no-mmproj-offload"]);
+        }
+    }
+
+    match s.spec {
+        Spec::None => {}
+        Spec::Ngram => {
+            if !caps.has("ngram-mod") {
+                bail!("this engine has no ngram-mod speculative decoding");
+            }
+            push(&["--spec-type", "ngram-mod"]);
+        }
+        Spec::Draft | Spec::DraftCpu => {
+            let draft = model.draft.as_ref().ok_or_else(|| {
+                anyhow!("{} has no draft model; add one with `ember add <model> --draft <file>`", model.name)
+            })?;
+            push(&["-md", &path(draft)]);
+            let block = draft.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy().to_lowercase();
+                n.contains("dflash") || n.contains("dspark")
+            });
+            if block {
+                // `draft-dflash` runs every DFlash-family draft with the driver its head needs
+                let ty = ["draft-dflash", "draft-dflash2"].into_iter().find(|t| caps.has(t));
+                let ty = ty.ok_or_else(|| anyhow!("this engine cannot run DFlash draft models; update it"))?;
+                push(&["--spec-type", ty]);
+                if caps.has("--spec-draft-n-max") {
+                    push(&["--spec-draft-n-max", "15"]);
+                }
+            } else if caps.has("draft-simple") {
+                push(&["--spec-type", "draft-simple"]);
+            }
+            if s.spec == Spec::DraftCpu {
+                push(&[if caps.has("--spec-draft-ngl") { "--spec-draft-ngl" } else { "-ngld" }, "0"]);
+            }
+        }
+    }
+    a.extend(model.extra_args.iter().cloned());
+    Ok(a)
+}
+
+/// Start llama-server on its own: it keeps running after ember exits and has no window.
+pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let out = std::fs::File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
+    let dir = server.parent().unwrap_or(Path::new("."));
+    let mut cmd = Command::new(server);
+    cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        let mut libs = std::ffi::OsString::from(dir);
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+            libs.push(":");
+            libs.push(old);
+        }
+        cmd.env("LD_LIBRARY_PATH", libs);
+    }
+    cmd.spawn().with_context(|| format!("cannot start {}", server.display()))
+}
+
+pub fn log_tail(log: &Path, lines: usize) -> String {
+    let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+pub fn healthy(port: u16) -> bool {
+    crate::http::agent(3)
+        .get(&format!("http://127.0.0.1:{port}/health"))
+        .call()
+        .is_ok_and(|r| r.status().as_u16() == 200)
+}
+
+/// Wait until the model is loaded and the server answers, or explain why it did not.
+pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!(
+                "the engine stopped while loading ({status}). Last lines of {}:\n{}",
+                log.display(),
+                log_tail(log, 25)
+            );
+        }
+        if healthy(port) {
+            return Ok(());
+        }
+        if start.elapsed() > timeout {
+            child.kill().ok();
+            child.wait().ok();
+            bail!("the model did not finish loading within {} s; see {}", timeout.as_secs(), log.display());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// "offloaded 53/53 layers to GPU" from the engine log, when it prints it.
+pub fn parse_offload(log_text: &str) -> Option<(u32, u32)> {
+    let line = log_text.lines().rev().find(|l| l.contains("offloaded ") && l.contains(" layers"))?;
+    let rest = &line[line.find("offloaded ")? + 10..];
+    let (a, b) = rest.split_whitespace().next()?.split_once('/')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// One chat request to the running model.
+pub fn chat(port: u16, body: &Value, timeout_secs: u64) -> Result<Value> {
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let mut resp = crate::http::agent(timeout_secs)
+        .post(&url)
+        .send_json(body)
+        .context("the model server did not answer (it may have crashed)")?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().with_config().limit(64 << 20).read_to_string()?;
+    if status != 200 {
+        bail!("the model server answered HTTP {status}: {}", text.chars().take(400).collect::<String>());
+    }
+    serde_json::from_str(&text).context("the model server returned something that is not JSON")
+}
+
+fn system_with(pids: Option<&[Pid]>) -> Result<System> {
+    let mut sys = System::new().map_err(|e| anyhow!("cannot list processes: {e}"))?;
+    match pids {
+        Some(p) => sys.refresh_processes(ProcessesToUpdate::Some(p), true),
+        None => sys.refresh_processes(ProcessesToUpdate::All, true),
+    };
+    Ok(sys)
+}
+
+fn is_server(exe: Option<&Path>) -> bool {
+    exe.and_then(|p| p.file_stem()).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("llama-server"))
+}
+
+/// The recorded server, if its process is still alive.
+pub fn running() -> Option<State> {
+    let state = State::load().ok()??;
+    let pid = Pid::from_u32(state.pid);
+    let alive = match system_with(Some(&[pid])) {
+        Ok(sys) => sys.process(pid).is_some_and(|p| is_server(p.exe()) || p.exe().is_none()),
+        Err(_) => healthy(state.port),
+    };
+    if !alive {
+        State::clear();
+        return None;
+    }
+    Some(state)
+}
+
+/// Stop every llama-server ember started, including ones left behind by a crash. Returns their PIDs.
+pub fn stop_all() -> Result<Vec<u32>> {
+    let engines = paths::engines_dir();
+    let recorded = State::load().ok().flatten().map(|s| s.pid);
+    let registered: Vec<PathBuf> =
+        paths::Config::load().map(|c| c.engines.into_values().map(|e| e.server).collect()).unwrap_or_default();
+    let sys = system_with(None)?;
+    let mut killed = Vec::new();
+    for (pid, proc) in sys.processes() {
+        // threads show up as processes on Linux; only act on real ones
+        if proc.thread_kind().is_some() {
+            continue;
+        }
+        let exe = proc.exe();
+        let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&engines) || registered.iter().any(|r| r == e));
+        let is_recorded = recorded == Some(pid.as_u32()) && (is_server(exe) || exe.is_none());
+        if ours || is_recorded {
+            #[cfg(unix)]
+            proc.kill_with(sysinfo::Signal::Term);
+            #[cfg(not(unix))]
+            proc.kill();
+            killed.push(pid.as_u32());
+        }
+    }
+    let pids: Vec<Pid> = killed.iter().map(|p| Pid::from_u32(*p)).collect();
+    let start = Instant::now();
+    while !pids.is_empty() {
+        std::thread::sleep(Duration::from_millis(150));
+        let sys = system_with(Some(&pids))?;
+        let left: Vec<_> = pids.iter().filter_map(|p| sys.process(*p)).collect();
+        if left.is_empty() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            left.iter().for_each(|p| {
+                p.kill();
+            });
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+    }
+    State::clear();
+    Ok(killed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HELP: &str = "--jinja, --no-jinja\n-lv, --verbosity, --log-verbosity N\n-fa, --flash-attn [on|off|auto]\n-fit, --fit [on|off]\n-fitt, --fit-target MiB\n\
+        --mmproj-offload, --no-mmproj-offload\n--spec-type none,draft-simple,draft-dflash,draft-dflash2,ngram-mod\n\
+        --spec-draft-n-max N\n--spec-draft-ngl, -ngld, --gpu-layers-draft N\n";
+
+    fn model() -> ModelEntry {
+        ModelEntry {
+            name: "m".into(),
+            path: "/m/model.gguf".into(),
+            mmproj: Some("/m/mmproj-model-F16.gguf".into()),
+            draft: Some("/m/dflash-model-Q4_0.gguf".into()),
+            ..Default::default()
+        }
+    }
+
+    fn args(caps: &Caps, s: &Settings) -> String {
+        build_args(caps, &model(), s, 9931, "m", 512).unwrap().join(" ")
+    }
+
+    #[test]
+    fn full_command_line_for_a_current_engine() {
+        let s = Settings { ctx: 32768, kv: "q8_0".into(), spec: Spec::DraftCpu, vision: Vision::Cpu };
+        assert_eq!(
+            args(&Caps::from_help(HELP), &s),
+            "-m /m/model.gguf --host 127.0.0.1 --port 9931 --alias m -c 32768 -np 1 --jinja -lv 4 -fa on -ctk q8_0 -ctv q8_0 \
+             --fit on --fit-target 512 --mmproj /m/mmproj-model-F16.gguf --no-mmproj-offload -md /m/dflash-model-Q4_0.gguf \
+             --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-ngl 0"
+        );
+    }
+
+    #[test]
+    fn old_engine_gets_only_flags_it_knows() {
+        let s = Settings { ctx: 8192, kv: "f16".into(), spec: Spec::None, vision: Vision::Off };
+        let old = Caps::from_help("-fa, --flash-attn\n-ngl N\n");
+        assert_eq!(args(&old, &s), "-m /m/model.gguf --host 127.0.0.1 --port 9931 --alias m -c 8192 -np 1 -fa -ngl 99");
+    }
+
+    #[test]
+    fn asking_for_what_is_missing_is_an_error() {
+        let caps = Caps::from_help(HELP);
+        let mut bare = model();
+        bare.mmproj = None;
+        bare.draft = None;
+        let s = |spec, vision| Settings { ctx: 8192, kv: "f16".into(), spec, vision };
+        assert!(build_args(&caps, &bare, &s(Spec::None, Vision::Cpu), 1, "m", 0).is_err());
+        assert!(build_args(&caps, &bare, &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
+        assert!(build_args(&Caps::default(), &model(), &s(Spec::Ngram, Vision::Off), 1, "m", 0).is_err());
+        assert!(build_args(&Caps::default(), &model(), &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
+    }
+
+    #[test]
+    fn reads_layer_offload_from_the_log() {
+        let log =
+            "load_tensors: offloading output layer to GPU\nload_tensors: offloaded 41/53 layers to GPU\nmain: ready";
+        assert_eq!(parse_offload(log), Some((41, 53)));
+        assert_eq!(parse_offload("nothing here"), None);
+    }
+}
