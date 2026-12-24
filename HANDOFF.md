@@ -17,8 +17,8 @@ OpenUncensored add-on (`--lora`): 54 / 44, JSON output 17% slower than llama.cpp
 Owner's rule: over 25% faster is worth a second engine; neither NInfer route clears it across the board.
 Logs, packs, `bench.py`: `/home/izno/.cache/ember-smoke/scratch/{basalt,strata,ninfer}-run` (about 80 GB).
 
-Next: write the build plan (superpowers:writing-plans), llama.cpp as the only engine, show it in full; building
-starts on a yes. First delivery: window, Models page with Add file, Start, Stop, memory strip, tray.
+Next: the plan `docs/superpowers/plans/2026-12-24-gui-first-delivery.md` (6 tasks, branch `gui`) waits for the
+owner's yes; nothing of it is built. Open with it: whether NInfer-all becomes a second engine (my pick: no).
 
 Verify the core:
     export PATH="$HOME/.cargo/bin:$PATH"
