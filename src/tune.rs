@@ -5,7 +5,7 @@ use crate::engine::Caps;
 use crate::gpu;
 use crate::paths::{self, ModelEntry};
 use crate::server::{self, Settings, Spec, Vision};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -161,14 +161,32 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
             continue;
         }
         let at = |ctx| Settings { ctx, kv: base.settings.kv.clone(), spec, vision: plan.vision };
-        let r = run(&at(base.settings.ctx));
-        // a GPU draft needs memory of its own: if it did not pay off at the large context,
-        // see whether it does at the smallest one
-        let retry =
-            spec == Spec::Draft && base.settings.ctx > plan.min_ctx && !(r.usable() && r.gen_tps >= base.gen_tps);
-        results.push(r);
-        if retry {
-            results.push(run(&at(plan.min_ctx)));
+        if spec != Spec::Draft || base.settings.ctx == plan.min_ctx {
+            results.push(run(&at(base.settings.ctx)));
+            continue;
+        }
+        // A GPU draft needs memory of its own. Measure it at the smallest context, then try the
+        // largest context where the model and the draft still fit together.
+        let small = run(&at(plan.min_ctx));
+        let plain = |r: &&RunResult| r.settings.spec == Spec::None && r.settings.kv == base.settings.kv && r.usable();
+        let alone = results.iter().filter(plain).find(|r| r.settings.ctx == plan.min_ctx).and_then(|r| r.own_vram_mib);
+        let extra = small.own_vram_mib.zip(alone).map(|(with, without)| with.saturating_sub(without));
+        let beside = |r: &&RunResult| match (plan.avail_mib, r.own_vram_mib, extra) {
+            (Some(avail), Some(own), Some(extra)) => own + extra <= avail,
+            // memory cannot be read: the only other context worth a try is the best plain one
+            _ => r.settings.ctx == base.settings.ctx,
+        };
+        let paid_off = small.usable() && small.full_gpu() != Some(false) && small.gen_tps > base.gen_tps;
+        let larger = results
+            .iter()
+            .filter(plain)
+            .filter(|r| r.settings.ctx > plan.min_ctx && r.settings.ctx <= base.settings.ctx)
+            .filter(beside)
+            .map(|r| r.settings.ctx)
+            .max();
+        results.push(small);
+        if let (true, Some(ctx)) = (paid_off, larger) {
+            results.push(run(&at(ctx)));
         }
     }
     results
@@ -247,6 +265,40 @@ fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32) ->
     Ok(speed)
 }
 
+/// One request that offers a tool. It must come back without an error, and a tool call in it
+/// must carry arguments that are valid JSON.
+fn tool_chat(port: u16, alias: &str, seed: u32) -> Result<()> {
+    let body = json!({
+        "model": alias,
+        "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}],
+        "tools": [{"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        }}],
+        "max_tokens": 600,
+        "seed": seed,
+        "stream": false,
+        "cache_prompt": false,
+    });
+    let resp = server::chat(port, &body, 900).context("a request with a tool failed")?;
+    check_tool_calls(&resp)
+}
+
+fn check_tool_calls(resp: &Value) -> Result<()> {
+    for call in resp["choices"][0]["message"]["tool_calls"].as_array().into_iter().flatten() {
+        let args = &call["function"]["arguments"];
+        let valid = match args.as_str() {
+            Some(text) => serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object()),
+            None => args.is_object(),
+        };
+        if !valid {
+            return Err(anyhow!("the model produced a broken tool call"));
+        }
+    }
+    Ok(())
+}
+
 const CODE_PROMPT: &str = "Write a complete Python module that implements an LRU cache with per-entry TTL, with type hints, docstrings and unit tests. Output the code only.";
 
 /// The standard measurement: a code-writing answer and a long prompt. `soak` adds longer
@@ -259,6 +311,10 @@ pub fn bench(port: u16, alias: &str, soak: bool) -> Result<Speed> {
     if soak {
         for seed in [7, 8, 9] {
             total.add(one_chat(port, alias, CODE_PROMPT, 700, seed)?);
+        }
+        // coding tools talk to the model through tool calls, and a draft can break those
+        for seed in [7, 8] {
+            tool_chat(port, alias, seed)?;
         }
     }
     Ok(total)
@@ -487,8 +543,7 @@ mod tests {
                 "ctx 131072 kv q8_0",
                 "ctx 98304 kv q8_0",
                 "ctx 98304 kv q8_0 +ngram",
-                "ctx 98304 kv q8_0 +draft", // draft does not fit beside this context
-                "ctx 16384 kv q8_0 +draft", // so it is retried at the smallest one
+                "ctx 16384 kv q8_0 +draft", // the draft is measured at the smallest context: no gain
                 "ctx 98304 kv q8_0 +draft(cpu)",
             ]
         );
@@ -531,6 +586,52 @@ mod tests {
         let ctxs: Vec<u32> = results.iter().map(|r| r.settings.ctx).collect();
         assert_eq!(ctxs, [16384, 32768]); // 13120 MiB fits, 13440 MiB does not
         assert_eq!(choose(&results, plan.avail_mib, plan.min_ctx), Some(0));
+    }
+
+    #[test]
+    fn draft_goes_to_the_largest_context_it_fits_beside() {
+        // a roomier card: plain runs take 13120..15360 MiB, the draft 1600 MiB more
+        let roomy = |s: &Settings| {
+            let mut r = fake(s);
+            let draft = if s.spec == Spec::Draft { 1600 } else { 0 };
+            r.own_vram_mib = Some(12800 + (s.ctx as u64 / 1024) * 20 + draft);
+            r.gen_tps = if s.spec == Spec::Draft { 75.0 } else { 50.0 };
+            r.offload = Some((53, 53));
+            r
+        };
+        let plan = Plan {
+            min_ctx: 16384,
+            max_ctx: 131072,
+            kvs: vec!["f16".into()],
+            vision: Vision::Off,
+            specs: vec![Spec::Draft],
+            quick: true,
+            avail_mib: Some(15500),
+        };
+        let results = search(&plan, roomy);
+        let labels: Vec<String> = results.iter().map(|r| r.settings.label()).collect();
+        // 131072 alone takes 15360; with the draft only 32768 (13440 + 1600) still fits
+        assert_eq!(
+            labels,
+            [
+                "ctx 16384 kv f16",
+                "ctx 32768 kv f16",
+                "ctx 65536 kv f16",
+                "ctx 131072 kv f16",
+                "ctx 16384 kv f16 +draft",
+                "ctx 32768 kv f16 +draft"
+            ]
+        );
+        let kept = &results[choose(&results, plan.avail_mib, plan.min_ctx).unwrap()];
+        assert_eq!(kept.settings.label(), "ctx 32768 kv f16 +draft");
+    }
+
+    #[test]
+    fn a_tool_call_must_carry_valid_json_arguments() {
+        let call = |args: Value| json!({"choices": [{"message": {"tool_calls": [{"function": {"name": "get_weather", "arguments": args}}]}}]});
+        assert!(check_tool_calls(&call(json!("{\"city\": \"Paris\"}"))).is_ok());
+        assert!(check_tool_calls(&call(json!("{\"city\": \"Par"))).is_err());
+        assert!(check_tool_calls(&json!({"choices": [{"message": {"content": "Sunny."}}]})).is_ok());
     }
 
     #[test]

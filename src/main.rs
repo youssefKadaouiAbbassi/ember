@@ -640,7 +640,15 @@ fn ask(prompt: &str, images: &[PathBuf], max_tokens: u32) -> Result<()> {
     let text = msg["content"].as_str().unwrap_or("");
     if text.trim().is_empty() {
         // a reasoning model that ran out of tokens before answering
-        println!("{}", msg["reasoning_content"].as_str().unwrap_or("(empty answer)"));
+        match msg["reasoning_content"].as_str() {
+            Some(thinking) => {
+                eprintln!(
+                    "(no answer yet: the model spent all {max_tokens} tokens thinking; raise --max-tokens. Its thinking:)"
+                );
+                println!("{thinking}");
+            }
+            None => println!("(empty answer)"),
+        }
     } else {
         println!("{text}");
     }

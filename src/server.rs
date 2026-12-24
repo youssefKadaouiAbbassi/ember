@@ -205,9 +205,10 @@ pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration) -
     }
 }
 
-/// "offloaded 53/53 layers to GPU" from the engine log, when it prints it.
+/// "offloaded 53/53 layers to GPU" from the engine log, when it prints it. The first such line
+/// is the model's; a draft model loaded after it prints its own.
 pub fn parse_offload(log_text: &str) -> Option<(u32, u32)> {
-    let line = log_text.lines().rev().find(|l| l.contains("offloaded ") && l.contains(" layers"))?;
+    let line = log_text.lines().find(|l| l.contains("offloaded ") && l.contains(" layers"))?;
     let rest = &line[line.find("offloaded ")? + 10..];
     let (a, b) = rest.split_whitespace().next()?.split_once('/')?;
     Some((a.parse().ok()?, b.parse().ok()?))
@@ -358,8 +359,7 @@ mod tests {
 
     #[test]
     fn reads_layer_offload_from_the_log() {
-        let log =
-            "load_tensors: offloading output layer to GPU\nload_tensors: offloaded 41/53 layers to GPU\nmain: ready";
+        let log = "load_tensors: offloading output layer to GPU\nload_tensors: offloaded 41/53 layers to GPU\nloading draft model\nload_tensors: offloaded 6/6 layers to GPU\nmain: ready";
         assert_eq!(parse_offload(log), Some((41, 53)));
         assert_eq!(parse_offload("nothing here"), None);
     }
