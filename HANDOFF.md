@@ -21,7 +21,8 @@ Known: `src/proc.rs` has one `allow(unused_mut)` for non-Windows builds. With a 
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.
 `release_gpu_when_closed` stays off (crash in the tray at the pinned Rune). Sizes are GiB written "GB".
 Remove deletes files only when asked, only under ember's `models/`, never a file another model uses.
-Do not touch: `/home/izno/.cache/ember-smoke/scratch` (about 90 GB of engine tests, ask the owner first).
+Engine test downloads were deleted on 2026-12-24 at the owner's word; the benchmark script and result files are
+kept in `/home/izno/.cache/ember-smoke/scratch/engines-notes/harness`.
 
 Verify (`export PATH="$HOME/.cargo/bin:$PATH"` first):
     cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test && cargo deny check
