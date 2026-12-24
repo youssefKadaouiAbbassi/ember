@@ -1,9 +1,10 @@
 [package]
 name = "ember"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 edition = "2024"
 license = "MIT"
 publish = false
+repository = "https://github.com/youssefKadaouiAbbassi/ember"
 description = "Start, stop, tune and download local LLMs on one NVIDIA card (drives llama.cpp's llama-server)"
 
 [dependencies]
@@ -29,7 +30,16 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5c
 libc = "0.2.192"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_Performance", "Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Performance",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+# Installing and uninstalling; from the same revision as the window.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["win-install"] }
+
+[build-dependencies]
+# Puts the logo, the version and the manifest into the exe.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["win-resources"] }
 
 [profile.release]
 opt-level = "s"

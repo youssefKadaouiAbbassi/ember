@@ -28,6 +28,7 @@ mod gpu;
 mod gui;
 mod hf;
 mod http;
+mod install;
 mod memory;
 mod models;
 mod opencode;
@@ -244,11 +245,13 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // opened by a double-click, or by Windows to uninstall
+    if std::env::args_os().nth(1).is_none_or(|first| first == "--uninstall") {
+        gui::console::hide_if_own();
+    }
+    install::run_if_asked();
     let result = match Cli::parse().cmd {
-        None => {
-            gui::console::hide_if_own();
-            gui::run(Vec::new())
-        }
+        None => gui::run(Vec::new()),
         Some(Cmd::Gui { args }) => gui::run(args),
         Some(cmd) => run(cmd),
     };

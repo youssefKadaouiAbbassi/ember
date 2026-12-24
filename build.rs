@@ -1,15 +1,13 @@
-//! Embeds the Windows manifest that keeps a double-click from opening a console window.
+//! Puts the logo, the version and the manifest into `ember.exe`. The manifest keeps a double-click
+//! from opening a console window.
 
-use std::io::Write;
+use rune_update::win_install::resources::{Resources, embed};
+use std::path::Path;
 
-fn main() -> std::io::Result<()> {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "cargo:rerun-if-changed=build.rs")?;
-    writeln!(out, "cargo:rerun-if-changed=assets/ember.manifest")?;
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        let dir = std::env::var("CARGO_MANIFEST_DIR").map_err(std::io::Error::other)?;
-        writeln!(out, "cargo:rustc-link-arg-bins=/MANIFEST:EMBED")?;
-        writeln!(out, "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}/assets/ember.manifest")?;
+fn main() -> Result<(), String> {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
     }
-    Ok(())
+    let (logo, manifest) = (Path::new("assets/logo.ico"), Path::new("assets/ember.manifest"));
+    embed(&Resources::new(logo, manifest, "ember.exe", env!("CARGO_PKG_VERSION")).names("ember", "ember", "ember"))
 }

@@ -2,6 +2,8 @@
 
 pub mod console;
 mod core;
+#[cfg(windows)]
+mod icon;
 mod jobs;
 mod scenes;
 mod state;
@@ -18,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tray::TraySlot;
 
-const INSTANCE: &str = "dev.ember.app";
+pub const INSTANCE: &str = "dev.ember.app";
 const SIZE: (f32, f32) = (900.0, 620.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 /// How often the card and the engine are read while the window shows them.
@@ -157,6 +159,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
     };
     let mut app = App::new(spec).args(args);
     if !headless {
+        #[cfg(windows)]
+        {
+            icon::name_process(INSTANCE);
+            app = app.on_window(icon::dress);
+        }
         let handle = app.handle();
         app = app
             .with_state(AppState::new(sink(handle.clone())))

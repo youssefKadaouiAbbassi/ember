@@ -20,7 +20,15 @@ the engine and its CUDA libraries are downloaded by ember into its own folder.
 
 ## The window (preview)
 
-Double-click `ember.exe` and a window opens. This is preview `0.2.0-alpha.2`. It is built and tested on Linux; on a
+Download `ember-setup.exe` from the [releases](https://github.com/youssefKadaouiAbbassi/ember/releases) and
+double-click it. It installs ember for your user (no administrator), adds it to the Start menu and opens it. It is not
+signed, so Windows may warn: "More info", then "Run anyway". Remove it in Settings, Installed apps: that stops the
+model and asks whether to delete the downloaded models too. `ember.exe` alone also works, without installing.
+
+llama.cpp is not inside the setup: the first Start downloads the build for NVIDIA cards (about 660 MB, once).
+Nothing else needs installing except the NVIDIA driver.
+
+This is preview `0.2.0-alpha.3`. It is built and tested on Linux; on a
 real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
 still works from a terminal.
 
