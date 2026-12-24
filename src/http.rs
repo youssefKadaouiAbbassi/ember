@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -36,6 +37,21 @@ pub fn get_json(url: &str, bearer: Option<&str>) -> Result<Value> {
 
 /// Like `get_json`, with query parameters that are encoded for the URL.
 pub fn get_json_query(url: &str, query: &[(&str, &str)], bearer: Option<&str>) -> Result<Value> {
+    match get_json_or_status(url, query, bearer)? {
+        Ok(json) => Ok(json),
+        Err((status, body)) => {
+            bail!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>())
+        }
+    }
+}
+
+/// Like `get_json_query`; an answer other than 200 comes back as its status and text, for callers
+/// that give each status its own meaning.
+pub fn get_json_or_status(
+    url: &str,
+    query: &[(&str, &str)],
+    bearer: Option<&str>,
+) -> Result<std::result::Result<Value, (u16, String)>> {
     let mut req = agent(60).get(url).header("Accept", "application/json");
     for (k, v) in query {
         req = req.query(k, v);
@@ -46,10 +62,15 @@ pub fn get_json_query(url: &str, query: &[(&str, &str)], bearer: Option<&str>) -
     let mut resp = req.call().with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status().as_u16();
     if status != 200 {
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-        bail!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>());
+        return Ok(Err((status, resp.body_mut().read_to_string().unwrap_or_default())));
     }
-    resp.body_mut().with_config().limit(64 << 20).read_json().with_context(|| format!("{url} did not return JSON"))
+    let json = resp
+        .body_mut()
+        .with_config()
+        .limit(64 << 20)
+        .read_json()
+        .with_context(|| format!("{url} did not return JSON"))?;
+    Ok(Ok(json))
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -96,6 +117,31 @@ impl Meter {
     }
 }
 
+/// How long a download may go without a single byte before it counts as interrupted.
+const STALLED: Duration = Duration::from_mins(1);
+const RESUMES: &str = "what arrived is kept and the next try continues from it";
+
+/// Reads on a thread of its own, so a connection that goes silent can neither block the download
+/// for good nor make it deaf to Cancel. The channel closes at the end of the body.
+fn read_apart(mut reader: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
+    let (send, pieces) = sync_channel(4);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let piece = match reader.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) => Err(e),
+            };
+            let last = piece.is_err();
+            if send.send(piece).is_err() || last {
+                return;
+            }
+        }
+    });
+    pieces
+}
+
 /// Download `url` to `dest`, resuming a partial `.part` file. Returns the SHA-256 of the whole file.
 /// `progress` gets the bytes done and the full size (0 while unknown) after every piece; its last
 /// call, once the file is in place, has both equal. A cancelled download keeps its `.part` file.
@@ -115,6 +161,9 @@ pub fn download(
     let part = std::path::PathBuf::from(part);
     let mut have = std::fs::metadata(&part).map_or(0, |m| m.len());
 
+    if cancel.is_cancelled() {
+        bail!("the download was cancelled");
+    }
     let mut req = download_agent().get(url);
     if let Some(t) = bearer {
         req = req.header("Authorization", format!("Bearer {t}"));
@@ -158,25 +207,30 @@ pub fn download(
     }
 
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = vec![0u8; 1 << 20];
+    let pieces = read_apart(resp.into_body().into_reader());
     let mut done = have;
+    let mut heard = Instant::now();
     loop {
-        let n = reader
-            .read(&mut buf)
-            .with_context(|| format!("download of {name} was interrupted; run the same command again to resume"))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        if total.is_none_or(|t| done < t) {
-            progress(done, total.unwrap_or(0));
+        let piece = match pieces.recv_timeout(Duration::from_millis(200)) {
+            Ok(piece) => piece.with_context(|| format!("the download of {name} was interrupted; {RESUMES}"))?,
+            Err(RecvTimeoutError::Timeout) if heard.elapsed() > STALLED => {
+                bail!("the download of {name} stalled; {RESUMES}")
+            }
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if !piece.is_empty() {
+            heard = Instant::now();
+            file.write_all(&piece).with_context(|| format!("cannot write {}", part.display()))?;
+            hasher.update(&piece);
+            done += piece.len() as u64;
+            if total.is_none_or(|t| done < t) {
+                progress(done, total.unwrap_or(0));
+            }
         }
         if cancel.is_cancelled() {
             file.flush()?;
-            bail!("download of {name} was cancelled; what arrived is kept and the next try continues from it");
+            bail!("the download of {name} was cancelled; {RESUMES}");
         }
     }
     file.flush()?;
@@ -184,7 +238,7 @@ pub fn download(
     if let Some(t) = total
         && done != t
     {
-        bail!("download of {name} stopped at {done} of {t} bytes; run the same command again to resume");
+        bail!("the download of {name} stopped at {done} of {t} bytes; {RESUMES}");
     }
     std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
     progress(done, done);
@@ -243,6 +297,23 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
         assert!(dest.with_extension("bin.part").exists() && !dest.exists());
+    }
+
+    #[test]
+    fn a_silent_connection_still_hears_cancel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
+            wait.recv().ok();
+        });
+        let (dest, cancel) = (dest("silent"), Cancel::default());
+        let started = Instant::now();
+        let err = download(&url, &dest, None, &cancel, &|_, _| cancel.cancel()).unwrap_err();
+        assert!(err.to_string().contains("cancelled") && started.elapsed() < Duration::from_secs(5), "{err}");
+        drop(release);
     }
 
     #[test]

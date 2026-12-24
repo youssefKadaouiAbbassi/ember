@@ -1,12 +1,14 @@
 //! Hugging Face: find GGUF models, list a repository's files, download with resume and checksum.
 
-use crate::events::Cancel;
+use crate::events::{Cancel, Event};
 use crate::http;
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 const HUB: &str = "https://huggingface.co";
 
@@ -93,7 +95,7 @@ pub fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result
     Ok(merge_hits(pages, sort, limit))
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct RepoFile {
     pub path: String,
     pub size: u64,
@@ -106,7 +108,9 @@ pub fn parse_tree(tree: &Value) -> Vec<RepoFile> {
             .filter(|f| f["type"] == "file")
             .filter_map(|f| {
                 let path = f["path"].as_str()?.to_string();
-                path.to_lowercase().ends_with(".gguf").then(|| RepoFile {
+                // a name that would leave the download folder on Windows is not a file ember fetches
+                let safe = !path.contains(['\\', ':']);
+                (safe && path.to_lowercase().ends_with(".gguf")).then(|| RepoFile {
                     path,
                     size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0),
                     sha256: f["lfs"]["oid"].as_str().map(str::to_string),
@@ -130,7 +134,7 @@ pub fn files(repo: &str) -> Result<Vec<RepoFile>> {
 /// File name without `.gguf` and without a `-00001-of-00003` part suffix.
 fn stem(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let name = &name[..name.len().saturating_sub(5)];
+    let name = name.get(..name.len().saturating_sub(5)).unwrap_or(name);
     if let Some(i) = name.rfind("-of-") {
         let (head, tail) = (&name[..i], &name[i + 4..]);
         if let Some(j) = head.rfind('-')
@@ -203,23 +207,74 @@ pub fn fit_hint(size: u64, total_mib: Option<u64>) -> &'static str {
     }
 }
 
-fn fetch(repo: &str, f: &RepoFile, dir: &std::path::Path) -> Result<PathBuf> {
-    let dest = dir.join(f.path.rsplit('/').next().unwrap_or(&f.path));
+/// A path inside a repository as it goes into a URL.
+fn url_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            // writing to a String cannot fail
+            write!(out, "%{byte:02X}").ok();
+        }
+    }
+    out
+}
+
+fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
+    dir.join(f.path.rsplit('/').next().unwrap_or(&f.path))
+}
+
+fn part_of(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// Fetches one file, unless it is already there, and checks it against the repository's checksum.
+fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+    let dest = dest_of(f, dir);
     if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
-        note!("  {} is already here", dest.display());
+        progress(f.size, f.size);
         return Ok(dest);
     }
-    let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", f.path);
-    let meter = std::cell::RefCell::new(http::Meter::new(dest.file_name().unwrap_or_default().to_string_lossy()));
-    let show = |done, total| meter.borrow_mut().tick(done, total);
-    let sum = http::download(&url, &dest, token().as_deref(), &Cancel::default(), &show)?;
+    let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", url_path(&f.path));
+    let sum = http::download(&url, &dest, token().as_deref(), cancel, progress)?;
     if let Some(want) = &f.sha256
         && !want.eq_ignore_ascii_case(&sum)
     {
         std::fs::remove_file(&dest).ok();
-        bail!("{} arrived damaged (checksum mismatch); it was deleted, run the command again", f.path);
+        bail!("{} arrived damaged (checksum mismatch); it was deleted, download it again", f.path);
     }
     Ok(dest)
+}
+
+fn fetch_with_meter(repo: &str, f: &RepoFile, dir: &Path) -> Result<PathBuf> {
+    let dest = dest_of(f, dir);
+    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
+        note!("  {} is already here", dest.display());
+        return Ok(dest);
+    }
+    let meter = std::cell::RefCell::new(http::Meter::new(dest.file_name().unwrap_or_default().to_string_lossy()));
+    fetch(repo, f, dir, &Cancel::default(), &|done, total| meter.borrow_mut().tick(done, total))
+}
+
+/// The files on disk that make up a model: the file itself, or every part of a split one.
+pub fn parts_of(model: &Path) -> Vec<PathBuf> {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let wanted = stem(&name(model));
+    let beside = model.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    beside.map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && stem(&name(p)) == wanted)
+            .collect()
+    })
+}
+
+fn folder_of(repo: &str) -> PathBuf {
+    paths::models_dir().join(repo.replace('/', "--"))
 }
 
 pub struct PullOpts<'a> {
@@ -235,7 +290,7 @@ pub struct PullOpts<'a> {
 pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     let all = files(o.repo)?;
     let main = select(&all, o.quant, o.file)?;
-    let dir = o.dir.clone().unwrap_or_else(|| paths::models_dir().join(o.repo.replace('/', "--")));
+    let dir = o.dir.clone().unwrap_or_else(|| folder_of(o.repo));
     let names: Vec<(String, u64)> = all.iter().map(|f| (f.path.clone(), f.size)).collect();
     let (proj, draft) = models::pick_companions(main[0].path.rsplit('/').next().unwrap_or(""), &names);
     let by_name = |n: &Option<String>| n.as_ref().and_then(|n| all.iter().find(|f| &f.path == n));
@@ -244,12 +299,12 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     note!("Downloading {} ({}) to {}", stem(&main[0].path), http::human_size(total), dir.display());
     let mut first = None;
     for f in &main {
-        let p = fetch(o.repo, f, &dir)?;
+        let p = fetch_with_meter(o.repo, f, &dir)?;
         first.get_or_insert(p);
     }
     let got = |want: bool, f: Option<&RepoFile>, what: &str, flag: &str| -> Result<Option<PathBuf>> {
         match (want, f) {
-            (true, Some(f)) => Ok(Some(fetch(o.repo, f, &dir)?)),
+            (true, Some(f)) => Ok(Some(fetch_with_meter(o.repo, f, &dir)?)),
             (true, None) => {
                 note!("This repository has no {what}.");
                 Ok(None)
@@ -267,10 +322,455 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     models::add(cfg, &first, None, proj_path, draft_path, Some(o.repo.to_string()))
 }
 
+/// What a pasted link points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// `owner/name`
+    pub repo: String,
+    /// The one file the link was for.
+    pub file: Option<String>,
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reads a Hugging Face link (to a model, its file list or one file) or a plain `owner/name`.
+/// The error says what is wrong in words for the person who pasted it.
+pub fn parse_link(text: &str) -> Result<Link, String> {
+    const WANTED: &str = "Paste a Hugging Face link, or a name such as owner/model.";
+    let text = text.trim().trim_matches(['"', '<', '>']);
+    if text.is_empty() {
+        return Err(WANTED.into());
+    }
+    let bare = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let hosted = ["huggingface.co/", "www.huggingface.co/", "hf.co/"]
+        .iter()
+        .find_map(|host| bare.get(..host.len()).filter(|h| h.eq_ignore_ascii_case(host)).map(|h| &bare[h.len()..]));
+    if hosted.is_none() && text.contains("://") {
+        return Err(format!("That link is not from Hugging Face. {WANTED}"));
+    }
+    let path = hosted.unwrap_or(bare);
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let named = |p: &str| {
+        !p.starts_with('.') && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let [owner, name, rest @ ..] = parts.as_slice() else { return Err(WANTED.into()) };
+    if ["datasets", "spaces", "collections", "papers", "docs", "blog"].contains(owner) {
+        return Err("That link is not to a model. Open the model's page and paste its link.".into());
+    }
+    if !named(owner) || !named(name) || (hosted.is_none() && !rest.is_empty()) {
+        return Err(WANTED.into());
+    }
+    let file = match rest {
+        ["blob" | "resolve" | "raw", _, file @ ..] if !file.is_empty() => Some(percent_decoded(&file.join("/"))),
+        _ => None,
+    };
+    Ok(Link { repo: format!("{owner}/{name}"), file: file.filter(|f| f.to_lowercase().ends_with(".gguf")) })
+}
+
+/// One version (quantisation) of a model, with the files that can come along.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Version {
+    /// What tells it apart from the others: `Q4_K_M`.
+    pub label: String,
+    /// The model file, or every part of a split one.
+    pub files: Vec<RepoFile>,
+    pub images: Option<RepoFile>,
+    pub drafter: Option<RepoFile>,
+}
+
+impl Version {
+    /// Bytes of the model itself.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    /// Everything this version downloads.
+    pub fn all(&self) -> impl Iterator<Item = &RepoFile> {
+        self.files.iter().chain(&self.images).chain(&self.drafter)
+    }
+}
+
+/// The versions in a repository's file list, largest first.
+pub fn versions(files: &[RepoFile]) -> Vec<Version> {
+    let names: Vec<(String, u64)> = files.iter().map(|f| (f.path.clone(), f.size)).collect();
+    let find = |name: Option<String>| name.and_then(|n| files.iter().find(|f| f.path == n)).cloned();
+    let mut stems: Vec<(String, Vec<RepoFile>)> = Vec::new();
+    for f in files {
+        let lower = f.path.to_lowercase();
+        // adapters and calibration data are not models one can run
+        if models::classify(&f.path) != Kind::Model || lower.contains("lora") || lower.contains("imatrix") {
+            continue;
+        }
+        let name = stem(&f.path);
+        match stems.iter_mut().find(|(s, _)| *s == name) {
+            Some((_, parts)) => parts.push(f.clone()),
+            None => stems.push((name, vec![f.clone()])),
+        }
+    }
+    let shared = shared_prefix(&stems.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>());
+    let mut out: Vec<Version> = stems
+        .into_iter()
+        .map(|(name, mut parts)| {
+            parts.sort_by(|a, b| a.path.cmp(&b.path));
+            let (images, drafter) = models::pick_companions(name.as_str(), &names);
+            Version { label: name[shared..].to_string(), files: parts, images: find(images), drafter: find(drafter) }
+        })
+        .collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v.size()));
+    out
+}
+
+/// How much of the names is the model's own name: up to the last separator they all share.
+fn shared_prefix(stems: &[&str]) -> usize {
+    let Some(first) = stems.first() else { return 0 };
+    if stems.len() == 1 {
+        // nothing to compare with: the quantisation is what follows the last dash or dot
+        return quant_start(first);
+    }
+    let same = first
+        .char_indices()
+        .take_while(|(i, c)| stems.iter().all(|s| s[*i..].starts_with(*c)))
+        .last()
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    first[..same].rfind(['-', '.']).map_or(0, |i| i + 1)
+}
+
+/// Where a lone file name's quantisation starts, or 0 when it names none.
+fn quant_start(name: &str) -> usize {
+    let start = name.rfind(['-', '.']).map_or(0, |i| i + 1);
+    let tail = name[start..].to_lowercase();
+    let quant = ["q", "iq", "tq", "f", "bf"]
+        .iter()
+        .any(|p| tail.strip_prefix(p).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())));
+    if quant { start } else { 0 }
+}
+
+/// A model's file name as its own name and its quantisation: `gemma-3-4b-it` and `Q4_K_M`.
+pub fn split_quant(name: &str) -> (&str, Option<&str>) {
+    match quant_start(name) {
+        0 => (name, None),
+        at => (&name[..at - 1], Some(&name[at..])),
+    }
+}
+
+/// How a version is expected to sit on the card. An estimate, before anything is downloaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    WithDrafter,
+    Fits,
+    /// Only without the safety margin.
+    Tight,
+    TooBig,
+}
+
+/// The least the engine needs beyond the file for its context and working memory, and what a
+/// drafter needs beyond its own file: measured on the test model at 16k context.
+const WORK_MIB: u64 = 512;
+
+/// The memory a version needs on the card, in MiB, without the drafter.
+pub fn needs_mib(version: &Version) -> u64 {
+    (version.size() >> 20) + WORK_MIB
+}
+
+/// `free_mib` is the card minus what other programs hold. The image projector is not counted:
+/// ember runs it on the CPU.
+pub fn fit(version: &Version, free_mib: u64, safety_mib: u64) -> Fit {
+    let alone = needs_mib(version);
+    let drafter = version.drafter.as_ref().map(|d| (d.size >> 20) + WORK_MIB);
+    if drafter.is_some_and(|d| alone + d + safety_mib <= free_mib) {
+        Fit::WithDrafter
+    } else if alone + safety_mib <= free_mib {
+        Fit::Fits
+    } else if alone <= free_mib {
+        Fit::Tight
+    } else {
+        Fit::TooBig
+    }
+}
+
+/// The largest version that fits together with its drafter, else the largest that fits alone.
+pub fn best_fit(versions: &[Version], free_mib: u64, safety_mib: u64) -> Option<usize> {
+    let largest = |wanted: Fit| {
+        (0..versions.len())
+            .filter(|&i| fit(&versions[i], free_mib, safety_mib) == wanted)
+            .max_by_key(|&i| versions[i].size())
+    };
+    largest(Fit::WithDrafter).or_else(|| largest(Fit::Fits))
+}
+
+/// What Hugging Face says about a model that ember cannot download.
+fn refusal(repo: &str, status: u16) -> String {
+    match status {
+        // it answers 401 for names that do not exist, so as not to give private ones away
+        401 | 403 | 404 => format!("There is no public model called {repo} on Hugging Face."),
+        429 => "Hugging Face asks for a pause: too many requests. Try again in a few minutes.".into(),
+        _ => format!("Hugging Face could not answer (HTTP {status}). Try again later."),
+    }
+}
+
+/// The versions of a model on Hugging Face. The error is a plain line saying why there are none.
+pub fn list_versions(repo: &str) -> Result<Vec<Version>> {
+    let url = format!("{HUB}/api/models/{repo}");
+    let info = http::get_json_or_status(&url, &[], token().as_deref())
+        .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
+        .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
+    // `gated` is false, or how access is granted ("auto", "manual")
+    if info["gated"].is_string() && token().is_none() {
+        bail!("{repo} is gated: its owner only lets people download it after asking on Hugging Face.");
+    }
+    let tree = http::get_json_or_status(&format!("{url}/tree/main"), &[("recursive", "true")], token().as_deref())
+        .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
+        .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
+    let found = versions(&parse_tree(&tree));
+    if found.is_empty() {
+        bail!("{repo} has no GGUF model files. Look for a repository of the same model with GGUF in its name.");
+    }
+    Ok(found)
+}
+
+/// A download that was started and is not finished: kept on disk so it survives a restart.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub repo: String,
+    pub version: Version,
+}
+
+impl Pending {
+    fn record() -> PathBuf {
+        paths::home().join("download.json")
+    }
+
+    pub fn load() -> Option<Pending> {
+        paths::load_json(&Pending::record()).ok()?
+    }
+
+    pub fn total(&self) -> u64 {
+        self.version.all().map(|f| f.size).sum()
+    }
+
+    /// Bytes already on disk, finished files and partial ones.
+    pub fn arrived(&self) -> u64 {
+        let dir = folder_of(&self.repo);
+        let len = |path: &Path| std::fs::metadata(path).map(|m| m.len()).ok();
+        self.version
+            .all()
+            .map(|f| {
+                let dest = dest_of(f, &dir);
+                len(&dest).filter(|n| *n == f.size).or_else(|| len(&part_of(&dest))).unwrap_or(0).min(f.size)
+            })
+            .sum()
+    }
+
+    /// Forgets the download and deletes its partial files. Finished files stay.
+    pub fn discard(&self) -> Result<()> {
+        let dir = folder_of(&self.repo);
+        for f in self.version.all() {
+            let part = part_of(&dest_of(f, &dir));
+            if part.is_file() {
+                std::fs::remove_file(&part).with_context(|| format!("cannot delete {}", part.display()))?;
+            }
+        }
+        std::fs::remove_file(Pending::record()).ok();
+        Ok(())
+    }
+
+    /// Downloads what is missing and registers the model. Progress counts all files together.
+    pub fn run(&self, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<ModelEntry> {
+        paths::save_json(&Pending::record(), self)?;
+        let dir = folder_of(&self.repo);
+        let total = self.total();
+        let mut before = 0;
+        let mut got = Vec::new();
+        for f in self.version.all() {
+            on(Event::File(f.path.rsplit('/').next().unwrap_or(&f.path).to_string()));
+            got.push(fetch(&self.repo, f, &dir, cancel, &|done, _| {
+                on(Event::Progress { done: before + done, total });
+            })?);
+            before += f.size;
+        }
+        let first = got.first().context("nothing was downloaded")?;
+        let beside = |f: &Option<RepoFile>| f.as_ref().map(|f| dest_of(f, &dir));
+        let (images, drafter) = (beside(&self.version.images), beside(&self.version.drafter));
+        let entry = models::add(&mut Config::load()?, first, None, images, drafter, Some(self.repo.clone()))?;
+        std::fs::remove_file(Pending::record()).ok();
+        Ok(entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn link(text: &str) -> (String, Option<String>) {
+        let link = parse_link(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        (link.repo, link.file)
+    }
+
+    #[test]
+    fn reads_every_form_of_a_model_link() {
+        let repo = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF";
+        for text in [
+            repo.to_string(),
+            format!("  {repo}\n"),
+            format!("https://huggingface.co/{repo}"),
+            format!("http://huggingface.co/{repo}/"),
+            format!("huggingface.co/{repo}"),
+            format!("https://www.huggingface.co/{repo}"),
+            format!("https://hf.co/{repo}"),
+            format!("https://huggingface.co/{repo}/tree/main"),
+            format!("https://huggingface.co/{repo}?show_file_info=x.gguf#readme"),
+            format!("https://huggingface.co/{repo}/discussions/3"),
+            format!("https://huggingface.co/{repo}/blob/main/README.md"),
+        ] {
+            assert_eq!(link(&text), (repo.to_string(), None), "{text}");
+        }
+        for form in ["blob", "resolve"] {
+            let text = format!("https://huggingface.co/{repo}/{form}/main/sub/My%20Model-Q4_K_M.gguf?download=true");
+            assert_eq!(link(&text), (repo.to_string(), Some("sub/My Model-Q4_K_M.gguf".into())));
+        }
+    }
+
+    #[test]
+    fn junk_is_refused_with_a_reason() {
+        for junk in [
+            "",
+            "   ",
+            "muse",
+            "a b/c",
+            "owner/",
+            "/name",
+            "../..",
+            "owner/..",
+            "a/b/c",
+            "https://huggingface.co",
+            "https://huggingface.co/models?library=gguf",
+            "C:\\Models\\x.gguf",
+            "owner/na%6De",
+            "é/ü",
+            "%",
+            "https://",
+        ] {
+            assert!(parse_link(junk).is_err(), "{junk:?}");
+        }
+        assert!(parse_link("https://example.com/a/b").unwrap_err().contains("not from Hugging Face"));
+        assert!(parse_link("https://huggingface.co.evil.com/a/b").is_err());
+        assert!(parse_link("https://huggingface.co/datasets/a/b").unwrap_err().contains("not to a model"));
+    }
+
+    fn sized(path: &str, size: u64) -> RepoFile {
+        RepoFile { path: path.into(), size, sha256: None }
+    }
+
+    /// The test model's real sizes.
+    fn muse() -> Vec<Version> {
+        let m = "Muse-Glimmer-1.5-30B-Uncensored";
+        versions(&[
+            sized(&format!("{m}-IQ3_S.gguf"), 12_524_102_336),
+            sized(&format!("{m}-IQ3_XXS.gguf"), 11_142_406_592),
+            sized(&format!("{m}-IQ4_XS.gguf"), 15_218_454_464),
+            sized(&format!("{m}-LoRA.gguf"), 8_624_800),
+            sized(&format!("{m}-Q3_K_M.gguf"), 13_680_542_176),
+            sized(&format!("{m}-Q4_K_M.gguf"), 16_935_316_192),
+            sized(&format!("{m}-RCO-10650M-IQ3_S_RCO.gguf"), 10_649_952_448),
+            sized(&format!("mmproj-{m}-F16.gguf"), 3_849_174_048),
+            sized("dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", 1_573_620_736),
+        ])
+    }
+
+    #[test]
+    fn versions_are_named_by_what_differs_and_sorted_by_size() {
+        let all = muse();
+        assert_eq!(
+            all.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(),
+            ["Q4_K_M", "IQ4_XS", "Q3_K_M", "IQ3_S", "IQ3_XXS", "RCO-10650M-IQ3_S_RCO"]
+        );
+        assert!(all.iter().all(|v| v.images.is_some() && v.drafter.is_some()));
+    }
+
+    #[test]
+    fn a_split_version_is_one_entry_and_a_lone_one_keeps_a_name() {
+        let split = versions(&[sized("q8/M-Q8_0-00002-of-00002.gguf", 5), sized("q8/M-Q8_0-00001-of-00002.gguf", 7)]);
+        assert_eq!((split.len(), split[0].size(), split[0].label.as_str()), (1, 12, "Q8_0"));
+        assert!(split[0].files[0].path.contains("00001"));
+        assert_eq!(versions(&[sized("stories260K.gguf", 1)])[0].label, "stories260K");
+        assert_eq!(versions(&[sized("tiny-llama.gguf", 1)])[0].label, "tiny-llama");
+        assert_eq!(versions(&[]), []);
+        // one name being the start of another leaves neither label empty
+        let nested = versions(&[sized("model-a.gguf", 1), sized("model-a-b.gguf", 2)]);
+        assert!(nested.iter().all(|v| !v.label.is_empty()), "{nested:?}");
+    }
+
+    #[test]
+    fn the_fit_labels_and_the_best_fit_follow_the_card() {
+        let all = muse();
+        // a 16 GB card with 0.9 GB held by other programs
+        let free = 16380 - 922;
+        assert_eq!(
+            all.iter().map(|v| fit(v, free, 512)).collect::<Vec<_>>(),
+            [Fit::TooBig, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
+        );
+        let best = |free| best_fit(&all, free, 512).map(|i| all[i].label.as_str());
+        assert_eq!(best(free), Some("IQ3_S"));
+        // less room: a smaller one with its drafter; then the largest alone; then nothing
+        assert_eq!(best(16380 - 2048), Some("IQ3_XXS"));
+        assert_eq!(best(11700), Some("IQ3_XXS"));
+        assert_eq!(best(6000), None);
+        // no drafter in the repository: the largest that fits alone
+        let plain: Vec<Version> = all.iter().cloned().map(|v| Version { drafter: None, ..v }).collect();
+        assert_eq!(best_fit(&plain, free, 512).map(|i| plain[i].label.as_str()), Some("Q3_K_M"));
+    }
+
+    #[test]
+    fn a_file_name_that_would_leave_the_folder_is_dropped() {
+        let tree = json!([{"type": "file", "path": "..\\..\\x.gguf", "size": 1}, {"type": "file", "path": "C:x.gguf", "size": 1}]);
+        assert_eq!(parse_tree(&tree), []);
+        assert_eq!(url_path("a b/ü#1.gguf"), "a%20b/%C3%BC%231.gguf");
+    }
+
+    #[test]
+    fn a_pending_download_is_remembered_measured_and_discarded() {
+        let home = std::env::temp_dir().join(format!("ember-hf-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        paths::test_home::set(Some(home.clone()));
+        let version = Version {
+            label: "Q4".into(),
+            files: vec![sized("a.gguf", 10)],
+            images: Some(sized("mmproj.gguf", 4)),
+            drafter: None,
+        };
+        let pending = Pending { repo: "o/n".into(), version };
+        assert_eq!((pending.total(), pending.arrived()), (14, 0));
+        let dir = folder_of("o/n");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.gguf.part"), b"123").unwrap();
+        std::fs::write(dir.join("mmproj.gguf"), b"1234").unwrap();
+        assert_eq!(pending.arrived(), 7);
+        // cancelled before the first byte: the record stays for the next time
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(pending.run(&cancel, &|_| {}).is_err());
+        assert_eq!(Pending::load(), Some(pending.clone()));
+        pending.discard().unwrap();
+        assert!(Pending::load().is_none() && !dir.join("a.gguf.part").exists() && dir.join("mmproj.gguf").exists());
+        paths::test_home::set(None);
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     fn rf(path: &str) -> RepoFile {
         RepoFile { path: path.into(), size: 1, sha256: None }
