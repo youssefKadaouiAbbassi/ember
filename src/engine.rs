@@ -129,16 +129,11 @@ fn github_json(url: &str) -> Result<serde_json::Value> {
 }
 
 fn asset_list(release: &serde_json::Value) -> Vec<(String, String)> {
-    release["assets"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    release["assets"].as_array().map_or_default(|a| {
+        a.iter()
+            .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
+            .collect()
+    })
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {

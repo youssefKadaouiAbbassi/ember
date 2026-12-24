@@ -426,7 +426,7 @@ fn start(
         out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
     out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
-    let log_text = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
     if let Some((on_gpu, all)) = server::parse_offload(&log_text)
         && on_gpu < all
     {
@@ -574,7 +574,7 @@ fn tune_cmd(
         model_path: m.path.clone(),
         model_size: std::fs::metadata(&m.path)?.len(),
         engine: engine_name,
-        gpu: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+        gpu: gpu.as_ref().map_or_default(|g| g.name.clone()),
         total_mib: gpu.as_ref().map(|g| g.total_mib),
         base_used_mib: gpu.as_ref().map(|g| g.used_mib),
         tuned_unix: now_unix(),
@@ -720,10 +720,7 @@ fn opencode_cmd(
                 Err(e) => last = Some(e),
             }
         }
-        bail!(
-            "cannot start opencode ({}); is it installed and on PATH?",
-            last.map(|e| e.to_string()).unwrap_or_default()
-        );
+        bail!("cannot start opencode ({}); is it installed and on PATH?", last.map_or_default(|e| e.to_string()));
     }
     Ok(())
 }

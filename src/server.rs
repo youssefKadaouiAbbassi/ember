@@ -189,7 +189,7 @@ fn keep_own_output_private() {
 }
 
 pub fn log_tail(log: &Path, lines: usize) -> String {
-    let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let text = std::fs::read(log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -282,7 +282,7 @@ pub fn stop_all() -> Result<Vec<u32>> {
     let engines = paths::engines_dir();
     let recorded = State::load().ok().flatten().map(|s| s.pid);
     let registered: Vec<PathBuf> =
-        paths::Config::load().map(|c| c.engines.into_values().map(|e| e.server).collect()).unwrap_or_default();
+        paths::Config::load().map_or_default(|c| c.engines.into_values().map(|e| e.server).collect());
     let sys = system_with(None)?;
     let mut killed = Vec::new();
     for (pid, proc) in sys.processes() {

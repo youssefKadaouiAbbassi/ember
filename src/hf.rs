@@ -68,30 +68,26 @@ pub fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result
             ("limit", &limit_s),
         ];
         let page = http::get_json_query(&format!("{HUB}/api/models"), &params, token().as_deref())?;
-        pages.push(
-            page.as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| {
-                            Some(Hit {
-                                id: m["id"].as_str()?.to_string(),
-                                downloads: m["downloads"].as_u64().unwrap_or(0),
-                                likes: m["likes"].as_u64().unwrap_or(0),
-                                updated: m["lastModified"]
-                                    .as_str()
-                                    .or(m["createdAt"].as_str())
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(10)
-                                    .collect(),
-                                trending: m["trendingScore"].as_f64().unwrap_or(0.0),
-                                images: m["pipeline_tag"].as_str().is_some_and(|t| t.contains("image")),
-                            })
-                        })
-                        .collect()
+        pages.push(page.as_array().map_or_default(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    Some(Hit {
+                        id: m["id"].as_str()?.to_string(),
+                        downloads: m["downloads"].as_u64().unwrap_or(0),
+                        likes: m["likes"].as_u64().unwrap_or(0),
+                        updated: m["lastModified"]
+                            .as_str()
+                            .or(m["createdAt"].as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(10)
+                            .collect(),
+                        trending: m["trendingScore"].as_f64().unwrap_or(0.0),
+                        images: m["pipeline_tag"].as_str().is_some_and(|t| t.contains("image")),
+                    })
                 })
-                .unwrap_or_default(),
-        );
+                .collect()
+        }));
     }
     Ok(merge_hits(pages, sort, limit))
 }
@@ -104,21 +100,19 @@ pub struct RepoFile {
 }
 
 pub fn parse_tree(tree: &Value) -> Vec<RepoFile> {
-    tree.as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|f| f["type"] == "file")
-                .filter_map(|f| {
-                    let path = f["path"].as_str()?.to_string();
-                    path.to_lowercase().ends_with(".gguf").then(|| RepoFile {
-                        path,
-                        size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0),
-                        sha256: f["lfs"]["oid"].as_str().map(str::to_string),
-                    })
+    tree.as_array().map_or_default(|a| {
+        a.iter()
+            .filter(|f| f["type"] == "file")
+            .filter_map(|f| {
+                let path = f["path"].as_str()?.to_string();
+                path.to_lowercase().ends_with(".gguf").then(|| RepoFile {
+                    path,
+                    size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0),
+                    sha256: f["lfs"]["oid"].as_str().map(str::to_string),
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+            })
+            .collect()
+    })
 }
 
 pub fn files(repo: &str) -> Result<Vec<RepoFile>> {

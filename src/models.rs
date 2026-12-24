@@ -67,11 +67,9 @@ fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(dir) = model.parent() else {
         return (None, None);
     };
-    let files: Vec<(String, u64)> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len()))).collect()
-        })
-        .unwrap_or_default();
+    let files: Vec<(String, u64)> = std::fs::read_dir(dir).map_or_default(|rd| {
+        rd.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len()))).collect()
+    });
     let name = model.file_name().unwrap_or_default().to_string_lossy();
     let (p, d) = pick_companions(&name, &files);
     (p.map(|f| dir.join(f)), d.map(|f| dir.join(f)))
@@ -106,7 +104,7 @@ pub fn add(
         mmproj: mmproj.or(found_proj),
         draft: draft.or(found_draft),
         repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
-        extra_args: old.map(|m| m.extra_args).unwrap_or_default(),
+        extra_args: old.map_or_default(|m| m.extra_args),
     };
     cfg.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);
     cfg.models.push(entry.clone());
