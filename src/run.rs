@@ -5,7 +5,7 @@ use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::server::{self, Settings, Spec, Vision};
-use crate::{engine, gguf, models, tune};
+use crate::{engine, gguf, memory, models, tune};
 use anyhow::{Result, bail};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -177,6 +177,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         started_unix: now_unix(),
         log: log.clone(),
         own_mib: None,
+        report: None,
     };
     // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
     state.save()?;
@@ -188,8 +189,9 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     let gpu_after = gpu::query(cfg.gpu_index);
     state.own_mib = gpu_after.as_ref().zip(gpu.as_ref()).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));
-    state.save()?;
     let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    state.report = memory::parse_report(&log_text);
+    state.save()?;
     let started = Started {
         on_cpu: state.own_mib.is_some_and(|own| gpu_unused(own, &m.path)),
         shared_mib: gpu::shared_mib(state.pid),

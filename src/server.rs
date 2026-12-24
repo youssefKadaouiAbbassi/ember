@@ -231,6 +231,74 @@ pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration, c
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
+/// What the running engine says about its one conversation slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Live {
+    /// Context size in tokens.
+    pub ctx: u32,
+    /// Tokens of it in use: the prompt plus what has been written.
+    pub used: u32,
+    /// Tokens written in the current answer.
+    pub decoded: u32,
+    /// An answer is being written.
+    pub busy: bool,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
+/// Reads slot 0 of the engine's `/slots` answer.
+pub fn parse_slots(v: &Value) -> Option<Live> {
+    let slot = v.as_array()?.first()?;
+    let number = |v: &Value| u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    // one entry per sampled sequence in current builds, a plain object in older ones
+    let next = &slot["next_token"];
+    let decoded = number(&next.get(0).unwrap_or(next)["n_decoded"]);
+    Some(Live {
+        ctx: u32::try_from(slot["n_ctx"].as_u64()?).ok()?,
+        used: number(&slot["n_prompt_tokens"]).saturating_add(decoded),
+        decoded,
+        busy: slot["is_processing"].as_bool().unwrap_or(false),
+    })
+}
+
+#[expect(dead_code, reason = "first read by the window (gui::core)")]
+/// Ask the running engine. `None` when it does not answer in 2 s or says something else.
+pub fn live(port: u16) -> Option<Live> {
+    let mut resp = crate::http::agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;
+    parse_slots(&resp.body_mut().read_json::<Value>().ok()?)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
+/// Turns successive `Live` samples into tokens per second.
+#[derive(Default)]
+pub struct SpeedMeter {
+    /// When the last busy sample was taken and how many tokens the answer had then.
+    last: Option<(Instant, u32)>,
+    speed: Option<f64>,
+}
+
+impl SpeedMeter {
+    /// The speed of the current answer, or of the last one while the engine is idle.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
+    pub fn feed(&mut self, at: Instant, live: &Live) -> Option<f64> {
+        if !live.busy {
+            self.last = None;
+            return self.speed;
+        }
+        if let Some((then, before)) = self.last
+            && live.decoded > before
+        {
+            let secs = at.saturating_duration_since(then).as_secs_f64();
+            if secs > 0.0 {
+                self.speed = Some(f64::from(live.decoded - before) / secs);
+            }
+        }
+        // no new token (the prompt is still being read) or a new answer: only a new starting point
+        self.last = Some((at, live.decoded));
+        self.speed
+    }
+}
+
 /// "offloaded 53/53 layers to GPU" from the engine log, when it prints it. The first such line
 /// is the model's; a draft model loaded after it prints its own.
 pub fn parse_offload(log_text: &str) -> Option<(u32, u32)> {
@@ -403,6 +471,50 @@ mod tests {
             wait_ready(&mut child, 1, Path::new("/nonexistent.log"), Duration::from_secs(30), &cancel).unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
         assert!(child.try_wait().unwrap().is_some(), "the engine process is gone");
+    }
+
+    fn sample(busy: bool, decoded: u32) -> Live {
+        Live { ctx: 16384, used: 217 + decoded, decoded, busy }
+    }
+
+    #[test]
+    fn reads_context_use_from_a_real_slots_answer() {
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/slots.json")).unwrap();
+        assert_eq!(parse_slots(&fixture), Some(Live { ctx: 16384, used: 217, decoded: 0, busy: false }));
+    }
+
+    #[test]
+    fn a_busy_slot_counts_the_tokens_it_has_written() {
+        let v = serde_json::json!([{"n_ctx": 8192, "is_processing": true, "n_prompt_tokens": 100,
+            "next_token": [{"n_decoded": 40}]}]);
+        assert_eq!(parse_slots(&v), Some(Live { ctx: 8192, used: 140, decoded: 40, busy: true }));
+    }
+
+    #[test]
+    fn slots_that_are_not_a_list_give_nothing() {
+        assert_eq!(parse_slots(&serde_json::json!({"error": "x"})), None);
+        assert_eq!(parse_slots(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn speed_comes_from_tokens_between_two_busy_samples_and_is_kept_when_idle() {
+        let mut m = SpeedMeter::default();
+        let t = Instant::now();
+        assert_eq!(m.feed(t, &sample(true, 0)), None);
+        assert_eq!(m.feed(t + Duration::from_secs(2), &sample(true, 80)), Some(40.0));
+        assert_eq!(m.feed(t + Duration::from_secs(4), &sample(false, 80)), Some(40.0));
+        // a new answer: new baseline, speed kept
+        assert_eq!(m.feed(t + Duration::from_secs(6), &sample(true, 10)), Some(40.0));
+        assert_eq!(m.feed(t + Duration::from_secs(8), &sample(true, 70)), Some(30.0));
+    }
+
+    #[test]
+    fn time_spent_reading_the_prompt_does_not_lower_the_speed() {
+        let mut m = SpeedMeter::default();
+        let t = Instant::now();
+        assert_eq!(m.feed(t, &sample(true, 0)), None);
+        assert_eq!(m.feed(t + Duration::from_secs(10), &sample(true, 0)), None);
+        assert_eq!(m.feed(t + Duration::from_secs(12), &sample(true, 60)), Some(30.0));
     }
 
     #[test]

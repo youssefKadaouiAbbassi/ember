@@ -28,6 +28,7 @@ mod gpu;
 mod gui;
 mod hf;
 mod http;
+mod memory;
 mod models;
 mod opencode;
 mod paths;

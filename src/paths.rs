@@ -1,5 +1,6 @@
 //! Where ember keeps its files, and the config and state it stores there.
 
+use crate::memory::MemoryReport;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -125,6 +126,9 @@ pub struct State {
     /// GPU memory the engine took when it loaded (MiB), other programs excluded.
     #[serde(default)]
     pub own_mib: Option<u64>,
+    /// The engine's own account of where that memory went.
+    #[serde(default)]
+    pub report: Option<MemoryReport>,
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -207,7 +211,7 @@ mod tests {
         let old = r#"{"pid":1,"port":9931,"model":"m","alias":"m","engine":"e","ctx":8192,"label":"l","vision":false,
             "args":[],"started_unix":0,"log":"x"}"#;
         let st: State = serde_json::from_str(old).unwrap();
-        assert_eq!(st.own_mib, None);
+        assert_eq!((st.own_mib, st.report), (None, None));
     }
 
     #[test]

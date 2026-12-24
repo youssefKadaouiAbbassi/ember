@@ -1,0 +1,13 @@
+0.00.865.556 I common_memory_breakdown_print: | memory breakdown [MiB]  | total    free     self   model   context   compute    unaccounted |
+0.00.865.559 I common_memory_breakdown_print: |   - CUDA0 (RTX 4060 Ti) | 15999 = 14585 + (11834 = 11380 +     305 +     148) +      -10420 |
+0.00.865.560 I common_memory_breakdown_print: |   - Host                |                    621 =   551 +       0 +      70                |
+0.00.940.496 I operator(): getting device memory data for the extra model at a context size of 16384:
+0.01.191.424 I common_memory_breakdown_print: | memory breakdown [MiB]  | total    free     self   model   context   compute    unaccounted |
+0.01.191.430 I common_memory_breakdown_print: |   - CUDA0 (RTX 4060 Ti) | 15999 = 14585 + (11834 = 11380 +     305 +     148) +      -10420 |
+0.01.191.430 I common_memory_breakdown_print: |   - Host                |                    621 =   551 +       0 +      70                |
+0.01.459.554 I common_memory_breakdown_print: | memory breakdown [MiB]  | total    free    self   model   context   compute    unaccounted |
+0.01.459.559 I common_memory_breakdown_print: |   - CUDA0 (RTX 4060 Ti) | 15999 = 14585 + (1990 =  1488 +      50 +     452) +        -576 |
+0.01.459.560 I common_memory_breakdown_print: |   - Host                |                    15 =     0 +       0 +      15                |
+0.15.515.956 I common_memory_breakdown_print: | memory breakdown [MiB]  | total   free     self   model   context   compute    unaccounted |
+0.15.515.959 I common_memory_breakdown_print: |   - CUDA0 (RTX 4060 Ti) | 15999 =  625 + (12138 = 11380 +     305 +     452) +        3235 |
+0.15.515.960 I common_memory_breakdown_print: |   - Host                |                   634 =   551 +       0 +      83                |
