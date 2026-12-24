@@ -5,7 +5,6 @@ use crate::paths;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Remove `//` and `/* */` comments and trailing commas, leaving strings untouched.
 pub fn strip_jsonc(src: &str) -> String {
@@ -200,7 +199,7 @@ pub fn launcher_names() -> &'static [&'static str] {
 
 fn ask_opencode(args: &[&str]) -> Option<String> {
     launcher_names().iter().find_map(|name| {
-        let out = Command::new(name).args(args).output().ok().filter(|o| o.status.success())?;
+        let out = crate::proc::command(name).args(args).output().ok().filter(|o| o.status.success())?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     })
 }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
@@ -146,7 +146,7 @@ pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
     }
     let out = std::fs::File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
     let dir = server.parent().unwrap_or(Path::new("."));
-    let mut cmd = Command::new(server);
+    let mut cmd = crate::proc::command(server);
     cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     #[cfg(windows)]
     {

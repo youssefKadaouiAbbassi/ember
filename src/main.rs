@@ -24,11 +24,13 @@ macro_rules! note_part {
 mod engine;
 mod gguf;
 mod gpu;
+mod gui;
 mod hf;
 mod http;
 mod models;
 mod opencode;
 mod paths;
+mod proc;
 mod server;
 mod tune;
 
@@ -43,12 +45,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[derive(Parser)]
 #[command(name = "ember", version, about = "Run local LLMs at the best speed your GPU allows", max_term_width = 100)]
 struct Cli {
+    /// With no command, ember opens its window.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the window (what `ember` with no arguments does); the arguments go to the window toolkit
+    #[command(hide = true)]
+    Gui {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Start a model (uses the settings `ember tune` measured, when there are any)
     Start {
         /// Model name, part of it, or a path to a .gguf file (default: the default model)
@@ -229,7 +238,15 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    if let Err(e) = run(Cli::parse().cmd) {
+    let result = match Cli::parse().cmd {
+        None => {
+            gui::console::hide_if_own();
+            gui::run(Vec::new())
+        }
+        Some(Cmd::Gui { args }) => gui::run(args),
+        Some(cmd) => run(cmd),
+    };
+    if let Err(e) = result {
         note!("error: {e:#}");
         std::process::exit(1);
     }
@@ -280,6 +297,7 @@ fn run(cmd: Cmd) -> Result<()> {
             out!("Next: `ember tune {0}` to measure it, or `ember start {0}`.", m.name);
             Ok(())
         }
+        Cmd::Gui { args } => gui::run(args),
         Cmd::Engine { cmd } => engine_cmd(cmd),
         Cmd::Logs { lines } => {
             let log = State::load()?.map_or_else(|| paths::logs_dir().join("server.log"), |s| s.log);
@@ -715,7 +733,7 @@ fn opencode_cmd(
         let args: &[&str] = if agent_flag { &["--agent", "ember"] } else { &[] };
         let mut last = None;
         for name in opencode::launcher_names() {
-            match std::process::Command::new(name).args(args).status() {
+            match proc::interactive(name).args(args).status() {
                 Ok(_) => return Ok(()),
                 Err(e) => last = Some(e),
             }
@@ -796,7 +814,31 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use super::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn no_arguments_means_the_window() {
+        assert!(Cli::try_parse_from(["ember"]).unwrap().cmd.is_none());
+    }
+
+    #[test]
+    fn gui_passes_rune_flags_through() {
+        let Some(Cmd::Gui { args }) =
+            Cli::try_parse_from(["ember", "gui", "--snap", "a.png", "--scene", "running"]).unwrap().cmd
+        else {
+            panic!("expected the gui command")
+        };
+        assert_eq!(args, ["--snap", "a.png", "--scene", "running"]);
+    }
+
+    #[test]
+    fn commands_still_parse() {
+        assert!(matches!(Cli::try_parse_from(["ember", "stop"]).unwrap().cmd, Some(Cmd::Stop)));
+    }
+
     #[test]
     fn base64_matches_the_standard_vectors() {
         let cases = [

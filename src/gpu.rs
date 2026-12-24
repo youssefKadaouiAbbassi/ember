@@ -1,7 +1,6 @@
 //! GPU memory readings: dedicated memory from nvidia-smi (ships with the driver) and, on
 //! Windows, the "shared" memory a process spilled into when the card ran out.
 
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,7 +30,7 @@ pub fn parse_smi(line: &str) -> Option<Gpu> {
 
 /// None when there is no NVIDIA card or nvidia-smi cannot be run.
 pub fn query(index: u32) -> Option<Gpu> {
-    let out = Command::new("nvidia-smi")
+    let out = crate::proc::command("nvidia-smi")
         .args(["--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
         .arg(format!("--id={index}"))
         .output()

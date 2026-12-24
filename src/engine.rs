@@ -5,7 +5,6 @@ use crate::http;
 use crate::paths::{self, Config, EngineEntry};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const DEFAULT_REPO: &str = "ggml-org/llama.cpp";
 
@@ -188,8 +187,10 @@ fn help_file(server: &Path) -> PathBuf {
 
 /// Run `llama-server --help`, which also proves the binary starts on this machine.
 fn probe(server: &Path) -> Result<Caps> {
-    let out =
-        Command::new(server).arg("--help").output().with_context(|| format!("cannot run {}", server.display()))?;
+    let out = crate::proc::command(server)
+        .arg("--help")
+        .output()
+        .with_context(|| format!("cannot run {}", server.display()))?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !text.contains("--port") {
         bail!(
