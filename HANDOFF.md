@@ -9,14 +9,14 @@ drawing). Two pages, Models and Download, plus a memory strip. Built with Rune, 
 `rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }`
 (Rust 1.99.1). Nothing of the GUI is built. The design commits are local, not pushed.
 
-Open decision (asked, not answered): Basalt as a second engine. Upstream `jesdga95/basalt` runs on RTX 50
-only; two forks run on RTX 40 (`KurrynDev13/Basalt-Ada`, `FahadAlAlawi/Basalt-RTX40`). The RTX40 fork's
-author reports 60 tok/s in conversation for the owner's model (IQ3_S pack) on an RTX 4080 16 GB; nothing
-was run here. It needs cuBLAS 13, Python 3.12 and uv, and its own `.basalt` files. Notes and READMEs:
-`/home/izno/.cache/ember-smoke/scratch/basalt`.
+Engines measured on 2026-12-24 (RTX 4060 Ti 16 GB, Linux, same requests, temperature 0.4, code tok/s):
+llama.cpp + drafter 46 (uncensored IQ3_S) and 34 (ISTA IQ3_XXS); Basalt-RTX40 30; Strata 42; NInfer-all
+58 (its IQ3_XXS pack, not uncensored). Owner's rule: a gain above 25% is worth a second engine. Open: no
+uncensored NInfer pack fits 16 GB; converting the uncensored GGUF (`muse_glimmer_gguf` recipe) is untried.
+Logs, downloads (60 GB), `bench.py`, bwrap wrappers: `/home/izno/.cache/ember-smoke/scratch/{basalt,strata,ninfer}-run`.
 
 Next:
-1. Owner's answer on Basalt (measure here first, skip, or add unmeasured).
+1. Owner's answer on NInfer-all (try the conversion first, skip it, or add it to the design).
 2. Write the build plan (superpowers:writing-plans), show it in full; building starts on a yes. First
    delivery: window, Models page with Add file, Start, Stop, memory strip, close question, tray.
 
