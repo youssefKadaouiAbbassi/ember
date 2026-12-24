@@ -9,16 +9,16 @@ drawing). Two pages, Models and Download, plus a memory strip. Built with Rune, 
 `rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }`
 (Rust 1.99.1). Nothing of the GUI is built. The design commits are local, not pushed.
 
-Engines measured on 2026-12-24 (RTX 4060 Ti 16 GB, Linux, same requests, temperature 0.4, code tok/s):
-llama.cpp + drafter 46 (uncensored IQ3_S) and 34 (ISTA IQ3_XXS); Basalt-RTX40 30; Strata 42; NInfer-all
-58 (its IQ3_XXS pack, not uncensored). Owner's rule: a gain above 25% is worth a second engine. Open: no
-uncensored NInfer pack fits 16 GB; converting the uncensored GGUF (`muse_glimmer_gguf` recipe) is untried.
-Logs, downloads (60 GB), `bench.py`, bwrap wrappers: `/home/izno/.cache/ember-smoke/scratch/{basalt,strata,ninfer}-run`.
+Engines measured on 2026-12-24 (RTX 4060 Ti 16 GB, Linux, same requests, temperature 0.4; code / talk tok/s):
+llama.cpp + drafter on the uncensored IQ3_S 46 / 32 (65k context, images on). NInfer-all on the same
+weights, converted with its `muse_glimmer_gguf` recipe (36 s): 51 / 39, only with 8-bit KV; with 16-bit KV
+the drafter does not fit at 65k and it ran out of GPU memory at 60k. NInfer-all's IQ3_XXS pack with the
+OpenUncensored add-on (`--lora`): 54 / 44, JSON output 17% slower than llama.cpp. Basalt-RTX40 30, Strata 42.
+Owner's rule: over 25% faster is worth a second engine; neither NInfer route clears it across the board.
+Logs, packs, `bench.py`: `/home/izno/.cache/ember-smoke/scratch/{basalt,strata,ninfer}-run` (about 80 GB).
 
-Next:
-1. Owner's answer on NInfer-all (try the conversion first, skip it, or add it to the design).
-2. Write the build plan (superpowers:writing-plans), show it in full; building starts on a yes. First
-   delivery: window, Models page with Add file, Start, Stop, memory strip, close question, tray.
+Next: write the build plan (superpowers:writing-plans), llama.cpp as the only engine, show it in full; building
+starts on a yes. First delivery: window, Models page with Add file, Start, Stop, memory strip, tray.
 
 Verify the core:
     export PATH="$HOME/.cargo/bin:$PATH"
