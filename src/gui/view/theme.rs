@@ -158,12 +158,12 @@ pub fn action(label: &str, glyph: &'static Icon, variant: ButtonVariant) -> Butt
         .leading_with(move |ink| icon(glyph, 16.0).color(ink))
 }
 
-/// Bytes for a person: GB with one decimal, MB below a tenth of that.
+/// Bytes for a person: GB with one decimal, whole MB below one GB.
 pub fn size(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
-    if bytes >= 100 * MIB {
+    if bytes >= 1024 * MIB {
         format!("{} GB", crate::gui::state::gb(bytes / MIB))
     } else {
-        format!("{:.1} MB", bytes as f64 / MIB as f64)
+        format!("{} MB", bytes / MIB)
     }
 }

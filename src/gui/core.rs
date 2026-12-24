@@ -51,6 +51,8 @@ pub struct Reading {
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
     pub live: Option<Live>,
+    /// Speed of the last finished answer, by the engine's own clock.
+    pub answered_tps: Option<f64>,
     pub shared_mib: Option<u64>,
 }
 
@@ -142,6 +144,7 @@ impl Core for RealCore {
         Reading {
             gpu: gpu::query(gpu_index),
             live: running.as_ref().and_then(|st| server::live(st.port)),
+            answered_tps: running.as_ref().and_then(|st| server::last_speed(&st.log)),
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),
             running,
         }

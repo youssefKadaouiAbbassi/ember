@@ -336,10 +336,17 @@ impl AppState {
                 self.gpu = snap.gpu;
                 self.safety_mib = snap.safety_mib;
                 self.loaded = true;
-                if self.transfer.is_none()
-                    && let Some((what, arrived)) = snap.pending
-                {
-                    self.transfer = Some(Transfer::new(what, Phase::Stopped { error: None }, arrived));
+                match (&mut self.transfer, snap.pending) {
+                    (None, Some((what, arrived))) => {
+                        self.transfer = Some(Transfer::new(what, Phase::Stopped { error: None }, arrived));
+                    }
+                    // the last progress reports were skipped: the disk knows how much arrived
+                    (Some(transfer), Some((what, arrived)))
+                        if transfer.what == what && matches!(transfer.phase, Phase::Stopped { .. }) =>
+                    {
+                        transfer.done = arrived;
+                    }
+                    (Some(_), _) | (None, None) => {}
                 }
                 if let Some(state) = snap.running
                     && matches!(self.run, Run::Idle | Run::Failed { .. })
@@ -583,7 +590,9 @@ impl AppState {
         match (&mut self.run, reading.running) {
             (Run::Running { live, tps, overflow, .. }, Some(_)) => {
                 if let Some(sample) = &reading.live {
-                    *tps = self.meter.feed(now, sample);
+                    let sampled = self.meter.feed(now, sample);
+                    // a short answer comes and goes between two readings: the engine knows its speed
+                    *tps = if sample.busy { sampled } else { reading.answered_tps.or(sampled) };
                 }
                 *live = reading.live;
                 *overflow = memory::overflowed(reading.shared_mib);

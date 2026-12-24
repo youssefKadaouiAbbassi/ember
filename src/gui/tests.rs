@@ -90,7 +90,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
 }
 
 fn reading(running: Option<&str>, live: Option<Live>, shared_mib: Option<u64>) -> Reading {
-    Reading { gpu: Some(card(15146)), running: running.map(engine), live, shared_mib }
+    Reading { gpu: Some(card(15146)), running: running.map(engine), live, answered_tps: None, shared_mib }
 }
 
 fn started(model: &str) -> Box<Started> {
@@ -298,6 +298,17 @@ fn readings_give_context_use_and_speed() {
     s.apply(Msg::Reading(reading(Some("A"), live(80), None)), now + Duration::from_secs(2));
     let Run::Running { live: Some(l), tps, .. } = &s.run else { panic!("{:?}", s.run) };
     assert_eq!((l.used, *tps), (3080, Some(40.0)));
+}
+
+#[test]
+fn an_answer_that_fell_between_two_readings_still_shows_its_speed() {
+    let (mut s, _, now) = app();
+    running(&mut s, "A", now);
+    let idle = Live { ctx: 65536, used: 197, decoded: 0, busy: false };
+    let mut late = reading(Some("A"), Some(idle), None);
+    late.answered_tps = Some(39.5);
+    s.apply(Msg::Reading(late), now);
+    assert!(matches!(s.run, Run::Running { tps: Some(t), .. } if (t - 39.5).abs() < 0.01), "{:?}", s.run);
 }
 
 #[test]
@@ -1070,11 +1081,15 @@ fn a_cancelled_download_resumes_where_it_stopped() {
     assert!(cancel.is_cancelled() && s.is_downloading() && s.downloadable().is_none());
     s.apply(Msg::Downloaded(Err("cancelled".into())), now);
     assert!(matches!(s.transfer.as_ref().unwrap().phase, Phase::Stopped { error: None }));
+    let mut snap = snapshot(None);
+    snap.pending = Some((what.clone(), 1500));
+    s.apply(Msg::Snapshot(Box::new(snap)), now);
+    assert_eq!(s.transfer.as_ref().unwrap().done, 1500, "the disk knows better than the last report");
     assert!(s.downloadable().is_none(), "the strip's Resume is the one way on");
     s.choose_version(0);
     assert!(s.downloadable().is_some());
     s.resume_download();
-    assert_eq!(s.transfer.as_ref().unwrap().done, 1000);
+    assert_eq!(s.transfer.as_ref().unwrap().done, 1500);
     assert!(
         matches!(&jobs.take()[..], [Job::Download { what: again, cancel }] if again == what && !cancel.is_cancelled())
     );
@@ -1227,6 +1242,19 @@ fn the_download_strip_is_on_both_pages_and_cancels() {
     assert_shows(&rt, "5.2 GB of 16.7 GB · 48.3 MB/s · 5 min left");
     rt.click("transfer:cancel");
     assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
+}
+
+#[test]
+fn small_files_are_shown_in_megabytes() {
+    let mut small = offered();
+    small.truncate(1);
+    small[0].files[0].size = 84 << 20;
+    let (mut s, _, now) = app();
+    s.show_page(Page::Download);
+    s.link = rune::TextEdit::new(REPO);
+    s.look_up();
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(small) }, now);
+    assert_shows(&window(s), "84 MB");
 }
 
 #[test]

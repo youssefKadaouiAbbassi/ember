@@ -6,6 +6,7 @@ use crate::paths::{self, ModelEntry, State};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
@@ -300,6 +301,23 @@ impl SpeedMeter {
     }
 }
 
+/// The speed of the last finished answer, from the engine log's own timing lines.
+pub fn parse_last_speed(log_text: &str) -> Option<f64> {
+    let line = log_text.lines().rev().find(|l| l.contains(" eval time =") && !l.contains("prompt eval time"))?;
+    line.strip_suffix(" tokens per second)")?.rsplit([' ', ',']).next()?.parse().ok()
+}
+
+/// The last finished answer's speed, read from the end of the log.
+pub fn last_speed(log: &Path) -> Option<f64> {
+    const TAIL: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(log).ok()?;
+    let from = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    parse_last_speed(&String::from_utf8_lossy(&tail))
+}
+
 /// "offloaded 53/53 layers to GPU" from the engine log, when it prints it. The first such line
 /// is the model's; a draft model loaded after it prints its own.
 pub fn parse_offload(log_text: &str) -> Option<(u32, u32)> {
@@ -507,6 +525,16 @@ mod tests {
     fn slots_that_are_not_a_list_give_nothing() {
         assert_eq!(parse_slots(&serde_json::json!({"error": "x"})), None);
         assert_eq!(parse_slots(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn the_last_answers_speed_is_read_from_the_log() {
+        let log = "I slot print_timing: id  0 | task 1 | prompt eval time =     543.19 ms /   158 tokens (    3.44 ms per token,   290.88 tokens per second)
+I slot print_timing: id  0 | task 1 |        eval time =     986.93 ms /    40 tokens (   25.31 ms per token,    39.52 tokens per second)
+I srv  update_slots: all slots are idle";
+        assert_eq!(parse_last_speed(log), Some(39.52));
+        assert_eq!(parse_last_speed(log.lines().next().unwrap()), None, "reading the prompt is not writing");
+        assert_eq!(parse_last_speed(""), None);
     }
 
     #[test]

@@ -586,6 +586,8 @@ impl Pending {
             }
         }
         std::fs::remove_file(Pending::record()).ok();
+        // gone only when nothing else is left in it
+        std::fs::remove_dir(&dir).ok();
         Ok(())
     }
 
