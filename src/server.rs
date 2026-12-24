@@ -261,7 +261,7 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
     })
 }
 
-#[expect(dead_code, reason = "first read by the window (gui::core)")]
+#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
 /// Ask the running engine. `None` when it does not answer in 2 s or says something else.
 pub fn live(port: u16) -> Option<Live> {
     let mut resp = crate::http::agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;

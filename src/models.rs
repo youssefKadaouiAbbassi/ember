@@ -63,7 +63,8 @@ pub fn pick_companions(model: &str, files: &[(String, u64)]) -> (Option<String>,
     (projector, draft)
 }
 
-fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+/// The image projector and the draft model found in the folder of `model`.
+pub fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(dir) = model.parent() else {
         return (None, None);
     };

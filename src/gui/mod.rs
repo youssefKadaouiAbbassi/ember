@@ -1,6 +1,11 @@
 //! The window. Everything ember knows lives in the other modules; this tree only shows it.
 
 pub mod console;
+mod core;
+mod jobs;
+mod state;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Result, anyhow};
 use rune::tok::{self, type_};

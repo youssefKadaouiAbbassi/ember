@@ -11,8 +11,30 @@ pub fn user_home() -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_else(|| ".".into()))
 }
 
+/// Lets a test point ember at a folder of its own without touching the process environment,
+/// which every test thread shares.
+#[cfg(test)]
+pub mod test_home {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+    pub fn set(dir: Option<PathBuf>) {
+        HOME.with(|h| *h.borrow_mut() = dir);
+    }
+    pub fn get() -> Option<PathBuf> {
+        HOME.with(|h| h.borrow().clone())
+    }
+}
+
 /// Root of everything ember stores. `EMBER_HOME` overrides the per-user default.
 pub fn home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = test_home::get() {
+        return dir;
+    }
     if let Some(p) = std::env::var_os("EMBER_HOME") {
         return PathBuf::from(p);
     }
