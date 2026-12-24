@@ -817,6 +817,25 @@ fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
 }
 
 #[test]
+fn the_title_bar_leaves_room_for_the_buttons_of_the_window() {
+    let (mut s, _, now) = app();
+    s.apply(Msg::Newer(Release::sample("9.0.0-alpha.10")), now);
+    // the smallest window, where it is tightest
+    let mut rt = window_of(s, super::MIN_SIZE);
+    let at = |rt: &Runtime<AppState>, key| rt.find(key).unwrap().0;
+    let (add, name) = (at(&rt, "page:add"), at(&rt, "name"));
+    let buttons = 3.0 * rune::Titlebar::CAPTION_BUTTON_WIDTH;
+    rt.set_chrome_insets(rune::ChromeInsets::new(0.0, buttons, 48.0));
+    rt.invalidate();
+    for t in 1..120 {
+        rt.frame(f64::from(t) / 60.0);
+    }
+    assert!((add - at(&rt, "page:add") - buttons).abs() < 1.0);
+    assert!((name - at(&rt, "name")).abs() < 1.0, "the name stays in the middle");
+    assert!(at(&rt, "update") + 90.0 < at(&rt, "name"), "the update button does not reach the name");
+}
+
+#[test]
 fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
     let (s, jobs, now) = app();
     let mut rt = window(s);

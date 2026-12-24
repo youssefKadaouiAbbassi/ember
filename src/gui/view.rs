@@ -16,7 +16,7 @@ mod transfer;
 use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update};
 use crate::hf;
 use group::button;
-use rune::{Cx, El, FileDialogOptions, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{ChromeInsets, Cx, El, FileDialogOptions, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeMetrics, ButtonVariant, Kit, Toast, ToastRegion, glyphs};
 use rune_theme_opencode::icons;
 
@@ -31,7 +31,7 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .accepts_extensions(&["gguf"])
         .on_drop_hover_within(|s: &mut AppState, over, _| s.point_at(Over::WindowWithFile, over))
         .on_drop_files(|s: &mut AppState, files, _| s.drop_files(files))
-        .child(title_bar(s, k));
+        .child(title_bar(s, cx.chrome_insets(), k));
     page = match s.page {
         Page::Home => page.child(home::page(s, k, &mut layer)).child(memory::band(s, k)),
         Page::Add => page.child(add::page(s, k)),
@@ -51,8 +51,9 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     })
 }
 
-/// The engine on the left, the name in the middle, and the way to the other page.
-fn title_bar(s: &AppState, k: &Kit) -> El {
+/// The window's own title bar: the engine on the left, the name in the middle, the way to the other
+/// page, and room for the buttons Windows puts over it. Dragging it moves the window.
+fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     let (left, right) = match s.page {
         Page::Home => {
             let engine = s.engine.as_ref().map_or_else(|| "Engine not fetched yet".into(), |e| format!("Engine {e}"));
@@ -69,15 +70,18 @@ fn title_bar(s: &AppState, k: &Kit) -> El {
             (back, None)
         }
     };
+    // both sides are as wide as each other, so the name is in the middle
+    let half = || row().flex_basis(0.0).grow(1.0);
     let name = text("ember").font(TextStyle::new(13.0, 600.0).lh(18.0)).color(k.c.text_base);
     row()
         .w_full()
-        .h(48.0)
+        .h(look::TITLE_BAR)
         .px(16.0)
         .center_y()
-        .child(row().grow(1.0).child(left))
-        .child(name)
-        .child(row().grow(1.0).justify_end().children(right))
+        .window_drag()
+        .child(half().child(el().w(window.leading)).child(left))
+        .child(name.key("name"))
+        .child(half().justify_end().children(right).child(el().w(window.trailing)))
 }
 
 /// A newer ember: a button, then how far its download is.

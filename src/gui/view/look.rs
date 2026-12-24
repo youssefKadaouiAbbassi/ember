@@ -7,6 +7,9 @@ use rune_kit::{
     SwitchLook, SwitchMetrics,
 };
 
+/// Height of the bar on top, which is also what moves the window.
+pub const TITLE_BAR: f32 = 48.0;
+
 /// Height of the one large button, Start or Stop.
 pub const HERO_BUTTON: f32 = 44.0;
 

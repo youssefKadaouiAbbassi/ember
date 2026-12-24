@@ -75,6 +75,16 @@ pub fn root(s: &Setup, k: &Kit) -> El {
             vec![why.font(k.ty.ui.lh(20.0)).color(k.c.danger.fg).wrap().max_lines(5).key("failed"), install]
         }
     };
-    let page = col().w_full().h_full().fill(k.c.page).padding(32.0).gap(24.0).center().child(head).children(body);
+    // the window has nothing but this page, so any empty spot of it moves the window
+    let page = col()
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .window_drag()
+        .padding(32.0)
+        .gap(24.0)
+        .center()
+        .child(head)
+        .children(body);
     rune_kit::root(page, Vec::new())
 }

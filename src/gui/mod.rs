@@ -15,7 +15,7 @@ mod view;
 
 use self::core::RealCore;
 use anyhow::{Result, anyhow};
-use rune::{App, AppHandle, AppSpec, CloseResponse, Tx};
+use rune::{App, AppHandle, AppSpec, CloseResponse, Titlebar, Tx};
 use state::{AppState, JobSink, Msg, Next};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -159,7 +159,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         poll: if headless { None } else { Some(poll) },
         ..AppSpec::new("ember", SIZE, idle_state, view::root)
     };
-    let mut app = App::new(spec).args(args);
+    let mut app = App::new(spec).args(args).titlebar(Titlebar::new(view::look::TITLE_BAR));
     if !headless {
         #[cfg(windows)]
         {

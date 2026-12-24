@@ -3,7 +3,7 @@
 use super::view::{look, setup as view};
 use crate::install;
 use anyhow::{Result, anyhow};
-use rune::{App, AppHandle, AppSpec, Tx};
+use rune::{App, AppHandle, AppSpec, Titlebar, Tx};
 use std::sync::OnceLock;
 
 const SIZE: (f32, f32) = (440.0, 400.0);
@@ -75,7 +75,7 @@ pub fn run(install: bool, args: Vec<String>) -> Result<()> {
         min_size: Some(SIZE),
         ..AppSpec::new("Install ember", SIZE, Setup::new, |s, cx| view::root(s, &look::kit(cx.system_dark())))
     };
-    let mut app = App::new(spec).args(args);
+    let mut app = App::new(spec).args(args).titlebar(Titlebar::new(look::TITLE_BAR));
     if !headless {
         #[cfg(windows)]
         {
