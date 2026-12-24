@@ -9,7 +9,7 @@ use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
-use crate::{install, models, opencode, tune};
+use crate::{engine, install, models, opencode, tune};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
@@ -71,6 +71,11 @@ pub struct Reading {
 pub trait Core: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot>;
     fn reading(&self) -> Reading;
+    /// Only whether the engine is there: cheap enough to ask for hours.
+    fn is_running(&self) -> bool;
+    /// A card that only the engine can read tells which versions fit once there is an engine, so it
+    /// is fetched before versions are shown. True when it was.
+    fn fetch_engine_to_see_gpu(&self) -> bool;
     /// Registers a model file and returns the model's name.
     fn add(&self, path: &Path) -> Result<String>;
     fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()>;
@@ -174,6 +179,17 @@ impl Core for RealCore {
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),
             running,
         }
+    }
+
+    fn is_running(&self) -> bool {
+        server::running().is_some()
+    }
+
+    fn fetch_engine_to_see_gpu(&self) -> bool {
+        let Ok(mut cfg) = Config::load() else { return false };
+        cfg.engine.is_none()
+            && gpu::query(cfg.gpu_index).is_none()
+            && engine::active(&mut cfg, &Cancel::default(), &|_| {}).is_ok()
     }
 
     fn add(&self, path: &Path) -> Result<String> {

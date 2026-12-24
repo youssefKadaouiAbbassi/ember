@@ -2,8 +2,8 @@
 //! Flags change between builds, so ember reads each build's `--help` and only uses what it has.
 
 use crate::events::{Cancel, Event, Step};
-use crate::http;
 use crate::paths::{self, Config, EngineEntry};
+use crate::{gpu, http};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,18 @@ pub const DEFAULT_REPO: &str = "ggml-org/llama.cpp";
 pub enum Os {
     Windows,
     Linux,
+    Mac,
 }
 
 impl Os {
     pub fn current() -> Os {
-        if cfg!(windows) { Os::Windows } else { Os::Linux }
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::Mac
+        } else {
+            Os::Linux
+        }
     }
 }
 
@@ -48,12 +55,14 @@ pub fn pick_assets(names: &[String], os: Os, backend: &str, cuda: Option<&str>) 
     let os_ok = |n: &str| match os {
         Os::Windows => n.contains("-win-"),
         Os::Linux => n.contains("-ubuntu-") || n.contains("-linux-"),
+        Os::Mac => n.contains("-macos-"),
     };
+    let (cpu, other_cpu) = if os == Os::Mac { ("arm64", "x64") } else { ("x64", "arm64") };
     let base_ok = |n: &str| {
         os_ok(n)
-            && n.contains("x64")
+            && n.contains(cpu)
             && (n.to_ascii_lowercase().ends_with(".zip") || n.to_ascii_lowercase().ends_with(".tar.gz"))
-            && !["arm64", "s390x", "android", "snapdragon", "xcframework"].iter().any(|t| n.contains(t))
+            && ![other_cpu, "s390x", "android", "snapdragon", "xcframework"].iter().any(|t| n.contains(t))
     };
     let other_backends = ["cuda", "vulkan", "sycl", "openvino", "rocm", "opencl", "zdnn", "hip", "metal"];
     let mut best: Option<(u32, u32, String, &String)> = None;
@@ -67,6 +76,8 @@ pub fn pick_assets(names: &[String], os: Os, backend: &str, cuda: Option<&str>) 
                 Some((ma, mi, text)) if cuda.is_none_or(|want| want == text) => Some((ma, mi, text)),
                 _ => None,
             },
+            // the only build for a Mac runs on its GPU, and its name does not say so
+            "metal" => (os == Os::Mac).then(|| (0, 0, String::new())),
             "cpu" => {
                 (n.contains("-cpu-") || !other_backends.iter().any(|b| n.contains(b))).then(|| (0, 0, String::new()))
             }
@@ -128,12 +139,23 @@ fn github_json(url: &str) -> Result<serde_json::Value> {
     http::get_json(url, token.as_deref())
 }
 
-fn asset_list(release: &serde_json::Value) -> Vec<(String, String)> {
-    release["assets"].as_array().map_or_default(|a| {
-        a.iter()
-            .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
-            .collect()
-    })
+/// One file of a release.
+struct Asset {
+    name: String,
+    url: String,
+    /// GitHub's own checksum of it; releases from before 2025 have none.
+    sha256: Option<String>,
+}
+
+fn asset_list(release: &serde_json::Value) -> Vec<Asset> {
+    let read = |x: &serde_json::Value| {
+        Some(Asset {
+            name: x["name"].as_str()?.to_string(),
+            url: x["browser_download_url"].as_str()?.to_string(),
+            sha256: x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
+        })
+    };
+    release["assets"].as_array().map_or_default(|all| all.iter().filter_map(read).collect())
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -195,7 +217,7 @@ fn probe(server: &Path) -> Result<Caps> {
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !text.contains("--port") {
         bail!(
-            "{} did not print its help (exit {:?}). A missing DLL or an old GPU driver is the usual cause.\n{}",
+            "{} did not print its help (exit {:?}). A missing library or an old GPU driver is the usual cause.\n{}",
             server.display(),
             out.status.code(),
             text.lines().rev().take(8).collect::<Vec<_>>().join("\n")
@@ -216,33 +238,38 @@ pub struct InstallOpts {
     pub repo: String,
     pub tag: Option<String>,
     pub stable: bool,
-    pub backend: String,
+    /// None: the one for this machine's GPU.
+    pub backend: Option<String>,
     pub cuda: Option<String>,
 }
 
 impl Default for InstallOpts {
     fn default() -> Self {
-        InstallOpts { repo: DEFAULT_REPO.into(), tag: None, stable: false, backend: "cuda".into(), cuda: None }
+        InstallOpts { repo: DEFAULT_REPO.into(), tag: None, stable: false, backend: None, cuda: None }
     }
 }
 
 /// Download a build, unpack it, check that it runs and make it the active engine.
 pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+    // a start that was cancelled can still be unpacking when the next one gets here
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let api = format!("https://api.github.com/repos/{}", opts.repo);
     let os = Os::current();
+    let backend = opts.backend.clone().unwrap_or_else(|| gpu::backend().to_string());
     let pick = |rel: &serde_json::Value| {
         let assets = asset_list(rel);
-        let names: Vec<String> = assets.iter().map(|a| a.0.clone()).collect();
-        pick_assets(&names, os, &opts.backend, opts.cuda.as_deref()).map(|p| (p, assets))
+        let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+        pick_assets(&names, os, &backend, opts.cuda.as_deref()).map(|p| (p, assets))
     };
 
     let mut tag = opts.tag.clone();
     if tag.is_none() && opts.stable {
         let latest = github_json(&format!("{api}/releases/latest"))?;
         // llama.cpp's versioned releases carry only a pointer to the build they were cut from
-        tag = match asset_list(&latest).into_iter().find(|a| a.0 == "nightly-tag.txt") {
-            Some((_, url)) => {
-                let mut resp = http::agent(30).get(&url).call()?;
+        tag = match asset_list(&latest).into_iter().find(|a| a.name == "nightly-tag.txt") {
+            Some(pointer) => {
+                let mut resp = http::agent(30).get(&pointer.url).call()?;
                 Some(resp.body_mut().read_to_string()?.trim().to_string())
             }
             None => latest["tag_name"].as_str().map(str::to_string),
@@ -253,23 +280,12 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         None => github_json(&format!("{api}/releases?per_page=20"))?
             .as_array()
             .and_then(|list| list.iter().find(|r| pick(r).is_some()).cloned())
-            .ok_or_else(|| {
-                anyhow!("no recent release of {} has a {} build for this system", opts.repo, opts.backend)
-            })?,
+            .ok_or_else(|| anyhow!("no recent release of {} has a {backend} build for this system", opts.repo))?,
     };
     let tag = release["tag_name"].as_str().unwrap_or("unknown").to_string();
     let (picked, assets) = pick(&release).ok_or_else(|| {
-        anyhow!(
-            "release {tag} of {} has no {} build for this system (see `--backend`, `--cuda`)",
-            opts.repo,
-            opts.backend
-        )
+        anyhow!("release {tag} of {} has no {backend} build for this system (see `--backend`, `--cuda`)", opts.repo)
     })?;
-    let url_of = |name: &str| {
-        let found = assets.iter().find(|a| a.0 == name).map(|a| a.1.clone());
-        found.with_context(|| format!("release {tag} lists no download for {name}"))
-    };
-
     let owner = opts.repo.split('/').next().unwrap_or("");
     let prefix = if opts.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
     let name = format!("{prefix}{}-{}", paths::slug(&tag), picked.label);
@@ -279,21 +295,32 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         on(Event::Note(format!("Downloading engine {name} from {}", opts.repo)));
         let fetch = |file: &str, to: &Path| {
             on(Event::File(file.to_string()));
-            http::download(&url_of(file)?, to, None, cancel, &|done, total| on(Event::Progress { done, total }))
+            let asset = assets.iter().find(|a| a.name == file).context("the release lost a file")?;
+            let progress = |done, total| on(Event::Progress { done, total });
+            http::download(&asset.url, to, None, asset.sha256.as_deref(), cancel, &progress)
         };
+        // unpacked beside its place and moved there when complete: a start that was cancelled
+        // halfway must not leave something that looks like an engine
+        let half = paths::engines_dir().join(format!("{name}.partial"));
+        std::fs::remove_dir_all(&half).ok();
         let tmp = paths::engines_dir().join("_download");
         let main_archive = tmp.join(&picked.main);
         fetch(&picked.main, &main_archive)?;
-        extract(&main_archive, &dir).with_context(|| format!("cannot unpack {}", picked.main))?;
-        let server = find_file(&dir, server_file_name())
+        extract(&main_archive, &half).with_context(|| format!("cannot unpack {}", picked.main))?;
+        let server = find_file(&half, server_file_name())
             .ok_or_else(|| anyhow!("{} has no {}", picked.main, server_file_name()))?;
         if let Some(rt) = &picked.runtime {
             let rt_archive = tmp.join(rt);
             fetch(rt, &rt_archive)?;
-            let rt_dir = dir.join("_runtime");
+            let rt_dir = half.join("_runtime");
             extract(&rt_archive, &rt_dir).with_context(|| format!("cannot unpack {rt}"))?;
-            flatten_into(&rt_dir, server.parent().unwrap_or(&dir))?;
+            flatten_into(&rt_dir, server.parent().unwrap_or(&half))?;
         }
+        if cancel.is_cancelled() {
+            bail!("the engine download was cancelled");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::rename(&half, &dir).with_context(|| format!("cannot write {}", dir.display()))?;
         std::fs::remove_dir_all(&tmp).ok();
     }
     let server = find_file(&dir, server_file_name()).context("engine has no server binary")?;
@@ -319,24 +346,28 @@ pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String
     let name = name.unwrap_or_else(|| {
         paths::slug(&server.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy())
     });
-    cfg.engines.insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into() });
-    cfg.engine = Some(name.clone());
-    cfg.save()?;
+    *cfg = Config::update(|c| {
+        c.engines.insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into() });
+        c.engine = Some(name.clone());
+    })?;
     Ok(name)
 }
 
 pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
-    if cfg.engines.remove(name).is_none() {
+    if !cfg.engines.contains_key(name) {
         bail!("no engine named {name}");
     }
     let dir = paths::engines_dir().join(name);
     if dir.starts_with(paths::engines_dir()) && dir.is_dir() {
         std::fs::remove_dir_all(&dir).with_context(|| format!("cannot delete {}", dir.display()))?;
     }
-    if cfg.engine.as_deref() == Some(name) {
-        cfg.engine = cfg.engines.keys().next_back().cloned();
-    }
-    cfg.save()
+    *cfg = Config::update(|c| {
+        c.engines.remove(name);
+        if c.engine.as_deref() == Some(name) {
+            c.engine = c.engines.keys().next_back().cloned();
+        }
+    })?;
+    Ok(())
 }
 
 /// The active engine, installing the newest llama.cpp build first when there is none.
@@ -410,6 +441,8 @@ mod tests {
         );
         assert_eq!(pick_assets(&names(), Os::Windows, "cpu", None).unwrap().main, "llama-b13681-bin-win-cpu-x64.zip");
         assert_eq!(pick_assets(&names(), Os::Linux, "cpu", None).unwrap().main, "llama-b13681-bin-ubuntu-x64.tar.gz");
+        assert_eq!(pick_assets(&names(), Os::Mac, "metal", None).unwrap().main, "llama-b13681-bin-macos-arm64.tar.gz");
+        assert_eq!(pick_assets(&names(), Os::Mac, "cuda", None), None);
     }
 
     #[test]

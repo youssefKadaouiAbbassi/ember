@@ -70,11 +70,13 @@ pub fn act(s: &mut AppState, next: Next, tx: &mut Tx) {
 /// Brings the window back from the tray.
 pub fn show(app: &AppHandle<AppState>) {
     app.open();
-    app.update(|s, _| {
-        s.shown();
-        s.refresh();
-        TRAY.clear();
-    });
+    app.update(|s, _| leave_tray(s));
+}
+
+fn leave_tray(s: &mut AppState) {
+    s.shown();
+    s.refresh();
+    TRAY.clear();
 }
 
 fn deliver(app: &AppHandle<AppState>, msg: Msg) {
@@ -114,7 +116,8 @@ fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
         s.look_for_update();
     } else if (tx.window_visible() || s.in_tray) && tick_due(s.ticks.asked, now) {
         s.ticks.asked = Some(now);
-        s.tick();
+        // while only the tray icon shows, all that matters is whether the engine is still there
+        if s.in_tray { s.watch() } else { s.tick() }
     }
     tx.wake_after(TICK);
     // what a job finds arrives through `deliver`, which redraws by itself
@@ -136,9 +139,7 @@ fn closed(s: &mut AppState, tx: &mut Tx) {
 /// ember was launched again while it runs: the window comes forward (Rune's default).
 fn reopened(s: &mut AppState, _: bool, _: &mut Tx) -> bool {
     if s.in_tray {
-        s.shown();
-        s.refresh();
-        TRAY.clear();
+        leave_tray(s);
     }
     false
 }
@@ -159,7 +160,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         poll: if headless { None } else { Some(poll) },
         ..AppSpec::new("ember", SIZE, idle_state, view::root)
     };
-    let mut app = App::new(spec).args(args).titlebar(Titlebar::new(view::look::TITLE_BAR));
+    let mut app = App::new(spec).args(args).titlebar(Titlebar::new(view::look::TITLE_BAR)).app_id(INSTANCE);
     if !headless {
         #[cfg(windows)]
         {

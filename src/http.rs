@@ -3,6 +3,7 @@
 use crate::events::Cancel;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -142,17 +143,34 @@ fn read_apart(mut reader: impl Read + Send + 'static) -> Receiver<std::io::Resul
     pieces
 }
 
-/// Download `url` to `dest`, resuming a partial `.part` file. Returns the SHA-256 of the whole file.
+/// Hashes what is already on disk, so that the final checksum covers the whole file.
+fn hash_file(path: &Path, hasher: &mut Sha256, cancel: &Cancel) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        hasher.update(&buf[..n]);
+        if cancel.is_cancelled() {
+            bail!("the download was cancelled; {RESUMES}");
+        }
+    }
+}
+
+/// Download `url` to `dest`, resuming a partial `.part` file. A file that does not match `sha256`
+/// is deleted before it gets its name.
 /// `progress` gets the bytes done and the full size (0 while unknown) after every piece; its last
 /// call, once the file is in place, has both equal. A cancelled download keeps its `.part` file.
 pub fn download(
     url: &str,
     dest: &Path,
     bearer: Option<&str>,
+    sha256: Option<&str>,
     cancel: &Cancel,
     progress: &dyn Fn(u64, u64),
-) -> Result<String> {
-    use sha2::{Digest, Sha256};
+) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -173,41 +191,39 @@ pub fn download(
     }
     let resp = req.call().with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status().as_u16();
+    // `bytes */SIZE`: nothing is left to send when the partial file has that size
+    let size = resp.headers().get("content-range").and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok());
+    let complete = status == 416 && size == Some(have);
     match status {
         206 => {}
+        416 if complete => {}
         200 => have = 0,
-        // the partial file is already complete, or no longer matches: start over
+        // the partial file is longer than what is there now: start over
         416 => {
             std::fs::remove_file(&part).ok();
-            return download(url, dest, bearer, cancel, progress);
+            return download(url, dest, bearer, sha256, cancel, progress);
         }
         401 | 403 => {
             bail!("{url} needs a login (HTTP {status}): set HF_TOKEN to a Hugging Face token")
         }
         _ => bail!("{url} answered HTTP {status}"),
     }
-    let total = resp.body().content_length().map(|n| n + have);
+    let total = if complete { Some(have) } else { resp.body().content_length().map(|n| n + have) };
 
     let mut hasher = Sha256::new();
     let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
     if have > 0 {
-        // hash what is already on disk so the final checksum covers the whole file
-        let mut existing = std::fs::File::open(&part)?;
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = existing.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
+        hash_file(&part, &mut hasher, cancel)?;
+        progress(have, total.unwrap_or(0).max(have + 1));
         file.seek(std::io::SeekFrom::End(0))?;
     } else {
         file.set_len(0)?;
     }
 
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let pieces = read_apart(resp.into_body().into_reader());
+    let body: Box<dyn Read + Send> =
+        if complete { Box::new(std::io::empty()) } else { Box::new(resp.into_body().into_reader()) };
+    let pieces = read_apart(body);
     let mut done = have;
     let mut heard = Instant::now();
     loop {
@@ -240,13 +256,17 @@ pub fn download(
     {
         bail!("the download of {name} stopped at {done} of {t} bytes; {RESUMES}");
     }
-    std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
-    progress(done, done);
     let mut hex = String::new();
     for byte in hasher.finalize() {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok(hex)
+    if sha256.is_some_and(|want| !want.eq_ignore_ascii_case(&hex)) {
+        std::fs::remove_file(&part).ok();
+        bail!("{name} arrived damaged (checksum mismatch); it was deleted, download it again");
+    }
+    std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
+    progress(done, done);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -289,7 +309,7 @@ mod tests {
     #[test]
     fn a_cancelled_download_stops_and_keeps_its_part_file() {
         let (url, dest, cancel) = (serve(), dest("cancel"), Cancel::default());
-        let err = download(&url, &dest, None, &cancel, &|done, _| {
+        let err = download(&url, &dest, None, None, &cancel, &|done, _| {
             if done > 0 {
                 cancel.cancel();
             }
@@ -311,7 +331,7 @@ mod tests {
         });
         let (dest, cancel) = (dest("silent"), Cancel::default());
         let started = Instant::now();
-        let err = download(&url, &dest, None, &cancel, &|_, _| cancel.cancel()).unwrap_err();
+        let err = download(&url, &dest, None, None, &cancel, &|_, _| cancel.cancel()).unwrap_err();
         assert!(err.to_string().contains("cancelled") && started.elapsed() < Duration::from_secs(5), "{err}");
         drop(release);
     }
@@ -320,10 +340,48 @@ mod tests {
     fn progress_ends_at_the_full_size() {
         let (url, dest) = (serve(), dest("progress"));
         let calls = RefCell::new(Vec::new());
-        download(&url, &dest, None, &Cancel::default(), &|done, total| calls.borrow_mut().push((done, total))).unwrap();
+        download(&url, &dest, None, None, &Cancel::default(), &|done, total| calls.borrow_mut().push((done, total)))
+            .unwrap();
         let calls = calls.into_inner();
         assert!(calls.len() >= 2, "more than the final call: {calls:?}");
         assert_eq!(calls.last(), Some(&(196_608, 196_608)));
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 196_608);
+    }
+
+    /// Answers every request with `reply`.
+    fn answer(reply: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = BufReader::new(stream.try_clone().unwrap()).lines();
+                while head.next().is_some_and(|line| line.is_ok_and(|l| !l.is_empty())) {}
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        url
+    }
+
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn a_part_file_that_is_complete_is_kept_not_fetched_again() {
+        let url =
+            answer("HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let dest = dest("complete");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest.with_extension("bin.part"), "abc").unwrap();
+        download(&url, &dest, None, Some(ABC), &Cancel::default(), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_file_with_the_wrong_checksum_never_gets_its_name() {
+        let url = answer("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabd");
+        let dest = dest("damaged");
+        let err = download(&url, &dest, None, Some(ABC), &Cancel::default(), &|_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert!(!dest.exists() && !dest.with_extension("bin.part").exists());
     }
 }

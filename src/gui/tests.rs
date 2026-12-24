@@ -185,7 +185,7 @@ fn news_about_opencode_does_not_hide_a_warning() {
     s.apply(Msg::Started(Box::new(Started { on_cpu: true, layers: None, ..*started("A") })), now);
     s.apply(Msg::Say("It is in opencode.".into()), now);
     let shown = s.notice.unwrap();
-    assert!(shown.contains("NVIDIA driver") && shown.ends_with("It is in opencode."), "{shown}");
+    assert!(shown.contains("graphics driver") && shown.ends_with("It is in opencode."), "{shown}");
 }
 
 #[test]
@@ -358,6 +358,38 @@ fn an_engine_started_elsewhere_shows_up_on_the_next_reading() {
     let (mut s, _, now) = app();
     s.apply(Msg::Reading(reading(Some("B"), None, None)), now);
     assert!(matches!(&s.run, Run::Running { model, .. } if model == "B"));
+}
+
+#[test]
+fn a_model_swapped_from_the_command_line_shows_as_the_new_one() {
+    let (mut s, _, now) = app();
+    let mut loading = reading(Some("A"), None, None);
+    if let Some(engine) = &mut loading.running {
+        (engine.own_mib, engine.report) = (None, None);
+    }
+    s.apply(Msg::Reading(loading), now);
+    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    assert!(matches!(&s.run, Run::Running { state, .. } if state.own_mib == Some(14089)), "it has loaded since");
+    let mut other = reading(Some("B"), None, None);
+    if let Some(engine) = &mut other.running {
+        engine.pid = 43;
+    }
+    s.apply(Msg::Reading(other), now);
+    assert_eq!(s.active_model(), Some("B"));
+}
+
+#[test]
+fn a_reading_from_before_the_stop_does_not_bring_the_model_back() {
+    let (mut s, _, now) = app();
+    running(&mut s, "A", now);
+    s.tick();
+    s.press_stop();
+    s.apply(Msg::Stopped(stopped()), now);
+    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    assert!(matches!(s.run, Run::Idle));
+    s.tick();
+    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    assert_eq!(s.active_model(), Some("A"), "the next one counts again");
 }
 
 #[test]
@@ -590,6 +622,12 @@ impl Core for FakeCore {
         self.call("reading");
         reading(None, None, None)
     }
+    fn is_running(&self) -> bool {
+        self.start.lock().unwrap().is_some()
+    }
+    fn fetch_engine_to_see_gpu(&self) -> bool {
+        false
+    }
     fn add(&self, path: &Path) -> Result<String> {
         self.call(format!("add {}", path.display()));
         Err(anyhow!("not a chat model"))
@@ -673,6 +711,25 @@ fn a_failed_start_job_carries_the_log_tail() {
     let msgs = run(&core, Job::Start { model: "A".into(), without_draft: false, cancel: Cancel::default() });
     assert!(matches!(msgs.last(), Some(Msg::StartFailed { error, log })
         if error == "the engine stopped while loading" && log == "last lines"));
+}
+
+#[test]
+fn a_cancelled_start_is_not_taken_for_the_end_of_the_next_one() {
+    let core = FakeCore::default();
+    *core.start.lock().unwrap() = Some(Err("starting was cancelled".into()));
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let msgs = run(&core, Job::Start { model: "A".into(), without_draft: false, cancel });
+    assert!(!msgs.iter().any(|m| matches!(m, Msg::StartFailed { .. } | Msg::Started(_))));
+}
+
+#[test]
+fn in_the_tray_only_the_engine_is_looked_for() {
+    let core = FakeCore::default();
+    assert!(matches!(run(&core, Job::Watch)[..], [Msg::Reading(_)]), "gone: the window needs to know");
+    *core.start.lock().unwrap() = Some(Ok(started("A")));
+    assert!(matches!(run(&core, Job::Watch)[..], [Msg::StillRunning]));
+    assert_eq!(*core.calls.lock().unwrap(), ["reading"]);
 }
 
 #[test]
@@ -784,7 +841,7 @@ fn a_file_that_is_not_a_model_is_refused_with_a_reason() {
 // ---- the views, drawn headless
 
 use super::{scenes, view};
-use rune::{Env, Runtime};
+use rune::{Env, Runtime, TextEdit};
 
 const WINDOW: (f32, f32) = (900.0, 620.0);
 const SMALLEST: (f32, f32) = (720.0, 520.0);
@@ -1106,7 +1163,7 @@ fn without_a_gpu_reading_the_strip_says_so_and_start_stays_enabled() {
     let (mut s, jobs, _) = app();
     s.gpu = None;
     let mut rt = window(s);
-    assert_shows(&rt, "GPU memory cannot be read (nvidia-smi not found)");
+    assert_shows(&rt, "GPU memory cannot be read yet");
     assert!(!is_disabled(&rt, "start:A"));
     rt.click("start:A");
     assert_eq!(jobs.starts(), ["A"]);
@@ -1408,6 +1465,44 @@ fn a_cancelled_download_resumes_where_it_stopped() {
     assert!(
         matches!(&jobs.take()[..], [Job::Download { what: again, cancel }] if again == what && !cancel.is_cancelled())
     );
+}
+
+#[test]
+fn a_stopped_download_is_not_dropped_for_another_one() {
+    let (mut s, jobs, now) = listed(REPO);
+    s.press_download();
+    s.cancel_download();
+    s.apply(Msg::Downloaded(Err("cancelled".into())), now);
+    let first = s.transfer.as_ref().unwrap().what.clone();
+    jobs.take();
+    let Listing::Ready(offer) = &s.listing else { panic!("the versions are listed") };
+    let other = (0..offer.versions.len()).find(|&i| i != offer.chosen).unwrap();
+    s.choose_version(other);
+    s.press_download();
+    assert_eq!(s.transfer.as_ref().unwrap().what, first);
+    assert!(jobs.is_empty() && s.notice.is_some());
+}
+
+#[test]
+fn nothing_new_begins_while_ember_updates_itself() {
+    let (mut s, jobs, now) = listed(REPO);
+    s.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    s.press_update();
+    jobs.take();
+    s.press_start("A", false);
+    s.press_download();
+    assert!(jobs.is_empty() && matches!(s.run, Run::Idle) && s.notice.is_some());
+}
+
+#[test]
+fn a_clipboard_link_does_not_replace_what_was_typed_since() {
+    let (mut s, _, _) = app();
+    s.open_add();
+    assert!(s.clipboard_read("https://huggingface.co/owner/name"));
+    s.change_model();
+    s.link = TextEdit::new("other/model");
+    s.clipboard_read("https://huggingface.co/owner/name");
+    assert_eq!(s.link.text, "other/model");
 }
 
 #[test]

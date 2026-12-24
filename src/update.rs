@@ -3,11 +3,18 @@
 
 use crate::events::{Cancel, Event};
 use crate::{http, install, paths};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use semver::Version;
 use serde_json::Value;
 
-const SETUP: &str = "ember-setup.exe";
+/// What a release calls the package for this system. `scripts/bundle.sh` makes them.
+const SETUP: &str = if cfg!(windows) {
+    "ember-setup.exe"
+} else if cfg!(target_os = "macos") {
+    "ember-macos.dmg"
+} else {
+    "ember-linux.AppImage"
+};
 
 /// A published version that is newer than this one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,13 +66,9 @@ pub fn check() -> Result<Option<Release>> {
 pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<()> {
     clear();
     let setup = folder().join(SETUP);
-    let sha256 = http::download(&release.url, &setup, None, cancel, &|done, total| {
+    http::download(&release.url, &setup, None, Some(&release.sha256), cancel, &|done, total| {
         on(Event::Progress { done, total });
     })?;
-    if sha256 != release.sha256 {
-        std::fs::remove_file(&setup).ok();
-        bail!("the downloaded update is damaged, so it was not installed");
-    }
     install::replace_with(&setup).context("the update could not be started")
 }
 

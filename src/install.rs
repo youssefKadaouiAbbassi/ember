@@ -1,4 +1,4 @@
-//! ember as an installed Windows program: Rune's installer copies it to the user's `Programs`
+//! ember as an installed program. On Windows Rune's installer copies it to the user's `Programs`
 //! folder and lists it in the Start menu and in Installed apps. This adds what ember needs on
 //! top when it is uninstalled: the model is stopped, and the user decides about the downloads.
 
@@ -11,7 +11,7 @@ pub use elsewhere::*;
 pub use windows::*;
 
 /// What ember writes in its own folder. Model files added from elsewhere are not in it.
-const OWN: [&str; 7] = ["engines", "models", "logs", "tune", "update", "config.json", "state.json"];
+const OWN: [&str; 8] = ["engines", "models", "logs", "tune", "update", "config.json", "state.json", "download.json"];
 
 /// Why the setup failed, out of all it printed: graphics drivers print there too.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Windows has a setup"))]
@@ -34,11 +34,14 @@ fn delete_downloads(home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// ember is only ever installed on Windows; elsewhere it is a program one runs.
+/// On a Mac ember is `ember.app` and on Linux an `AppImage`: one thing the user put somewhere, which
+/// an update replaces where it is.
 #[cfg(not(windows))]
 mod elsewhere {
-    use anyhow::{Result, bail};
-    use std::path::Path;
+    use crate::{paths, proc};
+    use anyhow::{Context, Result, bail};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
 
     pub fn run_if_asked() {}
     pub fn is_setup() -> bool {
@@ -47,14 +50,117 @@ mod elsewhere {
     pub fn is_installed() -> bool {
         false
     }
-    pub fn runs_installed() -> bool {
-        false
-    }
     pub fn install_from_this_setup(_: bool) -> Result<()> {
         bail!("this setup is for Windows")
     }
-    pub fn replace_with(_: &Path) -> Result<()> {
-        bail!("updates are for the ember that is installed on Windows")
+
+    /// The app or the `AppImage` this ember runs from. None: a plain program, put there by hand.
+    fn package() -> Option<PathBuf> {
+        if cfg!(target_os = "macos") {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+        } else {
+            std::env::var_os("APPIMAGE").map(PathBuf::from)
+        }
+    }
+
+    pub fn runs_installed() -> bool {
+        package().is_some()
+    }
+
+    /// Puts the downloaded version in the place of this one and opens it once this ember has ended.
+    pub fn replace_with(download: &Path) -> Result<()> {
+        let old = package().context("this ember was not installed from a package")?;
+        // complete beside the old one first, so that what is there always works
+        let new = old.with_extension("new");
+        if cfg!(target_os = "macos") {
+            std::fs::remove_dir_all(&new).ok();
+            unpack_dmg(download, &new)?;
+            swap_folder(&old, &new)?;
+            reopen(proc::command("open").arg(&old))
+        } else {
+            unpack_appimage(download, &new)?;
+            std::fs::rename(&new, &old).with_context(|| format!("cannot replace {}", old.display()))?;
+            reopen(&mut proc::command(&old))
+        }
+    }
+
+    fn unpack_appimage(download: &Path, new: &Path) -> Result<()> {
+        std::fs::copy(download, new).with_context(|| cannot_write(new))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    fn unpack_dmg(download: &Path, new: &Path) -> Result<()> {
+        let disk = paths::home().join("update").join("disk");
+        std::fs::create_dir_all(&disk)?;
+        let attach = ["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"];
+        done(proc::command("hdiutil").args(attach).arg(&disk).arg(download))?;
+        let copied =
+            done(proc::command("ditto").arg(disk.join("ember.app")).arg(new)).with_context(|| cannot_write(new));
+        done(proc::command("hdiutil").args(["detach", "-quiet"]).arg(&disk)).ok();
+        copied
+    }
+
+    fn cannot_write(new: &Path) -> String {
+        let folder = new.parent().unwrap_or(new).display();
+        format!("cannot write to {folder}; move ember to a folder of yours or to Applications")
+    }
+
+    /// A folder cannot replace another in one step: the old one waits aside until the new one is there.
+    fn swap_folder(old: &Path, new: &Path) -> Result<()> {
+        let aside = old.with_extension("old");
+        std::fs::remove_dir_all(&aside).ok();
+        std::fs::rename(old, &aside).with_context(|| format!("cannot replace {}", old.display()))?;
+        if let Err(why) = std::fs::rename(new, old) {
+            std::fs::rename(&aside, old).ok();
+            return Err(why).with_context(|| format!("cannot replace {}", old.display()));
+        }
+        std::fs::remove_dir_all(&aside).ok();
+        Ok(())
+    }
+
+    fn done(command: &mut Command) -> Result<()> {
+        let out = command.stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+
+    /// Only one ember runs at a time: the new one is started when this process is gone.
+    fn reopen(command: &mut Command) -> Result<()> {
+        let mut wait = proc::command("sh");
+        wait.args(["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; exec \"$@\""]);
+        wait.arg(std::process::id().to_string()).arg(command.get_program()).args(command.get_args());
+        wait.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::swap_folder;
+        use std::fs;
+
+        #[test]
+        fn the_new_app_takes_the_place_of_the_old_one() {
+            let dir = std::env::temp_dir().join(format!("ember-swap-{}", std::process::id()));
+            let (old, new) = (dir.join("ember.app"), dir.join("ember.new"));
+            for (folder, text) in [(&old, "1"), (&new, "2")] {
+                fs::create_dir_all(folder).unwrap();
+                fs::write(folder.join("version"), text).unwrap();
+            }
+            swap_folder(&old, &new).unwrap();
+            assert_eq!(fs::read_to_string(old.join("version")).unwrap(), "2");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+            assert!(swap_folder(&old, &new).is_err(), "there is no new one now");
+            assert!(old.is_dir(), "and the old one is still there");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 

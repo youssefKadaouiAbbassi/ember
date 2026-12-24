@@ -16,7 +16,9 @@ pub fn classify(file_name: &str) -> Kind {
     let n = file_name.to_lowercase();
     if n.contains("mmproj") {
         Kind::Projector
-    } else if ["dflash", "dspark", "eagle3", "draft"].iter().any(|t| n.contains(t)) {
+    } else if ["dflash", "dspark", "eagle3", "draft"].iter().any(|t| n.contains(t))
+        || n.rsplit('/').next().is_some_and(|f| f.starts_with("mtp-"))
+    {
         Kind::Draft
     } else {
         Kind::Model
@@ -29,7 +31,7 @@ fn common_prefix(a: &str, b: &str) -> usize {
 
 fn base_name(file_name: &str) -> &str {
     let n = file_name;
-    for prefix in ["mmproj-", "dflash-", "dspark-", "draft-"] {
+    for prefix in ["mmproj-", "dflash-", "dspark-", "draft-", "eagle3-", "mtp-"] {
         if n.len() > prefix.len() && n[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return &n[prefix.len()..];
         }
@@ -76,6 +78,19 @@ pub fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     (p.map(|f| dir.join(f)), d.map(|f| dir.join(f)))
 }
 
+/// `stem`, or `stem-2` and so on when a model from another file that still exists has that name.
+fn free_name(stem: &str, path: &Path, models: &[ModelEntry]) -> String {
+    let taken =
+        |name: &str| models.iter().any(|m| m.name.eq_ignore_ascii_case(name) && m.path != path && m.path.is_file());
+    let mut name = stem.to_string();
+    let mut number = 2;
+    while taken(&name) {
+        name = format!("{stem}-{number}");
+        number += 1;
+    }
+    name
+}
+
 /// Register a GGUF file that is already on disk. Nothing is copied.
 pub fn add(
     cfg: &mut Config,
@@ -97,9 +112,10 @@ pub fn add(
         gguf::read(extra)?;
     }
     let (found_proj, found_draft) = discover(&path);
-    let name = name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
     let mut made = None;
     *cfg = Config::update(|c| {
+        let name = name
+            .unwrap_or_else(|| free_name(&path.file_stem().unwrap_or_default().to_string_lossy(), &path, &c.models));
         let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
         let entry = ModelEntry {
             name: name.clone(),
@@ -199,5 +215,17 @@ mod tests {
         assert_eq!(classify("mmproj-X-BF16.gguf"), Kind::Projector);
         assert_eq!(classify("dflash-X-Q4_0.gguf"), Kind::Draft);
         assert_eq!(classify("X-Uncensored-Q3_K_M.gguf"), Kind::Model);
+        assert_eq!(classify("sub/mtp-X-Q8_0.gguf"), Kind::Draft);
+        assert_eq!(classify("X-with-mtp-Q8_0.gguf"), Kind::Model, "the whole model, its head included");
+    }
+
+    #[test]
+    fn a_second_model_of_the_same_name_gets_a_name_of_its_own() {
+        let first = std::env::current_exe().unwrap();
+        let known = [ModelEntry { name: "Qwen".into(), path: first.clone(), ..ModelEntry::default() }];
+        assert_eq!(free_name("qwen", Path::new("/other/qwen.gguf"), &known), "qwen-2");
+        assert_eq!(free_name("Qwen", &first, &known), "Qwen", "the same file again");
+        let moved = [ModelEntry { name: "Qwen".into(), path: "/gone/Qwen.gguf".into(), ..ModelEntry::default() }];
+        assert_eq!(free_name("Qwen", Path::new("/new/Qwen.gguf"), &moved), "Qwen", "its file was moved");
     }
 }

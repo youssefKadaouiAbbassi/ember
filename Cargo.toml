@@ -1,11 +1,11 @@
 [package]
 name = "ember"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 edition = "2024"
 license = "MIT"
 publish = false
 repository = "https://github.com/youssefKadaouiAbbassi/ember"
-description = "Start, stop, tune and download local LLMs on one NVIDIA card (drives llama.cpp's llama-server)"
+description = "Start, stop, tune and download local LLMs on your own GPU (drives llama.cpp's llama-server)"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -29,6 +29,10 @@ semver = "1.0.28"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"
+
+# Linux distributions ship different OpenSSL versions: the program brings its own.
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2.18", features = ["vendored"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = [

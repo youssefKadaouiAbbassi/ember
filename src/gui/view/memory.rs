@@ -150,7 +150,7 @@ pub fn band(s: &AppState, k: &Kit) -> El {
         .role("group")
         .label("GPU memory");
     let (Some(gpu), Some(segments)) = (&s.gpu, s.strip()) else {
-        return band.child(muted("GPU memory cannot be read (nvidia-smi not found)", k).wrap());
+        return band.child(muted("GPU memory cannot be read yet", k).wrap());
     };
     let running = matches!(s.run, Run::Running { .. });
     let free = gpu.total_mib.saturating_sub(gpu.used_mib);

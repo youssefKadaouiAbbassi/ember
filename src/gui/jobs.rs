@@ -25,36 +25,32 @@ fn paced(send: impl Fn(Event)) -> impl Fn(Event) {
     }
 }
 
-/// Every job the window waits for ends in at least one message.
+/// Every job the window waits for ends in at least one message. It does not wait for a start that
+/// was cancelled: the stop that cancelled it reports.
 pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
     let failed = |e: anyhow::Error| Msg::Failed(format!("{e:#}"));
     let snapshot = || send(core.snapshot().map_or_else(failed, |s| Msg::Snapshot(Box::new(s))));
+    // what a change left behind is read again, also when it failed
+    let changed = |done: anyhow::Result<()>| {
+        if let Err(e) = done {
+            send(failed(e));
+        }
+        snapshot();
+    };
     match job {
         Job::Refresh => snapshot(),
         Job::Tick => send(Msg::Reading(core.reading())),
+        Job::Watch => send(if core.is_running() { Msg::StillRunning } else { Msg::Reading(core.reading()) }),
         Job::Log => send(Msg::Log(core.log_tail(LOG_LINES))),
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
-        Job::SetCompanions { model, images, drafter } => {
-            if let Err(e) = core.set_companions(&model, images, drafter) {
-                send(failed(e));
-            }
-            snapshot();
-        }
-        Job::SetContext { model, ctx } => {
-            if let Err(e) = core.set_context(&model, ctx) {
-                send(failed(e));
-            }
-            snapshot();
-        }
-        Job::Remove { model, delete_files } => {
-            if let Err(e) = core.remove(&model, delete_files) {
-                send(failed(e));
-            }
-            snapshot();
-        }
+        Job::SetCompanions { model, images, drafter } => changed(core.set_companions(&model, images, drafter)),
+        Job::SetContext { model, ctx } => changed(core.set_context(&model, ctx)),
+        Job::Remove { model, delete_files } => changed(core.remove(&model, delete_files)),
         Job::Start { model, without_draft, cancel } => {
             let forward = paced(|event| send(Msg::Event(event)));
             match core.start(&model, without_draft, &cancel, &forward) {
+                // another start may be under way by now, and must not take this for its own end
+                _ if cancel.is_cancelled() => snapshot(),
                 Ok(started) => {
                     let running = started.state.clone();
                     send(Msg::Started(Box::new(started)));
@@ -68,6 +64,9 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             }
         }
         Job::List { repo } => {
+            if core.fetch_engine_to_see_gpu() {
+                snapshot();
+            }
             let found = core.versions(&repo).map_err(|e| format!("{e:#}"));
             send(Msg::Listed { repo, found });
         }
@@ -77,12 +76,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             send(Msg::Downloaded(done));
             snapshot();
         }
-        Job::Discard(what) => {
-            if let Err(e) = core.discard(&what) {
-                send(failed(e));
-            }
-            snapshot();
-        }
+        Job::Discard(what) => changed(core.discard(&what)),
         // offline, or GitHub is busy: the next opening asks again
         Job::LookForUpdate => {
             if let Ok(Some(newer)) = core.newer() {

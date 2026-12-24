@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -134,11 +134,11 @@ pub fn build_args(
                 anyhow!("{} has no draft model; add one with `ember add <model> --draft <file>`", model.name)
             })?;
             push(&["-md", &path(draft)]);
-            let block = draft.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy().to_lowercase();
-                n.contains("dflash") || n.contains("dspark")
-            });
-            if block {
+            let file = draft.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let head = [("eagle3", "draft-eagle3"), ("mtp-", "draft-mtp")];
+            if let Some((_, ty)) = head.iter().find(|(part, ty)| file.contains(part) && caps.has(ty)) {
+                push(&["--spec-type", ty]);
+            } else if file.contains("dflash") || file.contains("dspark") {
                 // `draft-dflash` runs every DFlash-family draft with the driver its head needs
                 let ty = ["draft-dflash", "draft-dflash2"].into_iter().find(|t| caps.has(t));
                 let ty = ty.ok_or_else(|| anyhow!("this engine cannot run DFlash draft models; update it"))?;
@@ -158,17 +158,18 @@ pub fn build_args(
     Ok(a)
 }
 
-/// Start llama-server on its own: it keeps running after ember exits and has no window.
-pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
+/// Start llama-server. `alone`: it keeps running after ember exits and has no window; otherwise
+/// Ctrl+C in the terminal ends it together with ember.
+pub fn spawn(server: &Path, args: &[String], log: &Path, alone: bool) -> Result<Child> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let out = std::fs::File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
     let dir = server.parent().unwrap_or(Path::new("."));
-    let mut cmd = crate::proc::command(server);
+    let mut cmd = if alone { crate::proc::command(server) } else { crate::proc::interactive(server) };
     cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     #[cfg(windows)]
-    {
+    if alone {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -178,7 +179,9 @@ pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        if alone {
+            cmd.process_group(0);
+        }
         let mut libs = std::ffi::OsString::from(dir);
         if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
             libs.push(":");
@@ -388,12 +391,11 @@ pub fn running() -> Option<State> {
     Some(state)
 }
 
-/// Stop every llama-server ember started, including ones left behind by a crash. Returns their PIDs.
+/// Stop the llama-server ember started, and those of its own engines a crash left behind. A server
+/// the user runs from an engine that was only added is not touched. Returns their PIDs.
 pub fn stop_all() -> Result<Vec<u32>> {
     let engines = paths::engines_dir();
     let recorded = State::load().ok().flatten().map(|s| s.pid);
-    let registered: Vec<PathBuf> =
-        paths::Config::load().map_or_default(|c| c.engines.into_values().map(|e| e.server).collect());
     let sys = system_with(None)?;
     let mut killed = Vec::new();
     for (pid, proc) in sys.processes() {
@@ -402,7 +404,7 @@ pub fn stop_all() -> Result<Vec<u32>> {
             continue;
         }
         let exe = proc.exe();
-        let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&engines) || registered.iter().any(|r| r == e));
+        let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&engines));
         let is_recorded = recorded == Some(pid.as_u32()) && (is_server(exe) || exe.is_none());
         if ours || is_recorded {
             #[cfg(unix)]

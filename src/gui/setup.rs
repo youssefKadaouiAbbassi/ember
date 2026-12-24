@@ -3,7 +3,7 @@
 use super::view::{look, setup as view};
 use crate::install;
 use anyhow::{Result, anyhow};
-use rune::{App, AppHandle, AppSpec, Titlebar, Tx};
+use rune::{App, AppHandle, AppSpec, CloseResponse, Titlebar, Tx};
 use std::sync::OnceLock;
 
 const SIZE: (f32, f32) = (440.0, 400.0);
@@ -81,7 +81,12 @@ pub fn run(install: bool, args: Vec<String>) -> Result<()> {
         {
             app = app.on_window(super::icon::dress);
         }
-        app = app.on_close(|_, tx| tx.quit());
+        // ending it halfway would leave half an ember
+        app =
+            app.on_close_request(|s: &mut Setup, _| {
+                if s.phase == Phase::Installing { CloseResponse::Defer } else { CloseResponse::Close }
+            })
+            .on_close(|_, tx| tx.quit());
         let handle = app.handle();
         let _ = APP.set(handle.clone());
         if install {

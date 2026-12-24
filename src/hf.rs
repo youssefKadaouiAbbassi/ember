@@ -193,20 +193,6 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     }
 }
 
-/// How a model file of this size sits on a card with `total_mib` of memory.
-pub fn fit_hint(size: u64, total_mib: Option<u64>) -> &'static str {
-    let Some(total) = total_mib else { return "" };
-    let mib = size >> 20;
-    // weights, plus context and work buffers, plus what other apps usually hold
-    if mib + 2600 <= total {
-        "fits the GPU"
-    } else if mib + 1200 <= total {
-        "tight: fits only with little else on the GPU"
-    } else {
-        "too big: part would run on the CPU"
-    }
-}
-
 /// A path inside a repository as it goes into a URL.
 fn url_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -239,13 +225,7 @@ fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn F
         return Ok(dest);
     }
     let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", url_path(&f.path));
-    let sum = http::download(&url, &dest, token().as_deref(), cancel, progress)?;
-    if let Some(want) = &f.sha256
-        && !want.eq_ignore_ascii_case(&sum)
-    {
-        std::fs::remove_file(&dest).ok();
-        bail!("{} arrived damaged (checksum mismatch); it was deleted, download it again", f.path);
-    }
+    http::download(&url, &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
     Ok(dest)
 }
 
@@ -490,11 +470,17 @@ pub fn needs_mib(version: &Version) -> u64 {
 /// `free_mib` is the card minus what other programs hold. The image projector is not counted:
 /// ember runs it on the CPU.
 pub fn fit(version: &Version, free_mib: u64, safety_mib: u64) -> Fit {
-    let alone = needs_mib(version);
     let drafter = version.drafter.as_ref().map(|d| (d.size >> 20) + WORK_MIB);
-    if drafter.is_some_and(|d| alone + d + safety_mib <= free_mib) {
-        Fit::WithDrafter
-    } else if alone + safety_mib <= free_mib {
+    if drafter.is_some_and(|d| needs_mib(version) + d + safety_mib <= free_mib) {
+        return Fit::WithDrafter;
+    }
+    fit_alone(version.size(), free_mib, safety_mib)
+}
+
+/// The same for the model without its drafter, from the size of its file.
+pub fn fit_alone(size: u64, free_mib: u64, safety_mib: u64) -> Fit {
+    let alone = (size >> 20) + WORK_MIB;
+    if alone + safety_mib <= free_mib {
         Fit::Fits
     } else if alone <= free_mib {
         Fit::Tight
@@ -840,14 +826,6 @@ mod tests {
             parse_tree(&tree),
             [RepoFile { path: "a.gguf".into(), size: 7_205_246_144, sha256: Some("abc".into()) }]
         );
-    }
-
-    #[test]
-    fn fit_hint_for_a_16_gb_card() {
-        assert_eq!(fit_hint(12_524_102_336, Some(16376)), "fits the GPU");
-        assert_eq!(fit_hint(15_218_454_464, Some(16376)), "tight: fits only with little else on the GPU");
-        assert_eq!(fit_hint(16_935_316_192, Some(16376)), "too big: part would run on the CPU");
-        assert_eq!(fit_hint(1, None), "");
     }
 
     #[test]

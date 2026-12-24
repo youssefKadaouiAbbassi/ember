@@ -1,6 +1,9 @@
-//! GPU memory readings: dedicated memory from nvidia-smi (ships with the driver) and, on
-//! Windows, the "shared" memory a process spilled into when the card ran out.
+//! GPU memory readings. An NVIDIA card is read with nvidia-smi, which ships with its driver; a Mac
+//! shares its memory with the GPU; any other card is read by asking the engine. On Windows also
+//! the "shared" memory a process spilled into when the card ran out.
 
+use crate::paths::Config;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,6 +13,7 @@ pub struct Gpu {
     pub name: String,
     pub total_mib: u64,
     pub used_mib: u64,
+    /// Empty when it is not known.
     pub driver: String,
 }
 
@@ -28,8 +32,31 @@ pub fn parse_smi(line: &str) -> Option<Gpu> {
     })
 }
 
-/// None when there is no NVIDIA card or nvidia-smi cannot be run.
+/// The GPU models run on. `index` counts NVIDIA cards. None when nothing can tell.
 pub fn query(index: u32) -> Option<Gpu> {
+    if cfg!(target_os = "macos") {
+        return mac();
+    }
+    nvidia(index).or_else(|| {
+        let cfg = Config::load().ok()?;
+        ask_engine(&cfg.engines.get(cfg.engine.as_ref()?)?.server)
+    })
+}
+
+/// The kind of engine build that uses this machine's GPU best.
+pub fn backend() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "metal"
+    } else if nvidia(0).is_some() {
+        "cuda"
+    } else {
+        // AMD and Intel; without any GPU this build runs on the processor
+        "vulkan"
+    }
+}
+
+/// None when there is no NVIDIA card or nvidia-smi cannot be run.
+fn nvidia(index: u32) -> Option<Gpu> {
     let out = crate::proc::command("nvidia-smi")
         .args(["--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
         .arg(format!("--id={index}"))
@@ -41,16 +68,63 @@ pub fn query(index: u32) -> Option<Gpu> {
     parse_smi(String::from_utf8_lossy(&out.stdout).lines().next()?)
 }
 
+/// The memory of a Mac, which its GPU shares. What the GPU may not have counts as in use.
+fn mac() -> Option<Gpu> {
+    let mut sys = sysinfo::System::new().ok()?;
+    sys.refresh_memory();
+    Some(shared_with_gpu(sys.total_memory() >> 20, sys.available_memory() >> 20))
+}
+
+/// macOS lets the GPU have two thirds of the memory, three quarters on a Mac with more than 36 GB.
+fn shared_with_gpu(total_mib: u64, available_mib: u64) -> Gpu {
+    let most = if total_mib > 36 * 1024 { total_mib / 4 * 3 } else { total_mib / 3 * 2 };
+    Gpu { name: "Apple GPU".into(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
+}
+
+/// What the engine says about the card it would use: an AMD or Intel one, through Vulkan.
+fn ask_engine(server: &Path) -> Option<Gpu> {
+    let out = crate::proc::command(server).arg("--list-devices").output().ok()?;
+    let mut gpu = parse_devices(&String::from_utf8_lossy(&out.stdout))?;
+    // on Windows the engine is told what it may use, not what other programs hold
+    if let Some(used) = adapters_used_mib() {
+        gpu.used_mib = used.min(gpu.total_mib);
+    }
+    Some(gpu)
+}
+
+/// The first line like `  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 15006 MiB free)`.
+fn parse_devices(text: &str) -> Option<Gpu> {
+    text.lines().find_map(|line| {
+        let (_, device) = line.strip_prefix("  ")?.split_once(": ")?;
+        let (name, memory) = device.rsplit_once(" (")?;
+        let (total, free) = memory.strip_suffix(" MiB free)")?.split_once(" MiB, ")?;
+        let (total_mib, free) = (total.parse().ok()?, free.parse::<u64>().ok()?);
+        Some(Gpu { name: name.into(), total_mib, used_mib: total_mib.saturating_sub(free), driver: String::new() })
+    })
+}
+
 /// System RAM (MiB) that process `pid` is using as overflow GPU memory. Windows only; a value
 /// well above zero means the model no longer fits on the card and everything slows down.
 #[cfg(windows)]
 pub fn shared_mib(pid: u32) -> Option<u64> {
+    counter_mib("\\GPU Process Memory(*)\\Shared Usage", &format!("pid_{pid}_"))
+}
+
+/// Memory (MiB) all programs together hold on the graphics cards.
+#[cfg(windows)]
+fn adapters_used_mib() -> Option<u64> {
+    counter_mib("\\GPU Adapter Memory(*)\\Dedicated Usage", "")
+}
+
+/// The sum of a Windows performance counter over the instances whose name starts with `prefix`.
+#[cfg(windows)]
+fn counter_mib(path: &str, prefix: &str) -> Option<u64> {
     use windows_sys::Win32::System::Performance::{
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
         PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
     };
-    let path: Vec<u16> = "\\GPU Process Memory(*)\\Shared Usage\0".encode_utf16().collect();
-    let prefix: Vec<u16> = format!("pid_{pid}_").encode_utf16().collect();
+    let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let prefix: Vec<u16> = prefix.encode_utf16().collect();
     // SAFETY: plain PDH calls on handles owned by this function; the item buffer is sized and
     // aligned as PDH asks, and item names are NUL-terminated strings inside that buffer.
     unsafe {
@@ -96,6 +170,11 @@ pub fn shared_mib(pid: u32) -> Option<u64> {
 
 #[cfg(not(windows))]
 pub fn shared_mib(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(windows))]
+fn adapters_used_mib() -> Option<u64> {
     None
 }
 
@@ -158,6 +237,25 @@ mod tests {
         assert_eq!((g.total_mib, g.used_mib), (16376, 1432));
         assert_eq!(g.name, "NVIDIA GeForce RTX 4080 SUPER");
         assert_eq!(g.driver, "620.85");
+    }
+
+    #[test]
+    fn reads_the_card_from_the_engines_device_list() {
+        let list = "Available devices:\n  Vulkan0: AMD Radeon RX 7800 XT (RADV NAVI32) (16368 MiB, 15006 MiB free)\n";
+        let g = parse_devices(list).unwrap();
+        assert_eq!((g.name.as_str(), g.total_mib, g.used_mib), ("AMD Radeon RX 7800 XT (RADV NAVI32)", 16368, 1362));
+        assert_eq!(parse_devices("Available devices:\n  (none)\n"), None);
+    }
+
+    #[test]
+    fn a_mac_keeps_part_of_its_memory_from_the_gpu() {
+        let free = |total, available| {
+            let g = shared_with_gpu(total, available);
+            g.total_mib - g.used_mib
+        };
+        assert_eq!(free(24576, 20000), 16384);
+        assert_eq!(free(24576, 9000), 9000);
+        assert_eq!(free(65536, 60000), 49152);
     }
 
     #[test]

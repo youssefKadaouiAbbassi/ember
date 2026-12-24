@@ -56,9 +56,13 @@ pub fn default_vision(m: &ModelEntry) -> Vision {
     if m.mmproj.is_some() { Vision::Cpu } else { Vision::Off }
 }
 
+fn size_mib(model: &Path) -> u64 {
+    std::fs::metadata(model).map_or(0, |m| m.len() >> 20)
+}
+
 /// True when the model took far less GPU memory than its file size: it is running on the CPU.
-pub fn gpu_unused(own_mib: u64, model: &std::path::Path) -> bool {
-    let size_mib = std::fs::metadata(model).map_or(0, |m| m.len() >> 20);
+pub fn gpu_unused(own_mib: u64, model: &Path) -> bool {
+    let size_mib = size_mib(model);
     size_mib > 1024 && own_mib < size_mib / 4
 }
 
@@ -169,6 +173,9 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let meta = gguf::read(&m.path)?;
     let load = |attempt: &Attempt| -> Result<Started> {
         let mut settings = Settings { ctx: attempt.ctx, ..settings.clone() };
+        if !attempt.drafter {
+            settings.spec = Spec::None;
+        }
         let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib)?;
         let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
         args.extend(req.extra.iter().cloned());
@@ -179,7 +186,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         note(&format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label()));
         on(Event::Step(Step::LoadingModel));
         let began = Instant::now();
-        let mut child = server::spawn(&eng.server, &args, &log)?;
+        let mut child = server::spawn(&eng.server, &args, &log, true)?;
         let mut state = State {
             pid: child.id(),
             port,
@@ -199,7 +206,8 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
         state.save()?;
         if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15), cancel) {
-            server::stop_all().ok();
+            // that engine has ended; another start may have begun since a cancelled one
+            State::clear_of(state.pid);
             return Err(e);
         }
         server::reap(child);
@@ -215,14 +223,23 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     // nobody chose a context and none was measured: it is as large as the card has room for now
     let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
-    let mut attempt = Attempt::first(settings.ctx, auto, cfg.safety_mib);
+    let drafter = settings.spec == Spec::Draft && req.spec.is_none();
+    let mut attempt = Attempt { drafter, ..Attempt::first(settings.ctx, auto, cfg.safety_mib) };
+    let model_mib = size_mib(&m.path);
     let started = loop {
         let started = load(&attempt)?;
         let overflow = memory::overflow(started.shared_mib, started.state.host_mib);
-        let Some(next) = attempt.next(started.state.ctx, started.layers, overflow, cfg.safety_mib) else {
+        let left_out = started
+            .layers
+            .map_or(0, |(on_gpu, all)| model_mib * u64::from(all.saturating_sub(on_gpu)) / u64::from(all.max(1)));
+        let Some(next) = attempt.next(started.state.ctx, left_out, overflow, cfg.safety_mib) else {
             break started;
         };
-        note("That did not fit well. Starting once more with other settings.");
+        note(if attempt.drafter && !next.drafter {
+            "The model does not fit beside its drafter. Starting once more without the drafter."
+        } else {
+            "That did not fit well. Starting once more with other settings."
+        });
         stop()?;
         attempt = next;
     };
@@ -241,10 +258,15 @@ fn settle(
     seconds: f64,
 ) -> Result<Started> {
     let gpu_after = gpu::query(gpu_index);
-    state.own_mib = gpu_after.as_ref().zip(before).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));
     let log_text = std::fs::read(&state.log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
     state.report = memory::parse_report(&log_text);
     state.host_mib = memory::parse_host(&log_text);
+    state.own_mib = if cfg!(target_os = "macos") {
+        // the GPU shares the memory with everything else, so a difference says little
+        state.report.as_ref().map(memory::MemoryReport::total)
+    } else {
+        gpu_after.as_ref().zip(before).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib))
+    };
     state.save()?;
     Ok(Started {
         on_cpu: state.own_mib.is_some_and(|own| gpu_unused(own, model)),
@@ -268,21 +290,33 @@ struct Attempt {
     ctx: u32,
     grows: bool,
     margin_mib: u64,
+    /// The drafter is on, and ember may switch it off.
+    drafter: bool,
 }
 
 impl Attempt {
     fn first(ctx: u32, grows: bool, safety_mib: u64) -> Attempt {
-        Attempt { ctx, grows, margin_mib: if grows { AUTO_MARGIN_MIB.max(safety_mib) } else { safety_mib } }
+        Attempt {
+            ctx,
+            grows,
+            margin_mib: if grows { AUTO_MARGIN_MIB.max(safety_mib) } else { safety_mib },
+            drafter: false,
+        }
     }
 
-    /// What to try after a start that got `ctx`. None: it is good, or not ours to change.
-    fn next(&self, ctx: u32, layers: Option<(u32, u32)>, overflow_mib: u64, safety_mib: u64) -> Option<Attempt> {
+    /// What to try after a start that got `ctx` and left `left_out_mib` of the model to the CPU.
+    /// None: it is good, not ours to change, or nothing here would help.
+    fn next(&self, ctx: u32, left_out_mib: u64, overflow_mib: u64, safety_mib: u64) -> Option<Attempt> {
         if !self.grows {
             return None;
         }
-        if layers.is_some_and(|(on_gpu, all)| on_gpu < all) && self.margin_mib > safety_mib {
-            // the model matters more than the wider margin
-            return Some(Attempt { margin_mib: safety_mib, ..self.clone() });
+        if left_out_mib > 0 {
+            // the whole model on the card matters more than the wider margin, and than the drafter
+            return if left_out_mib <= self.margin_mib.saturating_sub(safety_mib) {
+                Some(Attempt { margin_mib: safety_mib, ..self.clone() })
+            } else {
+                self.drafter.then(|| Attempt { drafter: false, ..self.clone() })
+            };
         }
         // once: a context that does not grow is not looked at again
         (overflow_mib > 0 && ctx > self.ctx).then(|| Attempt {
@@ -394,20 +428,22 @@ mod tests {
     fn auto_keeps_a_margin_and_tries_again_when_it_fits_badly() {
         let first = Attempt::first(16384, true, 512);
         assert_eq!(first.margin_mib, 1024);
-        let all = Some((53, 53));
-        assert_eq!(first.next(100_000, all, 0, 512), None, "it fits");
-        // layers on the CPU: the wider margin goes first
-        let tight = first.next(16384, Some((50, 53)), 0, 512).unwrap();
+        assert_eq!(first.next(100_000, 0, 0, 512), None, "it fits");
+        // a little on the CPU: the wider margin goes first, when that is enough
+        let tight = first.next(16384, 400, 0, 512).unwrap();
         assert_eq!(tight, Attempt { margin_mib: 512, ..first.clone() });
-        assert_eq!(tight.next(16384, Some((52, 53)), 0, 512), None);
+        assert_eq!(tight.next(16384, 200, 0, 512), None);
+        assert_eq!(first.next(16384, 4000, 0, 512), None, "loading it twice would not help");
+        let drafting = Attempt { drafter: true, ..first.clone() };
+        assert_eq!(drafting.next(16384, 1500, 0, 512).unwrap(), first);
         // overflow: half the context, once, and never below the least
-        let half = first.next(100_000, all, 400, 512).unwrap();
+        let half = first.next(100_000, 0, 400, 512).unwrap();
         assert_eq!((half.ctx, half.grows), (50_000, false));
-        assert_eq!(half.next(50_000, all, 400, 512), None);
-        assert_eq!(first.next(20_000, all, 400, 512).unwrap().ctx, 16384);
-        assert_eq!(first.next(16384, all, 400, 512), None);
+        assert_eq!(half.next(50_000, 0, 400, 512), None);
+        assert_eq!(first.next(20_000, 0, 400, 512).unwrap().ctx, 16384);
+        assert_eq!(first.next(16384, 0, 400, 512), None);
         // a context the user chose is left alone
-        assert_eq!(Attempt::first(65536, false, 512).next(65536, Some((9, 53)), 900, 512), None);
+        assert_eq!(Attempt::first(65536, false, 512).next(65536, 3000, 900, 512), None);
     }
 
     #[test]

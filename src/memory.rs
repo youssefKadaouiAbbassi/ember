@@ -12,6 +12,12 @@ pub struct MemoryReport {
     pub draft: Option<u64>,
 }
 
+impl MemoryReport {
+    pub fn total(&self) -> u64 {
+        self.model + self.context + self.compute + self.draft.unwrap_or(0)
+    }
+}
+
 /// One GPU row of the engine's table: `(self = model + context + compute)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Row {
@@ -44,7 +50,8 @@ pub fn parse_report(log: &str) -> Option<MemoryReport> {
         if line.contains("extra model") {
             extra_announced = true;
         }
-        if !(line.contains("common_memory_breakdown_print") && line.contains("CUDA")) {
+        // the row of the system RAM and the heading hold no figures in brackets
+        if !line.contains("common_memory_breakdown_print") {
             continue;
         }
         let Some(row) = parse_row(line) else { continue };
@@ -114,7 +121,7 @@ pub fn overflow(shared_mib: Option<u64>, host_mib: u64) -> u64 {
 pub fn parse_host(log_text: &str) -> u64 {
     let size = |line: &str| line.rsplit_once('=')?.1.trim().strip_suffix("MiB")?.trim().parse::<f64>().ok();
     let (mut total, mut compute) = (0.0, 0.0);
-    for line in log_text.lines().filter(|l| l.contains("CUDA_Host") && l.contains("buffer size")) {
+    for line in log_text.lines().filter(|l| l.contains("_Host") && l.contains("buffer size")) {
         let Some(mib) = size(line) else { continue };
         if line.contains("compute buffer") {
             compute = mib;

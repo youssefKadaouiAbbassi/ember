@@ -46,7 +46,6 @@ pub enum Run {
         live: Option<Live>,
         /// Speed of the current answer, or of the last one.
         tps: Option<f64>,
-        /// The model spilled into system RAM. Nothing when that cannot be read.
         /// MiB in system RAM that should be on the card, when that can be read.
         overflow: Option<u64>,
     },
@@ -211,6 +210,8 @@ impl Transfer {
 pub enum Job {
     Refresh,
     Tick,
+    /// Is the engine still there? Nothing else is read.
+    Watch,
     /// Read the end of the engine's log.
     Log,
     Add(PathBuf),
@@ -254,6 +255,8 @@ pub enum Msg {
     /// The setup of the newer ember runs, or why it does not.
     UpdateStarted(Result<(), String>),
     Snapshot(Box<Snapshot>),
+    /// The answer to `Watch`; a `Reading` when the engine is gone.
+    StillRunning,
     Reading(Reading),
     Event(Event),
     Started(Box<Started>),
@@ -296,6 +299,8 @@ pub struct Ticks {
     pub asked: Option<Instant>,
     /// It has not come back yet.
     pending: bool,
+    /// It was asked for before the engine was stopped, so what it says of the engine is old.
+    stale: bool,
 }
 
 pub struct AppState {
@@ -308,6 +313,8 @@ pub struct AppState {
     pub copy: CopyButtonState,
     /// The paste box.
     pub link: TextEdit,
+    /// The link last taken from the clipboard: it is not put in the box a second time.
+    offered: Option<String>,
     pub listing: Listing,
     pub transfer: Option<Transfer>,
     /// The link in the paste box came from the clipboard by itself.
@@ -357,6 +364,7 @@ impl AppState {
             picker: SelectState::new(),
             copy: CopyButtonState::new(),
             link: TextEdit::new(""),
+            offered: None,
             listing: Listing::Empty,
             transfer: None,
             copied: false,
@@ -427,6 +435,15 @@ impl AppState {
             self.send(Job::Update(to.clone()));
             self.update = Update::Fetching { to, percent: 0 };
         }
+    }
+
+    /// ember is about to be replaced: nothing new may begin. Says so.
+    fn held_by_update(&mut self) -> bool {
+        let held = matches!(self.update, Update::Fetching { .. });
+        if held {
+            self.notice = Some("ember is updating itself and opens again in a moment.".into());
+        }
+        held
     }
 
     fn send(&self, job: Job) {
@@ -516,25 +533,8 @@ impl AppState {
                     }
                 }
             }
-            Msg::Started(started) => {
-                // pressed Stop meanwhile: the stop that is under way ends this engine too
-                if matches!(self.run, Run::Starting { .. }) {
-                    self.notice = match started.layers {
-                        Some((on_gpu, all)) if on_gpu < all => Some(format!(
-                            "Only {on_gpu} of {all} layers fit on the GPU. The rest runs on the CPU and is slower."
-                        )),
-                        _ if started.on_cpu => {
-                            Some("The engine did not put the model on the GPU. Update the NVIDIA driver.".into())
-                        }
-                        _ => None,
-                    };
-                    if started.gpu_after.is_some() {
-                        self.gpu = started.gpu_after;
-                    }
-                    let overflow = spilled(started.shared_mib, &started.state);
-                    self.show_running(started.state, overflow);
-                }
-            }
+            Msg::StillRunning => self.ticks.pending = false,
+            Msg::Started(started) => self.started(*started),
             Msg::StartFailed { error, log } => {
                 if let Run::Starting { model, without_draft, .. } = &self.run {
                     let had_draft =
@@ -604,6 +604,26 @@ impl AppState {
         Next::Nothing
     }
 
+    fn started(&mut self, started: Started) {
+        // pressed Stop meanwhile: the stop that is under way ends this engine too
+        if matches!(self.run, Run::Starting { .. }) {
+            self.notice = match started.layers {
+                Some((on_gpu, all)) if on_gpu < all => Some(format!(
+                    "Only {on_gpu} of {all} layers fit on the GPU. The rest runs on the CPU and is slower."
+                )),
+                _ if started.on_cpu => {
+                    Some("The engine did not put the model on the GPU. Update the graphics driver.".into())
+                }
+                _ => None,
+            };
+            if started.gpu_after.is_some() {
+                self.gpu = started.gpu_after;
+            }
+            let overflow = spilled(started.shared_mib, &started.state);
+            self.show_running(started.state, overflow);
+        }
+    }
+
     /// Takes in the list of models, the card and what runs or was left half downloaded.
     fn snapshot(&mut self, snap: Snapshot) {
         self.models = snap.models;
@@ -661,6 +681,7 @@ impl AppState {
         // with no versions on the page, the link looked up last counts as new again
         if !matches!(self.listing, Listing::Ready(_)) {
             self.link = TextEdit::new("");
+            self.offered = None;
         }
         self.show_page(Page::Add);
     }
@@ -673,8 +694,9 @@ impl AppState {
         if !link.contains("://") || hf::parse_link(link).is_err() {
             return false;
         }
-        if link != self.link.text {
+        if link != self.link.text && self.offered.as_deref() != Some(link) {
             self.link = TextEdit::new(link);
+            self.offered = Some(link.to_string());
             self.look_up();
             self.copied = true;
         }
@@ -854,14 +876,20 @@ impl AppState {
 
     /// Download on the chosen version. One download at a time.
     pub fn press_download(&mut self) {
-        if self.is_downloading() {
+        if self.is_downloading() || self.held_by_update() {
             return;
         }
         if let Listing::Ready(offer) = &self.listing
             && let Some(what) = offer.wanted()
         {
-            let done = self.transfer.as_ref().filter(|t| t.what == what).map_or(0, |t| t.done);
-            self.begin_download(what, done);
+            // it would leave the partial files of the stopped one behind, with no button for them
+            match self.transfer.as_ref().map(|t| (t.what == what, t.done, &t.phase)) {
+                Some((false, _, Phase::Stopped { .. })) => {
+                    self.notice = Some("Another download was stopped halfway. Resume or discard it first.".into());
+                }
+                Some((true, done, _)) => self.begin_download(what, done),
+                _ => self.begin_download(what, 0),
+            }
             // it goes on under Start, where the model will be
             self.show_page(Page::Home);
         }
@@ -877,6 +905,9 @@ impl AppState {
     }
 
     pub fn resume_download(&mut self) {
+        if self.held_by_update() {
+            return;
+        }
         if let Some(transfer) = &self.transfer
             && matches!(transfer.phase, Phase::Stopped { .. })
         {
@@ -907,8 +938,16 @@ impl AppState {
 
     fn read(&mut self, reading: Reading, now: Instant) {
         self.ticks.pending = false;
+        if std::mem::take(&mut self.ticks.stale) {
+            return;
+        }
         self.gpu = reading.gpu;
         match (&mut self.run, reading.running) {
+            // stopped and started from the command line, or it was still loading when it was seen
+            (Run::Running { state, .. }, Some(now)) if now.pid != state.pid || now.own_mib != state.own_mib => {
+                let overflow = spilled(reading.shared_mib, &now);
+                self.show_running(now, overflow);
+            }
             (Run::Running { live, tps, overflow, state, .. }, Some(_)) => {
                 if let Some(sample) = &reading.live {
                     let sampled = self.meter.feed(now, sample);
@@ -940,6 +979,8 @@ impl AppState {
         let Run::Stopping { then, .. } = std::mem::replace(&mut self.run, Run::Idle) else {
             return Next::Nothing;
         };
+        // a reading that is under way may still have seen the engine
+        self.ticks.stale = self.ticks.pending;
         let freed =
             stopped.before.as_ref().zip(stopped.after.as_ref()).map(|(b, a)| b.used_mib.saturating_sub(a.used_mib));
         self.notice = Some(match freed {
@@ -983,6 +1024,9 @@ impl AppState {
 
     /// Start on a model. A second press while one start is under way does nothing.
     pub fn press_start(&mut self, model: &str, without_draft: bool) {
+        if self.held_by_update() {
+            return;
+        }
         match &self.run {
             Run::Idle | Run::Failed { .. } => self.begin_start(model, without_draft),
             Run::Running { model: current, .. } if current != model => {
@@ -1068,16 +1112,11 @@ impl AppState {
 
     /// "Stop the model and quit" from the tray icon.
     pub fn tray_stop(&mut self) -> Next {
-        if self.begin_stop(Then::Quit) {
+        if let Run::Stopping { then, .. } = &mut self.run {
+            *then = Then::Quit;
             return Next::Nothing;
         }
-        match &mut self.run {
-            Run::Stopping { then, .. } => {
-                *then = Then::Quit;
-                Next::Nothing
-            }
-            Run::Idle | Run::Failed { .. } | Run::Starting { .. } | Run::Running { .. } => Next::Quit,
-        }
+        self.close_choice(false)
     }
 
     /// The window is visible again.
@@ -1172,9 +1211,18 @@ impl AppState {
 
     /// Asks for a fresh reading, unless the last one has not come back yet.
     pub fn tick(&mut self) {
+        self.read_with(Job::Tick);
+    }
+
+    /// The same while only the tray icon shows: is the engine still there?
+    pub fn watch(&mut self) {
+        self.read_with(Job::Watch);
+    }
+
+    fn read_with(&mut self, job: Job) {
         if !self.ticks.pending {
             self.ticks.pending = true;
-            self.send(Job::Tick);
+            self.send(job);
         }
     }
 }

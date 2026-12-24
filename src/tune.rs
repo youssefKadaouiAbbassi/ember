@@ -363,7 +363,7 @@ impl Runner<'_> {
         let before = gpu::query(self.gpu_index);
         let start = Instant::now();
         let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
-            let mut child = server::spawn(self.server, &args, &log)?;
+            let mut child = server::spawn(self.server, &args, &log, false)?;
             let sampler = gpu::Sampler::start(self.gpu_index, child.id());
             let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15), &Cancel::default())
                 .and_then(|()| {

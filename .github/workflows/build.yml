@@ -1,0 +1,87 @@
+# Tests ember and builds what people download, on the system it is for. A tag v* also publishes it.
+name: build
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the oldest one there is: the AppImage then also runs on older distributions
+          - { system: linux, runner: ubuntu-22.04 }
+          - { system: macos, runner: macos-15 }
+          - { system: windows, runner: windows-2025 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --locked
+      - run: scripts/bundle.sh
+      - name: Use it
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          case ${{ matrix.system }} in
+          linux) scripts/smoke.sh "$PWD/dist/ember-linux.AppImage" ;;
+          macos)
+            hdiutil attach -quiet -mountpoint /tmp/ember dist/ember-macos.dmg
+            cp -R /tmp/ember/ember.app /Applications/
+            hdiutil detach -quiet /tmp/ember
+            codesign --verify --strict /Applications/ember.app
+            scripts/smoke.sh /Applications/ember.app/Contents/MacOS/ember "$PWD/window-macos.png"
+            ;;
+          windows) scripts/smoke.sh "$PWD/dist/ember.exe" "$PWD/window-windows.png" ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ember-${{ matrix.system }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-${{ matrix.system }}
+          path: window-*.png
+          if-no-files-found: ignore
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ember-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          flags=()
+          if [[ $version == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "ember $version" \
+            --notes-file docs/release-notes.md "${flags[@]}"

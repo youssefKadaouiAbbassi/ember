@@ -43,6 +43,9 @@ pub fn home() -> PathBuf {
     {
         return PathBuf::from(p).join("ember");
     }
+    if cfg!(target_os = "macos") {
+        return user_home().join("Library").join("Application Support").join("ember");
+    }
     if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(p).join("ember");
     }
@@ -166,14 +169,19 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-/// Write through a temporary file so a crash never leaves a half-written file.
+/// Write through a temporary file so a crash never leaves a half-written file. A link stays a
+/// link, and who may read the file stays as it was.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
         .with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Ok(old) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, old.permissions())?;
+    }
     std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
@@ -181,6 +189,9 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// Read the newest copy on disk, change it, write it back: a change made from a copy read
 /// earlier cannot undo what another part of ember saved since.
 fn update_file<T: Default + Serialize + DeserializeOwned>(path: &Path, change: impl FnOnce(&mut T)) -> Result<T> {
+    // the window's jobs run side by side: one change at a time
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut value: T = load_json(path)?.unwrap_or_default();
     change(&mut value);
     save_json(path, &value)?;
@@ -195,9 +206,6 @@ impl Config {
     pub fn update(change: impl FnOnce(&mut Config)) -> Result<Config> {
         update_file(&config_file(), change)
     }
-    pub fn save(&self) -> Result<()> {
-        save_json(&config_file(), self)
-    }
 }
 
 impl State {
@@ -209,6 +217,12 @@ impl State {
     }
     pub fn clear() {
         let _ = std::fs::remove_file(state_file());
+    }
+    /// Forgets the engine with this pid, unless another one was started since.
+    pub fn clear_of(pid: u32) {
+        if State::load().ok().flatten().is_some_and(|s| s.pid == pid) {
+            State::clear();
+        }
     }
 }
 
@@ -247,5 +261,22 @@ mod tests {
         assert_eq!(c.port, 1234);
         assert_eq!(c.min_ctx, 16384);
         assert_eq!(c.safety_mib, 512);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_stays_a_link_and_stays_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("ember-link-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link) = (dir.join("real.json"), dir.join("link.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, &link).unwrap();
+        save_json(&link, &7).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "7");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

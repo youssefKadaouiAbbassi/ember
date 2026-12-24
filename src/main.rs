@@ -1,4 +1,4 @@
-//! ember: start, stop, tune and download local LLMs on one NVIDIA card.
+//! ember: start, stop, tune and download local LLMs on this machine's GPU.
 //! It drives llama.cpp's `llama-server` and keeps nothing running when the model is off.
 
 // What ember prints is its interface. These write to the terminal and ignore a closed pipe.
@@ -226,9 +226,9 @@ enum EngineCmd {
         /// Take the last versioned release instead of the newest build
         #[arg(long)]
         stable: bool,
-        /// cuda, vulkan or cpu
-        #[arg(long, default_value = "cuda")]
-        backend: String,
+        /// cuda, vulkan, metal or cpu (default: the one for this machine's GPU)
+        #[arg(long)]
+        backend: Option<String>,
         /// CUDA version of the build, e.g. 12.4 (default: newest)
         #[arg(long)]
         cuda: Option<String>,
@@ -312,8 +312,7 @@ fn run(cmd: Cmd) -> Result<()> {
             let mut cfg = Config::load()?;
             let m = models::add(&mut cfg, &path, name, mmproj, draft, None)?;
             if default {
-                cfg.default_model = Some(m.name.clone());
-                cfg.save()?;
+                cfg = Config::update(|c| c.default_model = Some(m.name.clone()))?;
             }
             print_model(&m, cfg.default_model.as_deref() == Some(&m.name));
             Ok(())
@@ -361,8 +360,12 @@ fn print_model(m: &paths::ModelEntry, default: bool) {
     }
 }
 
+fn driver_of(gpu: &gpu::Gpu) -> String {
+    if gpu.driver.is_empty() { String::new() } else { format!(" (driver {})", gpu.driver) }
+}
+
 const GPU_UNUSED: &str = "the engine did not put the model on the GPU. The usual cause is a driver too old for this \
-     build: update the NVIDIA driver, or `ember engine install --cuda 12.4`.";
+     build: update the graphics driver (on NVIDIA, `ember engine install --cuda 12.4` also helps).";
 
 /// Shows what a core operation reports, the way 0.1 printed it.
 fn print_event(meter: &RefCell<Option<http::Meter>>, event: Event) {
@@ -450,9 +453,9 @@ fn status() -> Result<()> {
         out!("Nothing is running.");
     }
     match gpu::query(cfg.gpu_index) {
-        Some(g) => out!("GPU: {} - {} of {} MiB in use (driver {})", g.name, g.used_mib, g.total_mib, g.driver),
+        Some(g) => out!("GPU: {} - {} of {} MiB in use{}", g.name, g.used_mib, g.total_mib, driver_of(&g)),
         None => {
-            out!("GPU: nvidia-smi not found or no NVIDIA card; ember cannot measure GPU memory");
+            out!("GPU: its memory cannot be read (it can once an engine is installed: `ember engine install`)");
         }
     }
     out!("Engine: {}", cfg.engine.as_deref().unwrap_or("none installed"));
@@ -515,7 +518,7 @@ fn tune_cmd(
             cfg.safety_mib
         );
     } else {
-        note!("  GPU memory cannot be measured (no nvidia-smi): only speed and stability are compared");
+        note!("  GPU memory cannot be measured: only speed and stability are compared");
     }
     note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
@@ -702,12 +705,17 @@ fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<()>
 
 fn files(repo: &str) -> Result<()> {
     let cfg = Config::load()?;
-    let total = gpu::query(cfg.gpu_index).map(|g| g.total_mib);
+    let free = gpu::query(cfg.gpu_index).map(|g| g.total_mib.saturating_sub(g.used_mib));
     let mut list = hf::files(repo)?;
     list.sort_by_key(|f| f.size);
     for f in &list {
         let kind = match models::classify(&f.path) {
-            models::Kind::Model => hf::fit_hint(f.size, total),
+            models::Kind::Model => match free.map(|free| hf::fit_alone(f.size, free, cfg.safety_mib)) {
+                None => "",
+                Some(hf::Fit::WithDrafter | hf::Fit::Fits) => "fits the GPU right now",
+                Some(hf::Fit::Tight) => "tight: leaves almost no GPU memory free",
+                Some(hf::Fit::TooBig) => "too big: part would run on the CPU",
+            },
             models::Kind::Projector => "image projector (--vision)",
             models::Kind::Draft => "draft model (--draft)",
         };
@@ -742,8 +750,7 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
             if !cfg.engines.contains_key(&name) {
                 bail!("no engine named {name}; see `ember engine list`");
             }
-            cfg.engine = Some(name.clone());
-            cfg.save()?;
+            Config::update(|c| c.engine = Some(name.clone()))?;
             out!("Active engine: {name}");
         }
         EngineCmd::Add { path, name } => {
