@@ -246,7 +246,8 @@ pub fn running() -> Option<State> {
     let state = State::load().ok()??;
     let pid = Pid::from_u32(state.pid);
     let alive = match system_with(Some(&[pid])) {
-        Ok(sys) => sys.process(pid).is_some_and(|p| is_server(p.exe()) || p.exe().is_none()),
+        // a process whose program cannot be read only counts if the server answers on its port
+        Ok(sys) => sys.process(pid).is_some_and(|p| is_server(p.exe()) || (p.exe().is_none() && healthy(state.port))),
         Err(_) => healthy(state.port),
     };
     if !alive {

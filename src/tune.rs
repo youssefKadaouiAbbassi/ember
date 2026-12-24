@@ -35,6 +35,13 @@ impl RunResult {
     pub fn usable(&self) -> bool {
         self.ok && !self.spilled
     }
+    /// True when the memory this run took leaves the safety margin free (or cannot be told).
+    pub fn fits(&self, avail_mib: Option<u64>) -> bool {
+        match (avail_mib, self.own_vram_mib) {
+            (Some(avail), Some(own)) => own <= avail,
+            _ => true,
+        }
+    }
     pub fn full_gpu(&self) -> Option<bool> {
         self.offload.map(|(a, b)| a >= b)
     }
@@ -70,10 +77,7 @@ const SPEC_EDGE: f64 = 1.05;
 /// (None when unknown). Among usable results that fit and reach `min_ctx`, the fastest wins;
 /// results within 10% of it compete on context size.
 pub fn choose(results: &[RunResult], avail_mib: Option<u64>, min_ctx: u32) -> Option<usize> {
-    let fits = |r: &RunResult| match (avail_mib, r.own_vram_mib) {
-        (Some(avail), Some(own)) => own <= avail,
-        _ => true,
-    };
+    let fits = |r: &RunResult| r.fits(avail_mib);
     let mut pool: Vec<usize> = (0..results.len()).filter(|&i| results[i].usable() && fits(&results[i])).collect();
     if pool.iter().any(|&i| results[i].settings.ctx >= min_ctx) {
         pool.retain(|&i| results[i].settings.ctx >= min_ctx);
@@ -100,6 +104,8 @@ pub struct Plan {
     pub specs: Vec<Spec>,
     /// Fewer runs: no half-steps and no CPU draft.
     pub quick: bool,
+    /// GPU memory the model may take: card size minus other programs minus the safety margin.
+    pub avail_mib: Option<u64>,
 }
 
 /// The search itself, independent of how a run is executed. Context doubles from `min_ctx`
@@ -118,7 +124,7 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
             if r.usable() {
                 best = best.max(r.gen_tps);
             }
-            let pass = r.usable() && r.gen_tps >= best * NEAR;
+            let pass = r.usable() && r.gen_tps >= best * NEAR && r.fits(plan.avail_mib);
             let partial = r.usable() && r.full_gpu() == Some(false);
             results.push(r);
             // a model that already needs the CPU at the smallest context gains nothing from more
@@ -146,7 +152,8 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
         resume_at = fail;
     }
 
-    let Some(base) = choose(&results, None, plan.min_ctx).map(|i| results[i].clone()) else {
+    let pick = choose(&results, plan.avail_mib, plan.min_ctx).or_else(|| choose(&results, None, plan.min_ctx));
+    let Some(base) = pick.map(|i| results[i].clone()) else {
         return results;
     };
     for &spec in &plan.specs {
@@ -352,7 +359,7 @@ impl Runner<'_> {
     }
 }
 
-pub fn print_table(results: &[RunResult], chosen: Option<usize>) {
+pub fn print_table(results: &[RunResult], chosen: Option<usize>, avail_mib: Option<u64>) {
     eprintln!("\n  {:<34}{:>10}{:>12}{:>12}  note", "settings", "tok/s", "prompt t/s", "GPU MiB");
     for (i, r) in results.iter().enumerate() {
         let note = if Some(i) == chosen {
@@ -363,6 +370,8 @@ pub fn print_table(results: &[RunResult], chosen: Option<usize>) {
             "spilled"
         } else if r.full_gpu() == Some(false) {
             "partly on CPU"
+        } else if !r.fits(avail_mib) {
+            "leaves too little GPU memory free"
         } else {
             ""
         };
@@ -460,6 +469,7 @@ mod tests {
             vision: Vision::Off,
             specs: vec![Spec::Ngram, Spec::Draft, Spec::DraftCpu],
             quick: false,
+            avail_mib: None,
         };
         let mut order = Vec::new();
         let results = search(&plan, |s| {
@@ -495,6 +505,7 @@ mod tests {
             vision: Vision::Off,
             specs: vec![],
             quick: true,
+            avail_mib: None,
         };
         let mut runs = 0;
         search(&plan, |s| {
@@ -502,6 +513,24 @@ mod tests {
             fake(s)
         });
         assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn search_stops_climbing_where_the_safety_margin_would_be_eaten() {
+        // everything stays on the GPU up to 65536, but only 13200 MiB may be taken
+        let plan = Plan {
+            min_ctx: 16384,
+            max_ctx: 131072,
+            kvs: vec!["f16".into()],
+            vision: Vision::Off,
+            specs: vec![],
+            quick: true,
+            avail_mib: Some(13200),
+        };
+        let results = search(&plan, fake);
+        let ctxs: Vec<u32> = results.iter().map(|r| r.settings.ctx).collect();
+        assert_eq!(ctxs, [16384, 32768]); // 13120 MiB fits, 13440 MiB does not
+        assert_eq!(choose(&results, plan.avail_mib, plan.min_ctx), Some(0));
     }
 
     #[test]

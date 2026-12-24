@@ -530,9 +530,11 @@ fn tune_cmd(
     if m.draft.is_some() && !no_draft {
         specs.extend([Spec::Draft, Spec::DraftCpu]);
     }
-    let plan = tune::Plan { min_ctx, max_ctx, kvs, vision: vision.unwrap_or_else(|| default_vision(&m)), specs, quick };
-
     let gpu = gpu::query(cfg.gpu_index);
+    let avail_mib = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
+    let vision = vision.unwrap_or_else(|| default_vision(&m));
+    let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
+
     eprintln!("Tuning {} on engine {engine_name}", m.name);
     match &gpu {
         Some(g) => eprintln!(
@@ -552,7 +554,7 @@ fn tune_cmd(
         gpu_index: cfg.gpu_index,
     };
     let results = tune::search(&plan, |s| runner.run(s));
-    let chosen = tune::choose(&results, None, min_ctx);
+    let chosen = tune::choose(&results, avail_mib, min_ctx).or_else(|| tune::choose(&results, None, min_ctx));
     let file = tune::TuneFile {
         model_path: m.path.clone(),
         model_size: std::fs::metadata(&m.path)?.len(),
@@ -564,7 +566,7 @@ fn tune_cmd(
         results,
     };
     paths::save_json(&paths::tune_file(&m.name), &file)?;
-    tune::print_table(&file.results, chosen);
+    tune::print_table(&file.results, chosen, avail_mib);
     if file.results.first().is_some_and(|r| r.own_vram_mib.is_some_and(|own| gpu_unused(own, &m.path))) {
         println!("\nwarning: {GPU_UNUSED}");
     }
