@@ -55,7 +55,7 @@ fn info(name: &str) -> ModelInfo {
         measured_mib: None,
         drafter_bytes: 1_500_000_000,
         ctx: None,
-        auto_ctx: 65536,
+        auto_ctx: Some(65536),
         max_ctx: Some(131_072),
         missing: false,
         downloaded: false,
@@ -759,7 +759,7 @@ fn companions_found_next_to_the_model_can_be_turned_off_and_on_again() {
     assert_eq!((off.images, off.drafter), (None, None));
     assert_eq!(off.found_drafter.as_deref(), Some("dflash-Muse-Glimmer-Q4_0.gguf"));
 
-    assert_eq!((off.ctx, off.auto_ctx), (None, 8192), "no more than the model was made for");
+    assert_eq!((off.ctx, off.auto_ctx, off.max_ctx), (None, None, Some(8192)));
     RealCore.set_context("Muse-Glimmer-Q4", Some(4096)).unwrap();
     assert_eq!(RealCore.snapshot().unwrap().models[0].ctx, Some(4096));
 
@@ -851,7 +851,7 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
     s.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false }));
+    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false }));
     jobs.take();
     let mut rt = window(s);
     rt.click("options");
@@ -864,7 +864,13 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     assert!(matches!(&jobs.take()[..], [Job::SetContext { ctx: None, .. }]));
     // twice the context: its 929 MiB once more
     rt.state.models[0].ctx = Some(131_072);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true, grows: false }));
+    // never measured: Auto fills what is left, and says so until it has run
+    let mut fresh = info("C");
+    fresh.auto_ctx = None;
+    assert!(rt.state.forecast(&fresh).unwrap().grows);
+    fresh.ctx = Some(8192);
+    assert!(!rt.state.forecast(&fresh).unwrap().grows);
     running(&mut rt.state, "A", now);
     rt.state.set_context("A", None);
     assert!(rt.state.notice.as_deref().is_some_and(|n| n.contains("next Start")));
@@ -1059,7 +1065,7 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     let mut rt = window(s);
     // 12.5 and 1.5 billion bytes, and 512 MiB of working memory for each
     let mib = (12_500_000_000_u64 >> 20) + (1_500_000_000 >> 20) + 1024;
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true, grows: false }));
     assert_shows(&rt, "(estimate)");
     let share = rect(&rt, "seg:forecast")[2] / rect(&rt, "strip")[2];
     assert!((share - mib as f32 / 16380.0).abs() < 0.01, "{share}");
@@ -1068,7 +1074,7 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     assert_eq!(rt.state.next_forecast(), None);
     rt.state.press_stop();
     rt.state.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false }));
     // without its drafter it takes something else, which is not known yet
     rt.state.models[0].drafter = None;
     assert!(rt.state.next_forecast().is_some_and(|f| f.estimate));

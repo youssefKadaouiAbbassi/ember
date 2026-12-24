@@ -35,8 +35,8 @@ pub struct ModelInfo {
     pub drafter_bytes: u64,
     /// The context the user set, in tokens.
     pub ctx: Option<u32>,
-    /// The context it starts with when none is set.
-    pub auto_ctx: u32,
+    /// The measured context, which it starts with when none is set. None: as much as fits then.
+    pub auto_ctx: Option<u32>,
     /// The most the model was made for, when its file says so.
     pub max_ctx: Option<u32>,
     /// The file was moved or deleted.
@@ -109,7 +109,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
     let max_ctx = gguf::read(&model.path).ok().and_then(|g| g.ctx_train()).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
         ctx: model.ctx,
-        auto_ctx: best.map_or(cfg.min_ctx.min(max_ctx.unwrap_or(u32::MAX)), |r| r.settings.ctx),
+        auto_ctx: best.map(|r| r.settings.ctx),
         max_ctx,
         name: model.name.clone(),
         file: model.path.display().to_string(),

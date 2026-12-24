@@ -122,6 +122,9 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     }
     let free = s.gpu.as_ref().filter(|g| g.total_mib > 0).map(|g| g.total_mib.saturating_sub(g.used_mib));
     let words = s.forecast(m).map_or_else(String::new, |f| {
+        if f.grows && free.is_none_or(|free| free >= f.mib) {
+            return format!("Uses at least {} GB of GPU memory, and more for a longer context", gb(f.mib));
+        }
         let guess = if f.estimate { " (estimate)" } else { "" };
         let after = free.map_or_else(String::new, |free| match free.checked_sub(f.mib) {
             Some(left) => format!(", leaves {} GB free", gb(left)),

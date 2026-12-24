@@ -103,10 +103,11 @@ fn context(m: &ModelInfo, k: &Kit) -> El {
     let pick = pick
         .on_pick(move |s: &mut AppState, i, _| s.set_context(&name, i.checked_sub(1).map(|i| values[i])))
         .build(&segments(k));
-    let about = format!(
-        "How much of a chat the model keeps in mind. More uses more GPU memory. Auto is {}K.",
-        m.auto_ctx / 1024
+    let auto = m.auto_ctx.map_or_else(
+        || "takes as much as fits when it starts, up to 128K".to_string(),
+        |ctx| format!("is the measured {}K", ctx / 1024),
     );
+    let about = format!("How much of a chat the model keeps in mind. More uses more GPU memory. Auto {auto}.");
     let words = col().w_full().child(text("Context").font(k.ty.ui).color(k.c.text_base)).child(quiet(about, k).wrap());
     col().w_full().px(12.0).py(8.0).gap(8.0).child(words).child(pick)
 }

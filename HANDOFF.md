@@ -4,7 +4,7 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Released: pre-release `v0.2.0-alpha.7` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
+Released: pre-release `v0.2.0-alpha.8` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.
@@ -34,6 +34,10 @@ Windows buttons through `chrome_insets`.
 
 alpha.7: context per model in the options card (`ModelEntry::ctx`; None is Auto), used at the next start. A model that was
 never tuned now starts with its drafter when that is switched on; before, `pick_settings` always left it out.
+
+alpha.8: Auto on a model that was never tuned takes the largest context that fits, 16K to 128K (`server::grow_context`:
+llama.cpp's `--fit-ctx`, capped with `--override-kv <arch>.context_length`). Muse IQ3_S on the 16 GB card here: 85K with
+the drafter, 128K without, 104K with 1.5 GB more taken; 21.5 tok/s at 16K and at 128K alike.
 
 Open for the owner: signing. SignPath Foundation is free for open source, but the owner must apply.
 

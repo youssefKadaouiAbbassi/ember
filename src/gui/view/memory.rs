@@ -124,9 +124,11 @@ fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(S
         }),
         Run::Starting { .. } | Run::Stopping { .. } => None,
         Run::Idle | Run::Failed { .. } => {
-            let (name, mib) = (hf::split_quant(s.selected()?).0, forecast?.mib);
+            let Forecast { mib, grows, .. } = forecast?;
+            let name = hf::split_quant(s.selected()?).0;
+            let most = if grows { "at most " } else { "" };
             Some(match free_mib.checked_sub(mib) {
-                Some(left) => (format!("{name} would leave {} GB free", gb(left)), false),
+                Some(left) => (format!("{name} would leave {most}{} GB free", gb(left)), false),
                 None => (format!("{name} would need {} GB more than is free", gb(mib - free_mib)), true),
             })
         }

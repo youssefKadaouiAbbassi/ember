@@ -94,6 +94,8 @@ pub struct Forecast {
     pub mib: u64,
     /// Worked out from the file sizes, because the model never ran here.
     pub estimate: bool,
+    /// The context takes what is left, so this is the least.
+    pub grows: bool,
 }
 
 /// What a model took of the card the last time it ran, with or without its drafter.
@@ -469,7 +471,7 @@ impl AppState {
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
-            auto_ctx: 0,
+            auto_ctx: None,
             max_ctx: None,
             missing: false,
             downloaded: false,
@@ -823,17 +825,18 @@ impl AppState {
             return None;
         }
         let drafter = m.drafter.is_some();
-        let ctx = m.ctx.unwrap_or(m.auto_ctx);
+        let ctx = m.ctx.or(m.auto_ctx);
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays
-            let context = t.context_mib * u64::from(ctx) / u64::from(t.ctx.max(1));
-            Forecast { mib: t.mib.saturating_sub(t.context_mib) + context, estimate: t.ctx != ctx }
+            let context = t.context_mib * u64::from(ctx.unwrap_or(t.ctx)) / u64::from(t.ctx.max(1));
+            let mib = t.mib.saturating_sub(t.context_mib) + context;
+            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false }
         });
         let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
-        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx });
+        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false });
         Some(taken.or(tuned).unwrap_or_else(|| {
             let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
-            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true }
+            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true, grows: ctx.is_none() }
         }))
     }
 

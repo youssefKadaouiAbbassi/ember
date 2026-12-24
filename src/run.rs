@@ -159,12 +159,16 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     let alias = paths::slug(&m.name);
     let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
+    // nobody chose a context and none was measured: it is as large as the card has room for now
+    let auto =
+        tuned.is_none() && req.ctx.or(m.ctx).is_none() && server::grow_context(&mut args, &caps, &gguf::read(&m.path)?);
     args.extend(req.extra.iter().cloned());
     let log = paths::logs_dir().join("server.log");
     if cancel.is_cancelled() {
         bail!("starting was cancelled");
     }
-    on(Event::Note(format!("Starting {} ({}) on engine {engine_name} ...", m.name, settings.label())));
+    let least = if auto { "at least " } else { "" };
+    on(Event::Note(format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label())));
     on(Event::Step(Step::LoadingModel));
     let began = Instant::now();
     let mut child = server::spawn(&eng.server, &args, &log)?;
@@ -191,6 +195,11 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     }
     server::reap(child);
     let seconds = began.elapsed().as_secs_f64();
+    if let Some(live) = server::live(port).filter(|_| auto) {
+        settings.ctx = live.ctx;
+        state.ctx = live.ctx;
+        state.label = settings.label();
+    }
 
     let gpu_after = gpu::query(cfg.gpu_index);
     state.own_mib = gpu_after.as_ref().zip(gpu.as_ref()).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));

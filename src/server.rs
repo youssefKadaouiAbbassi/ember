@@ -2,6 +2,7 @@
 
 use crate::engine::Caps;
 use crate::events::Cancel;
+use crate::gguf;
 use crate::paths::{self, ModelEntry, State};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,22 @@ impl Settings {
         };
         format!("ctx {} kv {}{spec}", self.ctx, self.kv)
     }
+}
+
+/// The most context ember takes by itself: more is rarely used and only fills the card.
+pub const AUTO_CTX_MAX: u32 = 131_072;
+
+/// Has the engine take as much context as the card has room for, `-c` becoming the least it may
+/// take. False when this engine cannot, and the arguments are as they were.
+pub fn grow_context(args: &mut Vec<String>, caps: &Caps, model: &gguf::Meta) -> bool {
+    let Some(at) = args.iter().position(|a| a == "-c").filter(|_| caps.has("--fit-ctx")) else { return false };
+    let Some(train) = model.ctx_train() else { return false };
+    args[at] = "--fit-ctx".into();
+    if train > u64::from(AUTO_CTX_MAX) {
+        // the engine goes up to what the model says it was made for
+        args.extend(["--override-kv".into(), format!("{}.context_length=int:{AUTO_CTX_MAX}", model.arch())]);
+    }
+    true
 }
 
 pub fn build_args(
@@ -480,6 +497,23 @@ mod tests {
         assert!(build_args(&caps, &bare, &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
         assert!(build_args(&Caps::default(), &model(), &s(Spec::Ngram, Vision::Off), 1, "m", 0).is_err());
         assert!(build_args(&Caps::default(), &model(), &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
+    }
+
+    #[test]
+    fn the_context_grows_up_to_a_limit_when_the_engine_can_do_it() {
+        let s = Settings { ctx: 16384, kv: "f16".into(), spec: Spec::None, vision: Vision::Off };
+        let able = Caps::from_help(format!("{HELP}-fitc, --fit-ctx N\n"));
+        let meta = |train| gguf::parse(std::io::Cursor::new(gguf::tests::sample("muse", train))).unwrap();
+        let fixed = build_args(&able, &model(), &s, 1, "m", 512).unwrap();
+        let grown = |caps: &Caps, train| {
+            let mut args = fixed.clone();
+            (grow_context(&mut args, caps, &meta(train)), args.join(" "))
+        };
+        let (done, args) = grown(&able, 1 << 20);
+        assert!(done && args.contains("--fit-ctx 16384") && !args.contains(" -c "), "{args}");
+        assert!(args.ends_with("--override-kv muse.context_length=int:131072"), "{args}");
+        assert!(!grown(&able, 32768).1.contains("--override-kv"), "the model's own limit is lower");
+        assert_eq!(grown(&Caps::from_help(HELP), 1 << 20), (false, fixed.join(" ")));
     }
 
     #[test]

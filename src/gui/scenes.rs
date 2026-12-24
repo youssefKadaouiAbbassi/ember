@@ -71,7 +71,7 @@ fn models() -> Vec<ModelInfo> {
             measured_mib: Some((true, ENGINE_MIB)),
             drafter_bytes: 1434 << 20,
             ctx: None,
-            auto_ctx: 65536,
+            auto_ctx: Some(65536),
             max_ctx: Some(1 << 20),
             missing: false,
             downloaded: true,
@@ -88,7 +88,7 @@ fn models() -> Vec<ModelInfo> {
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
-            auto_ctx: 16384,
+            auto_ctx: None,
             max_ctx: Some(131_072),
             missing: false,
             downloaded: true,
@@ -178,6 +178,8 @@ fn picker(s: &mut AppState) {
 
 fn options(s: &mut AppState) {
     idle(s);
+    // as on a PC where nothing was measured from a terminal
+    (s.models[0].auto_ctx, s.models[0].measured_mib, s.models[0].measured_tps) = (None, None, None);
     s.over = Over::Options;
 }
 
