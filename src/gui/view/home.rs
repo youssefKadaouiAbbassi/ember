@@ -101,7 +101,7 @@ fn hero(s: &AppState, m: &ModelInfo, k: &Kit) -> Vec<El> {
         Some(Run::Running { state, live, tps, overflow, .. }) => {
             let (used, ctx) = live.as_ref().map_or((0, state.ctx), |l| (l.used, l.ctx));
             let details = row().gap(40.0).child(context(used, ctx, k)).child(address(s, state.port, k));
-            let warning = (*overflow == Some(true)).then(|| overflowed(k));
+            let warning = overflow.filter(|mib| *mib > 0).map(|mib| overflowed(mib, k));
             warning.into_iter().chain([running(s, *tps, k), stop_button(k), details]).collect()
         }
         Some(Run::Stopping { .. }) => {
@@ -246,9 +246,12 @@ fn failed(m: &ModelInfo, error: &str, log: &str, had_draft: bool, k: &Kit) -> El
         .child(col().w_full().gap(8.0).child(super::group::heading("End of the engine's log", k)).child(lines))
 }
 
-fn overflowed(k: &Kit) -> El {
+fn overflowed(mib: u64, k: &Kit) -> El {
     Callout::danger()
-        .title("The model overflowed into system RAM. It will be slow and the PC may stutter.")
+        .title(format!(
+            "{} GB of the model overflowed into system RAM. It will be slow and the PC may stutter.",
+            gb(mib)
+        ))
         .action(button("Stop", ButtonVariant::Danger).on_press(AppState::press_stop).build(k).key("overflow:stop"))
         .build(k)
         .key("overflow")

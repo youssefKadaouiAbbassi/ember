@@ -47,7 +47,8 @@ pub enum Run {
         /// Speed of the current answer, or of the last one.
         tps: Option<f64>,
         /// The model spilled into system RAM. Nothing when that cannot be read.
-        overflow: Option<bool>,
+        /// MiB in system RAM that should be on the card, when that can be read.
+        overflow: Option<u64>,
     },
     Stopping {
         model: String,
@@ -339,9 +340,9 @@ pub fn gb(mib: u64) -> String {
     format!("{:.1}", mib as f64 / 1024.0)
 }
 
-/// Whether the engine spilled into system RAM, when that can be read.
-fn spilled(shared_mib: Option<u64>) -> Option<bool> {
-    shared_mib.map(|mib| memory::overflowed(Some(mib)))
+/// How much of the engine spilled into system RAM, when that can be read.
+fn spilled(shared_mib: Option<u64>, engine: &State) -> Option<u64> {
+    shared_mib.map(|mib| memory::overflow(Some(mib), engine.host_mib))
 }
 
 fn first_line(text: &str) -> String {
@@ -488,7 +489,7 @@ impl AppState {
         Some(memory::segments(gpu.total_mib, gpu.used_mib, own, report))
     }
 
-    fn show_running(&mut self, state: State, overflow: Option<bool>) {
+    fn show_running(&mut self, state: State, overflow: Option<u64>) {
         // the first start fetches the engine
         self.engine = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
@@ -530,7 +531,8 @@ impl AppState {
                     if started.gpu_after.is_some() {
                         self.gpu = started.gpu_after;
                     }
-                    self.show_running(started.state, spilled(started.shared_mib));
+                    let overflow = spilled(started.shared_mib, &started.state);
+                    self.show_running(started.state, overflow);
                 }
             }
             Msg::StartFailed { error, log } => {
@@ -907,14 +909,14 @@ impl AppState {
         self.ticks.pending = false;
         self.gpu = reading.gpu;
         match (&mut self.run, reading.running) {
-            (Run::Running { live, tps, overflow, .. }, Some(_)) => {
+            (Run::Running { live, tps, overflow, state, .. }, Some(_)) => {
                 if let Some(sample) = &reading.live {
                     let sampled = self.meter.feed(now, sample);
                     // a short answer comes and goes between two readings: the engine knows its speed
                     *tps = if sample.busy { sampled } else { reading.answered_tps.or(sampled) };
                 }
                 *live = reading.live;
-                *overflow = spilled(reading.shared_mib);
+                *overflow = spilled(reading.shared_mib, state);
             }
             (Run::Running { model, state, .. }, None) => {
                 self.run = Run::Failed {
@@ -927,7 +929,8 @@ impl AppState {
             }
             // started from the command line while the window was open
             (Run::Idle | Run::Failed { .. }, Some(state)) => {
-                self.show_running(state, spilled(reading.shared_mib));
+                let overflow = spilled(reading.shared_mib, &state);
+                self.show_running(state, overflow);
             }
             (Run::Idle | Run::Failed { .. }, None) | (Run::Starting { .. } | Run::Stopping { .. }, _) => {}
         }

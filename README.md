@@ -31,12 +31,13 @@ so. It installs only when you press it (or run `ember update`), checks the downl
 settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
 The "..." button beside a model has its options: images, drafter, and how much context it starts with. "Auto" takes as much as
-the GPU has room for at that moment, from 16K to 128K, and leaves 0.5 GB free.
+the GPU has room for at that moment, from 16K to 128K, and leaves 1 GB free. If a start still
+overflows into system RAM, it starts once more with half the context.
 
 llama.cpp is not inside the setup: the first Start downloads the build for NVIDIA cards (about 660 MB, once).
 Nothing else needs installing except the NVIDIA driver.
 
-This is preview `0.2.0-alpha.8`. It is built and tested on Linux; on a
+This is preview `0.2.0-alpha.9`. It is built and tested on Linux; on a
 real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
 still works from a terminal.
 

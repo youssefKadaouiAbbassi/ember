@@ -406,7 +406,7 @@ fn start(req: &StartRequest) -> Result<State> {
             out!("  warning:  {GPU_UNUSED}");
         }
     }
-    if s.shared_mib.is_some_and(|mib| mib > 300) {
+    if memory::overflow(s.shared_mib, state.host_mib) > 0 {
         out!(
             "  warning:  the model overflowed into system RAM (shared GPU memory). It will be slow and the PC may stutter."
         );
@@ -439,9 +439,11 @@ fn status() -> Result<()> {
         out!("  API:      http://127.0.0.1:{}/v1", st.port);
         out!("  engine:   {}   pid {}   up {} min", st.engine, st.pid, up / 60);
         if let Some(mib) = gpu::shared_mib(st.pid) {
+            let bad = memory::overflow(Some(mib), st.host_mib) > 0;
             out!(
-                "  overflow into system RAM: {mib} MiB{}",
-                if mib > 300 { "  <- too much: expect slowness" } else { "" }
+                "  system RAM used by the GPU: {mib} MiB, {} of it on purpose{}",
+                st.host_mib,
+                if bad { "  <- overflow: expect slowness" } else { "" }
             );
         }
     } else {

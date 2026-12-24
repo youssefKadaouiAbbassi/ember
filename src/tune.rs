@@ -4,6 +4,7 @@
 use crate::engine::Caps;
 use crate::events::Cancel;
 use crate::gpu;
+use crate::memory;
 use crate::paths::{self, ModelEntry};
 use crate::server::{self, Settings, Spec, Vision};
 use anyhow::{Context, Result, anyhow};
@@ -378,7 +379,8 @@ impl Runner<'_> {
             child.wait().ok();
             Ok((measured?, peaks))
         })();
-        r.offload = std::fs::read(&log).ok().and_then(|b| server::parse_offload(&String::from_utf8_lossy(&b)));
+        let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+        r.offload = server::parse_offload(&log_text);
         self.wait_for_release(before.as_ref());
 
         match outcome {
@@ -391,7 +393,7 @@ impl Runner<'_> {
                     r.own_vram_mib = Some(peak.saturating_sub(b.used_mib));
                     // without the Windows counter, a card filled to the brim is the only sign
                     let brim = cfg!(windows) && peaks.shared_mib.is_none() && b.total_mib.saturating_sub(peak) < 150;
-                    r.spilled = peaks.shared_mib.is_some_and(|m| m > 300) || brim;
+                    r.spilled = memory::overflow(peaks.shared_mib, memory::parse_host(&log_text)) > 0 || brim;
                 }
                 let vram = r.own_vram_mib.map_or("? MiB".into(), |m| format!("{m} MiB"));
                 let layers = r.offload.map_or(String::new(), |(a, b)| format!("  {a}/{b} layers on GPU"));

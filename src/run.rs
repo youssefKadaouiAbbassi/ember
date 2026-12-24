@@ -7,6 +7,7 @@ use crate::paths::{self, Config, ModelEntry, State};
 use crate::server::{self, Settings, Spec, Vision};
 use crate::{engine, gguf, memory, models, tune};
 use anyhow::{Result, bail};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What to start. Every `None` means "what ember would pick".
@@ -112,6 +113,24 @@ pub fn pick_settings(
     Ok((best.settings.clone(), Some(best.clone())))
 }
 
+impl StartRequest {
+    /// What was asked for, over what ember picked.
+    fn change(&self, settings: &mut Settings, m: &ModelEntry) {
+        if let Some(v) = self.ctx.or(m.ctx) {
+            settings.ctx = v;
+        }
+        if let Some(v) = &self.kv {
+            settings.kv.clone_from(v);
+        }
+        if let Some(v) = self.spec {
+            settings.spec = v;
+        }
+        if let Some(v) = self.vision {
+            settings.vision = v;
+        }
+    }
+}
+
 /// Start a model and wait until it answers. Installs the default engine first when there is none.
 /// Cancelling stops the download or the load and returns an error.
 pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
@@ -142,72 +161,93 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         note("warning: other programs hold more GPU memory than when this model was tuned;");
         note("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
     }
-    if let Some(v) = req.ctx.or(m.ctx) {
-        settings.ctx = v;
-    }
-    if let Some(v) = &req.kv {
-        settings.kv.clone_from(v);
-    }
-    if let Some(v) = req.spec {
-        settings.spec = v;
-    }
-    if let Some(v) = req.vision {
-        settings.vision = v;
-    }
-
+    req.change(&mut settings, &m);
     let measured = measured.filter(|r| r.settings == settings);
 
     let alias = paths::slug(&m.name);
-    let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
-    // nobody chose a context and none was measured: it is as large as the card has room for now
-    let auto =
-        tuned.is_none() && req.ctx.or(m.ctx).is_none() && server::grow_context(&mut args, &caps, &gguf::read(&m.path)?);
-    args.extend(req.extra.iter().cloned());
     let log = paths::logs_dir().join("server.log");
-    if cancel.is_cancelled() {
-        bail!("starting was cancelled");
-    }
-    let least = if auto { "at least " } else { "" };
-    on(Event::Note(format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label())));
-    on(Event::Step(Step::LoadingModel));
-    let began = Instant::now();
-    let mut child = server::spawn(&eng.server, &args, &log)?;
-    let mut state = State {
-        pid: child.id(),
-        port,
-        model: m.name.clone(),
-        alias,
-        engine: engine_name,
-        ctx: settings.ctx,
-        label: settings.label(),
-        vision: settings.vision != Vision::Off,
-        args,
-        started_unix: now_unix(),
-        log: log.clone(),
-        own_mib: None,
-        report: None,
-    };
-    // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
-    state.save()?;
-    if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15), cancel) {
-        server::stop_all().ok();
-        return Err(e);
-    }
-    server::reap(child);
-    let seconds = began.elapsed().as_secs_f64();
-    if let Some(live) = server::live(port).filter(|_| auto) {
-        settings.ctx = live.ctx;
-        state.ctx = live.ctx;
-        state.label = settings.label();
-    }
+    let meta = gguf::read(&m.path)?;
+    let load = |attempt: &Attempt| -> Result<Started> {
+        let mut settings = Settings { ctx: attempt.ctx, ..settings.clone() };
+        let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib)?;
+        let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
+        args.extend(req.extra.iter().cloned());
+        if cancel.is_cancelled() {
+            bail!("starting was cancelled");
+        }
+        let least = if grows { "at least " } else { "" };
+        note(&format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label()));
+        on(Event::Step(Step::LoadingModel));
+        let began = Instant::now();
+        let mut child = server::spawn(&eng.server, &args, &log)?;
+        let mut state = State {
+            pid: child.id(),
+            port,
+            model: m.name.clone(),
+            alias: alias.clone(),
+            engine: engine_name.clone(),
+            ctx: settings.ctx,
+            label: settings.label(),
+            vision: settings.vision != Vision::Off,
+            args,
+            started_unix: now_unix(),
+            log: log.clone(),
+            own_mib: None,
+            report: None,
+            host_mib: 0,
+        };
+        // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
+        state.save()?;
+        if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15), cancel) {
+            server::stop_all().ok();
+            return Err(e);
+        }
+        server::reap(child);
+        let seconds = began.elapsed().as_secs_f64();
+        if let Some(live) = server::live(port).filter(|_| grows) {
+            settings.ctx = live.ctx;
+            state.ctx = live.ctx;
+            state.label = settings.label();
+        }
 
-    let gpu_after = gpu::query(cfg.gpu_index);
-    state.own_mib = gpu_after.as_ref().zip(gpu.as_ref()).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));
-    let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+        settle(state, settings, measured.clone(), gpu.as_ref(), cfg.gpu_index, &m.path, seconds)
+    };
+
+    // nobody chose a context and none was measured: it is as large as the card has room for now
+    let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
+    let mut attempt = Attempt::first(settings.ctx, auto, cfg.safety_mib);
+    let started = loop {
+        let started = load(&attempt)?;
+        let overflow = memory::overflow(started.shared_mib, started.state.host_mib);
+        let Some(next) = attempt.next(started.state.ctx, started.layers, overflow, cfg.safety_mib) else {
+            break started;
+        };
+        note("That did not fit well. Starting once more with other settings.");
+        stop()?;
+        attempt = next;
+    };
+    on(Event::Step(Step::Ready));
+    Ok(started)
+}
+
+/// Notes what a started engine took and where it put the model.
+fn settle(
+    mut state: State,
+    settings: Settings,
+    measured: Option<tune::RunResult>,
+    before: Option<&Gpu>,
+    gpu_index: u32,
+    model: &Path,
+    seconds: f64,
+) -> Result<Started> {
+    let gpu_after = gpu::query(gpu_index);
+    state.own_mib = gpu_after.as_ref().zip(before).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));
+    let log_text = std::fs::read(&state.log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
     state.report = memory::parse_report(&log_text);
+    state.host_mib = memory::parse_host(&log_text);
     state.save()?;
-    let started = Started {
-        on_cpu: state.own_mib.is_some_and(|own| gpu_unused(own, &m.path)),
+    Ok(Started {
+        on_cpu: state.own_mib.is_some_and(|own| gpu_unused(own, model)),
         shared_mib: gpu::shared_mib(state.pid),
         layers: server::parse_offload(&log_text),
         state,
@@ -215,9 +255,42 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         measured,
         gpu_after,
         seconds,
-    };
-    on(Event::Step(Step::Ready));
-    Ok(started)
+    })
+}
+
+/// GPU memory (MiB) kept free when ember chooses the context: other programs grow while it runs.
+const AUTO_MARGIN_MIB: u64 = 1024;
+
+/// How the engine is started, and what to change when that turned out badly.
+#[derive(Clone, Debug, PartialEq)]
+struct Attempt {
+    /// The context, or the least of it when it grows.
+    ctx: u32,
+    grows: bool,
+    margin_mib: u64,
+}
+
+impl Attempt {
+    fn first(ctx: u32, grows: bool, safety_mib: u64) -> Attempt {
+        Attempt { ctx, grows, margin_mib: if grows { AUTO_MARGIN_MIB.max(safety_mib) } else { safety_mib } }
+    }
+
+    /// What to try after a start that got `ctx`. None: it is good, or not ours to change.
+    fn next(&self, ctx: u32, layers: Option<(u32, u32)>, overflow_mib: u64, safety_mib: u64) -> Option<Attempt> {
+        if !self.grows {
+            return None;
+        }
+        if layers.is_some_and(|(on_gpu, all)| on_gpu < all) && self.margin_mib > safety_mib {
+            // the model matters more than the wider margin
+            return Some(Attempt { margin_mib: safety_mib, ..self.clone() });
+        }
+        // once: a context that does not grow is not looked at again
+        (overflow_mib > 0 && ctx > self.ctx).then(|| Attempt {
+            ctx: (ctx / 2).max(self.ctx),
+            grows: false,
+            ..self.clone()
+        })
+    }
 }
 
 /// Stop every engine process ember knows of and wait for the card to get its memory back.
@@ -315,6 +388,26 @@ mod tests {
         assert_eq!(spec_of(&entry(&path), true), Spec::None);
         assert_eq!(spec_of(&ModelEntry { draft: None, ..entry(&path) }, false), Spec::None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auto_keeps_a_margin_and_tries_again_when_it_fits_badly() {
+        let first = Attempt::first(16384, true, 512);
+        assert_eq!(first.margin_mib, 1024);
+        let all = Some((53, 53));
+        assert_eq!(first.next(100_000, all, 0, 512), None, "it fits");
+        // layers on the CPU: the wider margin goes first
+        let tight = first.next(16384, Some((50, 53)), 0, 512).unwrap();
+        assert_eq!(tight, Attempt { margin_mib: 512, ..first.clone() });
+        assert_eq!(tight.next(16384, Some((52, 53)), 0, 512), None);
+        // overflow: half the context, once, and never below the least
+        let half = first.next(100_000, all, 400, 512).unwrap();
+        assert_eq!((half.ctx, half.grows), (50_000, false));
+        assert_eq!(half.next(50_000, all, 400, 512), None);
+        assert_eq!(first.next(20_000, all, 400, 512).unwrap().ctx, 16384);
+        assert_eq!(first.next(16384, all, 400, 512), None);
+        // a context the user chose is left alone
+        assert_eq!(Attempt::first(65536, false, 512).next(65536, Some((9, 53)), 900, 512), None);
     }
 
     #[test]

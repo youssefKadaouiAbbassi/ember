@@ -153,6 +153,7 @@ fn engine() -> State {
         log: "server.log".into(),
         own_mib: Some(ENGINE_MIB),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
+        host_mib: 0,
     }
 }
 
@@ -165,7 +166,7 @@ fn running(s: &mut AppState) {
         state: Box::new(engine()),
         live: Some(Live { ctx: 65536, used: 3120, decoded: 0, busy: false }),
         tps: Some(40.3),
-        overflow: Some(false),
+        overflow: Some(0),
     };
 }
 
@@ -209,7 +210,7 @@ fn overflow(s: &mut AppState) {
     running(s);
     s.gpu = Some(card(16290));
     if let Run::Running { overflow, .. } = &mut s.run {
-        *overflow = Some(true);
+        *overflow = Some(614);
     }
 }
 

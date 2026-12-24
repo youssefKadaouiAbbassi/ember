@@ -153,6 +153,9 @@ pub struct State {
     /// The engine's own account of where that memory went.
     #[serde(default)]
     pub report: Option<MemoryReport>,
+    /// Working memory the engine keeps in system RAM on purpose. Windows counts it as shared too.
+    #[serde(default)]
+    pub host_mib: u64,
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

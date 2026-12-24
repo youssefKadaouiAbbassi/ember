@@ -81,6 +81,7 @@ fn engine(model: &str) -> State {
         log: "/logs/server.log".into(),
         own_mib: Some(14089),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
+        host_mib: 0,
     }
 }
 
@@ -347,9 +348,9 @@ fn overflow_is_flagged_from_a_reading() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
     s.apply(Msg::Reading(reading(Some("A"), None, Some(900))), now);
-    assert!(matches!(s.run, Run::Running { overflow: Some(true), .. }));
+    assert!(matches!(s.run, Run::Running { overflow: Some(1..), .. }));
     s.apply(Msg::Reading(reading(Some("A"), None, Some(100))), now);
-    assert!(matches!(s.run, Run::Running { overflow: Some(false), .. }));
+    assert!(matches!(s.run, Run::Running { overflow: Some(0), .. }));
 }
 
 #[test]
@@ -1187,7 +1188,7 @@ fn a_failed_model_offers_both_ways_to_start_again() {
 fn the_overflow_banner_stops_the_model() {
     let (s, jobs) = scene("overflow");
     let mut rt = window(s);
-    assert_shows(&rt, "The model overflowed into system RAM. It will be slow and the PC may stutter.");
+    assert_shows(&rt, "0.6 GB of the model overflowed into system RAM. It will be slow and the PC may stutter.");
     rt.click("overflow:stop");
     assert!(matches!(jobs.take()[..], [Job::Stop]));
 }

@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "ember"
-version = "0.2.0-alpha.8"
+version = "0.2.0-alpha.9"
 dependencies = [
  "anyhow",
  "clap",

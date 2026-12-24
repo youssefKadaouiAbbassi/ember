@@ -103,9 +103,30 @@ pub fn segments(total_mib: u64, used_mib: u64, own_mib: Option<u64>, report: Opt
     blocks
 }
 
-/// System RAM used as overflow GPU memory: above this the PC slows down (the limit 0.1 uses).
-pub fn overflowed(shared_mib: Option<u64>) -> bool {
-    shared_mib.is_some_and(|mib| mib > 300)
+/// GPU memory (MiB) that spilled into system RAM, or 0. `host_mib` is what the engine keeps there on
+/// purpose; up to 300 MiB beside it is the driver's own and does not slow the PC down.
+pub fn overflow(shared_mib: Option<u64>, host_mib: u64) -> u64 {
+    shared_mib.map(|mib| mib.saturating_sub(host_mib)).filter(|mib| *mib > 300).unwrap_or(0)
+}
+
+/// The buffers the engine reports in system RAM for the GPU to reach, of the model and its drafter.
+/// It may size one buffer twice while it starts; the last size counts.
+pub fn parse_host(log_text: &str) -> u64 {
+    let size = |line: &str| line.rsplit_once('=')?.1.trim().strip_suffix("MiB")?.trim().parse::<f64>().ok();
+    let (mut total, mut compute) = (0.0, 0.0);
+    for line in log_text.lines().filter(|l| l.contains("CUDA_Host") && l.contains("buffer size")) {
+        let Some(mib) = size(line) else { continue };
+        if line.contains("compute buffer") {
+            compute = mib;
+        } else {
+            // the output buffer comes first: the next model begins
+            total += compute + mib;
+            compute = 0.0;
+        }
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a small positive size")]
+    let mib = f64::ceil(total + compute) as u64;
+    mib
 }
 
 #[cfg(test)]
@@ -194,7 +215,22 @@ mod tests {
     }
 
     #[test]
-    fn overflow_starts_above_300_mib() {
-        assert_eq!([overflowed(None), overflowed(Some(300)), overflowed(Some(301))], [false, false, true]);
+    fn overflow_starts_above_300_mib_beside_what_the_engine_keeps_in_ram() {
+        assert_eq!([overflow(None, 0), overflow(Some(300), 0), overflow(Some(301), 0)], [0, 0, 301]);
+        assert_eq!([overflow(Some(490), 196), overflow(Some(600), 196)], [0, 404]);
+    }
+
+    #[test]
+    fn the_engines_buffers_in_ram_are_added_up_from_its_log() {
+        let log = "\
+0.04.919.350 I llama_context:  CUDA_Host  output buffer size =     0.77 MiB
+0.04.972.671 I sched_reserve:      CUDA0 compute buffer size =   209.00 MiB
+0.04.972.671 I sched_reserve:  CUDA_Host compute buffer size =   109.78 MiB
+0.06.135.868 I llama_context:  CUDA_Host  output buffer size =     0.77 MiB
+0.06.140.494 I sched_reserve:  CUDA_Host compute buffer size =    90.00 MiB
+0.06.197.464 I sched_reserve:  CUDA_Host compute buffer size =   109.78 MiB
+";
+        assert_eq!(parse_host(log), 222);
+        assert_eq!(parse_host("nothing"), 0);
     }
 }
