@@ -46,7 +46,9 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut layer = Vec::new();
     if let Some(notice) = &s.notice {
         let toast = Toast::new("notice", notice.as_str()).wrap_title(true).on_close(AppState::dismiss_notice).build(k);
-        layer.push(ToastRegion::new().pin(None, None, Some(24.0), Some(24.0)).toast(toast).build(k));
+        // above the Download button, when that page has one
+        let bottom = if s.page == Page::Download && s.downloadable().is_some() { 84.0 } else { 24.0 };
+        layer.push(ToastRegion::new().pin(None, None, Some(24.0), Some(bottom)).toast(toast).build(k));
     }
     dialogs::build(s, k, &mut layer);
     rune_kit::root(page, layer)

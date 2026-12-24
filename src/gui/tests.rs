@@ -1287,6 +1287,16 @@ fn the_download_page_lists_marks_ticks_and_downloads() {
 }
 
 #[test]
+fn a_notice_never_covers_the_download_button() {
+    for size in [WINDOW, SMALLEST] {
+        let (mut s, _) = scene("download-versions");
+        s.say("Stopped. 13.8 GB of GPU memory is free again.".into());
+        let rt = window_of(s, size);
+        assert!(!overlap(rect(&rt, "notice"), rect(&rt, "download-start")));
+    }
+}
+
+#[test]
 fn pasting_a_name_and_return_asks_for_its_versions() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
