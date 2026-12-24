@@ -49,7 +49,15 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::Start { model, without_draft, cancel } => {
             let forward = paced(|event| send(Msg::Event(event)));
             match core.start(&model, without_draft, &cancel, &forward) {
-                Ok(started) => send(Msg::Started(Box::new(started))),
+                Ok(started) => {
+                    let running = started.state.clone();
+                    send(Msg::Started(Box::new(started)));
+                    match core.link_opencode(&running) {
+                        Ok(None) => {}
+                        Ok(Some(words)) => send(Msg::Say(words)),
+                        Err(e) => send(Msg::Say(format!("opencode could not be set up: {e:#}"))),
+                    }
+                }
                 Err(e) => send(Msg::StartFailed { error: format!("{e:#}"), log: core.log_tail(LOG_LINES) }),
             }
         }

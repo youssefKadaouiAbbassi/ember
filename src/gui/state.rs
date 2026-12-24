@@ -230,6 +230,8 @@ pub enum Job {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    /// Something to tell, beside what is shown already.
+    Say(String),
     Newer(Release),
     Updating(Event),
     /// The setup of the newer ember runs, or why it does not.
@@ -468,6 +470,8 @@ impl AppState {
     }
 
     fn show_running(&mut self, state: State, overflow: Option<bool>) {
+        // the first start fetches the engine
+        self.engine = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
         if let Some(mib) = state.own_mib {
             self.remember_taken(&state.model, state.label.contains("+draft"), mib);
@@ -517,9 +521,17 @@ impl AppState {
                     let had_draft =
                         !without_draft && self.models.iter().any(|m| &m.name == model && m.drafter.is_some());
                     self.run = Run::Failed { model: model.clone(), error: first_line(&error), log, had_draft };
+                    // the engine may have been fetched before it failed
+                    self.send(Job::Refresh);
                 }
             }
             Msg::Stopped(stopped) => return self.stopped(stopped),
+            Msg::Say(words) => {
+                self.notice = Some(match self.notice.take() {
+                    Some(shown) => format!("{shown} {words}"),
+                    None => words,
+                });
+            }
             Msg::Newer(newer) => self.update = Update::Ready(newer),
             Msg::Updating(event) => {
                 if let (Update::Fetching { percent, .. }, Event::Progress { done, total }) = (&mut self.update, event) {

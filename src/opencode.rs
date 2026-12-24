@@ -1,7 +1,7 @@
 //! Makes the running model available in opencode (v2 config format): a provider that points at
 //! the local server, and an agent that uses it and asks before commands and edits.
 
-use crate::paths;
+use crate::paths::{self, State};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,13 @@ pub struct Link<'a> {
     pub vision: bool,
 }
 
+impl<'a> Link<'a> {
+    pub fn to(running: &'a State) -> Link<'a> {
+        let State { alias, model, port, ctx, vision, .. } = running;
+        Link { alias, display: model, port: *port, ctx: *ctx, vision: *vision }
+    }
+}
+
 /// opencode 1.x and 2.x name their config keys differently.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum Format {
@@ -94,6 +101,8 @@ const AGENT_NOTE: &str = "Local model started by ember. Asks before running comm
 
 /// Add (or refresh) ember's provider and agent in an opencode config, leaving the rest alone.
 pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
+    // an entry in the other format would shadow this one
+    take_out(&mut root);
     let Some(obj) = root.as_object_mut() else {
         bail!("the opencode config is not a JSON object");
     };
@@ -173,21 +182,30 @@ pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
     Ok(root)
 }
 
-/// Take ember's entries out of an opencode config again.
-pub fn unmerge(mut root: Value) -> Value {
+/// Removes ember's provider and agent. True when there were any.
+fn take_out(root: &mut Value) -> bool {
+    let mut found = false;
     if let Some(obj) = root.as_object_mut() {
         for key in ["providers", "provider", "agents", "agent"] {
-            let now_empty = obj
-                .get_mut(key)
-                .and_then(Value::as_object_mut)
-                .is_some_and(|m| m.remove("ember").is_some() && m.is_empty());
-            if now_empty {
-                obj.remove(key);
+            let Some(entries) = obj.get_mut(key).and_then(Value::as_object_mut) else { continue };
+            if entries.remove("ember").is_some() {
+                found = true;
+                if entries.is_empty() {
+                    obj.remove(key);
+                }
             }
         }
-        if obj.get("default_agent") == Some(&json!("ember")) {
-            obj.remove("default_agent");
-        }
+    }
+    found
+}
+
+/// Take ember's entries out of an opencode config again.
+pub fn unmerge(mut root: Value) -> Value {
+    take_out(&mut root);
+    if let Some(obj) = root.as_object_mut()
+        && obj.get("default_agent") == Some(&json!("ember"))
+    {
+        obj.remove("default_agent");
     }
     root
 }
@@ -197,16 +215,32 @@ pub fn launcher_names() -> &'static [&'static str] {
     if cfg!(windows) { &["opencode.exe", "opencode.cmd"] } else { &["opencode"] }
 }
 
+/// The command the desktop app brings along; it is not on PATH.
+fn desktop_command() -> Option<PathBuf> {
+    let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
+    Some(programs.join("OpenCode").join("resources").join("opencode-cli.exe"))
+}
+
 fn ask_opencode(args: &[&str]) -> Option<String> {
-    launcher_names().iter().find_map(|name| {
+    launcher_names().iter().map(PathBuf::from).chain(desktop_command()).find_map(|name| {
         let out = crate::proc::command(name).args(args).output().ok().filter(|o| o.status.success())?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     })
 }
 
-/// The installed opencode's config format, when opencode is on PATH.
+/// The installed opencode's config format. None: there is no opencode.
 pub fn detect_format() -> Option<Format> {
-    format_of_version(&ask_opencode(&["--version"])?)
+    ask_opencode(&["--version"]).and_then(|v| format_of_version(&v)).or_else(|| format_of_folder(&default_dir()))
+}
+
+/// opencode left its config folder but cannot be asked, as with its desktop app: opencode 2 reads
+/// the format of 1 too, so that one is right for both.
+fn format_of_folder(dir: &Path) -> Option<Format> {
+    dir.is_dir().then_some(Format::V1)
+}
+
+fn default_dir() -> PathBuf {
+    paths::user_home().join(".config").join("opencode")
 }
 
 /// "config" line of `opencode debug paths` (1.x prints a table, 2.x can print the path alone).
@@ -223,9 +257,7 @@ pub fn config_dir_from(paths_output: &str) -> Option<PathBuf> {
 
 /// opencode's global config folder: asked from opencode itself, else its documented default.
 fn config_dir() -> PathBuf {
-    ask_opencode(&["debug", "paths"])
-        .and_then(|out| config_dir_from(&out))
-        .unwrap_or_else(|| paths::user_home().join(".config").join("opencode"))
+    ask_opencode(&["debug", "paths"]).and_then(|out| config_dir_from(&out)).unwrap_or_else(default_dir)
 }
 
 fn config_path(dir: &Path) -> PathBuf {
@@ -243,11 +275,24 @@ pub enum Change<'a> {
     Remove,
 }
 
-/// Apply a change to the global opencode config. Returns the file written and whether
-/// comments in it were lost (a backup is kept next to it).
-pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+pub struct Written {
+    pub path: PathBuf,
+    /// The file had comments, which are only in the backup next to it now.
+    pub lost_comments: bool,
+    /// False: everything was in place already and nothing was written.
+    pub changed: bool,
+}
+
+/// Puts the running model into opencode, when there is an opencode. None: there is not.
+pub fn link(running: &State) -> Result<Option<Written>> {
+    let Some(format) = detect_format() else { return Ok(None) };
+    write(&Change::Link { link: &Link::to(running), format, default: false }, None).map(Some)
+}
+
+/// Apply a change to the global opencode config.
+pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
     let path = config_path(&dir.unwrap_or_else(config_dir));
-    let (root, lost_comments) = match std::fs::read_to_string(&path) {
+    let (root, lost_comments, text) = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             let (value, lost) = if let Ok(v) = serde_json::from_str::<Value>(&text) {
                 (v, false)
@@ -256,13 +301,11 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
                     .with_context(|| format!("{} is not valid JSON; fix it or move it away first", path.display()))?;
                 (v, text.contains("//") || text.contains("/*"))
             };
-            let mut backup = path.clone().into_os_string();
-            backup.push(".before-ember");
-            std::fs::write(&backup, &text).with_context(|| format!("cannot back up {}", path.display()))?;
-            (value, lost)
+            (value, lost, Some(text))
         }
-        _ => (json!({}), false),
+        _ => (json!({}), false, None),
     };
+    let before = root.clone();
     let updated = match change {
         Change::Link { link, format, default } => {
             let mut v = merge(root, link, *format)?;
@@ -273,8 +316,19 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
         }
         Change::Remove => unmerge(root),
     };
+    if updated == before {
+        return Ok(Written { path, lost_comments: false, changed: false });
+    }
+    // a file ember wrote before is not the user's own: it must not replace their backup
+    if let Some(text) = text
+        && (lost_comments || !take_out(&mut before.clone()))
+    {
+        let mut backup = path.clone().into_os_string();
+        backup.push(".before-ember");
+        std::fs::write(&backup, &text).with_context(|| format!("cannot back up {}", path.display()))?;
+    }
     paths::save_json(&path, &updated)?;
-    Ok((path, lost_comments))
+    Ok(Written { path, lost_comments, changed: true })
 }
 
 #[cfg(test)]
@@ -365,6 +419,37 @@ mod tests {
         assert_eq!(out["agent"]["ember"]["permission"]["bash"], "ask");
         assert_eq!(out["agent"]["ember"]["permission"]["edit"], "ask");
         assert_eq!(out["agent"]["ember"]["model"], "ember/muse-q3");
+    }
+
+    #[test]
+    fn an_entry_in_the_other_format_is_replaced_and_the_default_agent_stays() {
+        let mut old = merge(json!({}), &LINK, Format::V2).unwrap();
+        old["default_agent"] = json!("ember");
+        let new = merge(old, &Link { alias: "other", ..LINK }, Format::V1).unwrap();
+        assert!(new.get("providers").is_none() && new.get("agents").is_none());
+        assert_eq!(new["agent"]["ember"]["model"], "ember/other");
+        assert_eq!(new["default_agent"], "ember");
+    }
+
+    #[test]
+    fn linking_writes_once_and_keeps_the_users_own_backup() {
+        let dir = std::env::temp_dir().join(format!("ember-opencode-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(format_of_folder(&dir), None, "no opencode here");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(format_of_folder(&dir), Some(Format::V1));
+        std::fs::write(dir.join("opencode.json"), "{ \"model\": \"a/b\" } // mine").unwrap();
+        let link = |alias| {
+            let link = Link { alias, ..LINK };
+            write(&Change::Link { link: &link, format: Format::V1, default: false }, Some(dir.clone())).unwrap()
+        };
+        let first = link("one");
+        assert!(first.changed && first.lost_comments);
+        assert!(!link("one").changed);
+        assert!(link("two").changed);
+        let backup = std::fs::read_to_string(dir.join("opencode.json.before-ember")).unwrap();
+        assert!(backup.ends_with("// mine"), "{backup}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

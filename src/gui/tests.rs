@@ -160,6 +160,31 @@ fn a_start_shows_its_steps_and_then_runs() {
 }
 
 #[test]
+fn the_engine_is_named_as_soon_as_the_first_start_fetched_it() {
+    let (mut s, _, now) = app();
+    s.engine = None;
+    s.press_start("A", false);
+    s.apply(Msg::Started(started("A")), now);
+    assert_eq!(s.engine.as_deref(), Some("b13681"));
+
+    let (mut s, jobs, now) = app();
+    s.press_start("A", false);
+    jobs.take();
+    s.apply(Msg::StartFailed { error: "no".into(), log: String::new() }, now);
+    assert!(matches!(jobs.take()[..], [Job::Refresh]));
+}
+
+#[test]
+fn news_about_opencode_does_not_hide_a_warning() {
+    let (mut s, _, now) = app();
+    s.press_start("A", false);
+    s.apply(Msg::Started(Box::new(Started { on_cpu: true, layers: None, ..*started("A") })), now);
+    s.apply(Msg::Say("It is in opencode.".into()), now);
+    let shown = s.notice.unwrap();
+    assert!(shown.contains("NVIDIA driver") && shown.ends_with("It is in opencode."), "{shown}");
+}
+
+#[test]
 fn a_start_that_left_layers_on_the_cpu_says_so() {
     let (mut s, _, now) = app();
     s.press_start("A", false);
@@ -541,6 +566,10 @@ impl FakeCore {
 }
 
 impl Core for FakeCore {
+    fn link_opencode(&self, running: &State) -> Result<Option<String>> {
+        self.call(format!("link {}", running.model));
+        Ok(Some("It is in opencode.".into()))
+    }
     fn newer(&self) -> Result<Option<Release>> {
         Ok(Some(Release::sample("9.0.0")))
     }
@@ -619,9 +648,14 @@ fn a_start_job_forwards_events_then_the_result() {
     let msgs = run(&core, Job::Start { model: "A".into(), without_draft: true, cancel: Cancel::default() });
     assert!(matches!(
         &msgs[..],
-        [Msg::Event(Event::Step(Step::LoadingModel)), Msg::Event(Event::Step(Step::Ready)), Msg::Started(_)]
+        [
+            Msg::Event(Event::Step(Step::LoadingModel)),
+            Msg::Event(Event::Step(Step::Ready)),
+            Msg::Started(_),
+            Msg::Say(_)
+        ]
     ));
-    assert_eq!(*core.calls.lock().unwrap(), ["start A true"]);
+    assert_eq!(*core.calls.lock().unwrap(), ["start A true", "link A"]);
 }
 
 #[test]

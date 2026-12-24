@@ -8,7 +8,7 @@ use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
-use crate::{install, models, tune};
+use crate::{install, models, opencode, tune};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
@@ -76,6 +76,8 @@ pub trait Core: Send + Sync {
     fn discard(&self, what: &Pending) -> Result<()>;
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started>;
     fn stop(&self) -> Result<Stopped>;
+    /// Puts the running model into opencode's list. What there is to say about it, if anything.
+    fn link_opencode(&self, running: &State) -> Result<Option<String>>;
     fn log_tail(&self, lines: usize) -> String;
     /// A newer ember that this one can install over itself.
     fn newer(&self) -> Result<Option<Release>>;
@@ -229,6 +231,18 @@ impl Core for RealCore {
 
     fn stop(&self) -> Result<Stopped> {
         run::stop()
+    }
+
+    fn link_opencode(&self, running: &State) -> Result<Option<String>> {
+        let Some(done) = opencode::link(running)?.filter(|done| done.changed) else { return Ok(None) };
+        let mut words = format!(
+            "{} is in opencode now. Use it with the \"ember\" agent, which asks before it runs or edits anything.",
+            running.model
+        );
+        if done.lost_comments {
+            words += " Comments in opencode's config are only in the copy next to it now.";
+        }
+        Ok(Some(words))
     }
 
     fn log_tail(&self, lines: usize) -> String {

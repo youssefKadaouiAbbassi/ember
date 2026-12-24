@@ -33,7 +33,7 @@ settings. A model that is running goes on running. Nothing looks for updates whi
 llama.cpp is not inside the setup: the first Start downloads the build for NVIDIA cards (about 660 MB, once).
 Nothing else needs installing except the NVIDIA driver.
 
-This is preview `0.2.0-alpha.4`. It is built and tested on Linux; on a
+This is preview `0.2.0-alpha.5`. It is built and tested on Linux; on a
 real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
 still works from a terminal.
 
@@ -176,6 +176,9 @@ slower. `--vision gpu` puts it on the GPU, which for a 3.9 GB projector next to 
 16 GB card. Many repositories publish two projector files; the plain `F16` one is the one meant for the CPU.
 
 ## opencode
+
+Starting a model in the window puts it into opencode's model list, when opencode is installed (the terminal program or
+the desktop app). Pick the `ember` agent there. The same from a terminal:
 
 ```
 ember opencode            write the setup (starts the default model first if none is running)

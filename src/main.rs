@@ -639,21 +639,23 @@ fn opencode_cmd(
     format: Option<opencode::Format>,
 ) -> Result<()> {
     if remove {
-        let (path, _) = opencode::write(&opencode::Change::Remove, config_dir)?;
-        out!("Removed ember from {}", path.display());
+        let done = opencode::write(&opencode::Change::Remove, config_dir)?;
+        out!("Removed ember from {}", done.path.display());
         return Ok(());
     }
     let format = format.or_else(opencode::detect_format).ok_or_else(|| {
-        anyhow!("opencode was not found on PATH, so its version is unknown: pass --format v1 (opencode 1.x) or --format v2 (2.x)")
+        anyhow!(
+            "opencode was not found, so its version is unknown: pass --format v1 (opencode 1.x) or --format v2 (2.x)"
+        )
     })?;
     let st = match server::running() {
         Some(st) => st,
         None => start(&StartRequest::default())?,
     };
-    let link = opencode::Link { alias: &st.alias, display: &st.model, port: st.port, ctx: st.ctx, vision: st.vision };
-    let (path, lost_comments) = opencode::write(&opencode::Change::Link { link: &link, format, default }, config_dir)?;
-    out!("opencode is set up: {}", path.display());
-    if lost_comments {
+    let link = opencode::Link::to(&st);
+    let done = opencode::write(&opencode::Change::Link { link: &link, format, default }, config_dir)?;
+    out!("opencode is set up: {}", done.path.display());
+    if done.lost_comments {
         out!("  (comments in that file were dropped; the original is next to it as *.before-ember)");
     }
     out!("  agent \"ember\" uses model ember/{} and asks before running commands or editing files.", st.alias);

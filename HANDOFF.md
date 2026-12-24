@@ -4,7 +4,7 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Released: pre-release `v0.2.0-alpha.4` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
+Released: pre-release `v0.2.0-alpha.5` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.
@@ -23,6 +23,11 @@ that it installs only on a click. `ember update` does the same. The download is 
 the new setup runs as `setup-window --install`. Versions up to alpha.3 have no updater. A release needs the asset
 `ember-setup.exe`, or no update is offered. Best fit is now the largest that fits safely; one with its drafter wins only
 when at most an eighth smaller (the owner saw Q2_K recommended over IQ3_S).
+
+alpha.5: Start in the window puts the model into opencode (`opencode::link`), also when only the desktop app is there:
+its config folder is enough, in the format of opencode 1, which 2 reads too (checked with 2.6.7). Only the `ember`
+agent asks before it acts; the same model picked under another agent follows that agent's rules. The engine label is set
+when a start succeeds. On the owner's PC Q3_K_M took 12.3 GB, 0.9 GB less than the estimate in `hf.rs`.
 
 Open for the owner: signing. SignPath Foundation is free for open source, but the owner must apply.
 
