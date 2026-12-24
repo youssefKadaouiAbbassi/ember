@@ -22,6 +22,7 @@ macro_rules! note_part {
 }
 
 mod engine;
+mod events;
 mod gguf;
 mod gpu;
 mod gui;
@@ -31,16 +32,20 @@ mod models;
 mod opencode;
 mod paths;
 mod proc;
+mod run;
 mod server;
 mod tune;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use events::{Cancel, Event};
 use paths::{Config, State};
+use run::StartRequest;
 use serde_json::json;
-use server::{Settings, Spec, Vision};
+use server::{Spec, Vision};
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "ember", version, about = "Run local LLMs at the best speed your GPU allows", max_term_width = 100)]
@@ -255,7 +260,7 @@ fn main() {
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Start { model, ctx, kv, spec, vision, port, extra } => {
-            start(model.as_deref(), ctx, kv, spec, vision, port, extra).map(|_| ())
+            start(&StartRequest { model, ctx, kv, spec, vision, port, extra, without_draft: false }).map(|_| ())
         }
         Cmd::Stop => stop(),
         Cmd::Status => status(),
@@ -319,173 +324,70 @@ fn print_model(m: &paths::ModelEntry, default: bool) {
     }
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-fn default_vision(m: &paths::ModelEntry) -> Vision {
-    if m.mmproj.is_some() { Vision::Cpu } else { Vision::Off }
-}
-
 const GPU_UNUSED: &str = "the engine did not put the model on the GPU. The usual cause is a driver too old for this \
      build: update the NVIDIA driver, or `ember engine install --cuda 12.4`.";
 
-/// True when the model took far less GPU memory than its file size: it is running on the CPU.
-fn gpu_unused(own_mib: u64, model: &std::path::Path) -> bool {
-    let size_mib = std::fs::metadata(model).map_or(0, |m| m.len() >> 20);
-    size_mib > 1024 && own_mib < size_mib / 4
-}
-
-fn port_busy(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
-}
-
-/// The settings to start with: the best measured result that fits right now, else safe defaults.
-fn base_settings(
-    cfg: &Config,
-    m: &paths::ModelEntry,
-    avail: Option<u64>,
-) -> Result<(Settings, Option<tune::RunResult>)> {
-    let Some(t) = tune::TuneFile::load(m) else {
-        note!("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
-        let train = gguf::read(&m.path)?.ctx_train().unwrap_or(u64::MAX);
-        let ctx = u32::try_from(u64::from(cfg.min_ctx).min(train)).unwrap_or(cfg.min_ctx);
-        return Ok((Settings { ctx, kv: "f16".into(), spec: Spec::None, vision: default_vision(m) }, None));
-    };
-    let pick = tune::choose(&t.results, avail, cfg.min_ctx).or_else(|| {
-        note!("warning: other programs hold more GPU memory than when this model was tuned;");
-        note!("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
-        (0..t.results.len())
-            .filter(|&i| t.results[i].usable())
-            .min_by_key(|&i| t.results[i].own_vram_mib.unwrap_or(u64::MAX))
-    });
-    let Some(i) = pick else {
-        bail!("the last `ember tune` found no working settings for {}; run it again", m.name);
-    };
-    Ok((t.results[i].settings.clone(), Some(t.results[i].clone())))
-}
-
-fn start(
-    model: Option<&str>,
-    ctx: Option<u32>,
-    kv: Option<String>,
-    spec: Option<Spec>,
-    vision: Option<Vision>,
-    port: Option<u16>,
-    extra: Vec<String>,
-) -> Result<State> {
-    let mut cfg = Config::load()?;
-    if let Some(st) = server::running() {
-        if model.is_none_or(|q| st.model.to_lowercase().contains(&q.to_lowercase())) {
-            out!("{} is already running at http://127.0.0.1:{}/v1", st.model, st.port);
-            return Ok(st);
+/// Shows what a core operation reports, the way 0.1 printed it.
+fn print_event(meter: &RefCell<Option<http::Meter>>, event: Event) {
+    match event {
+        Event::Note(line) => note!("{line}"),
+        Event::File(name) => *meter.borrow_mut() = Some(http::Meter::new(name)),
+        Event::Progress { done, total } => {
+            if let Some(m) = meter.borrow_mut().as_mut() {
+                m.tick(done, total);
+            }
         }
-        bail!("{} is running; `ember stop` first", st.model);
+        Event::Step(_) => {}
     }
-    let m = models::resolve(&mut cfg, model)?;
-    if !m.path.is_file() {
-        bail!("model file is missing: {}", m.path.display());
-    }
-    let (engine_name, eng) = engine::active(&mut cfg)?;
-    let caps = engine::caps(&eng)?;
-    let port = port.unwrap_or(cfg.port);
-    if port_busy(port) {
-        bail!("port {port} is already in use by another program; pass --port or change \"port\" in ember's config");
-    }
+}
 
-    let gpu = gpu::query(cfg.gpu_index);
-    let avail = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
-    let overridden = ctx.is_some() || kv.is_some() || spec.is_some() || vision.is_some();
-    let (mut settings, measured) = base_settings(&cfg, &m, avail)?;
-    if let Some(v) = ctx {
-        settings.ctx = v;
+fn start(req: &StartRequest) -> Result<State> {
+    if let Some(st) = server::running()
+        && req.model.as_deref().is_none_or(|q| st.model.to_lowercase().contains(&q.to_lowercase()))
+    {
+        out!("{} is already running at http://127.0.0.1:{}/v1", st.model, st.port);
+        return Ok(st);
     }
-    if let Some(v) = kv {
-        settings.kv = v;
-    }
-    if let Some(v) = spec {
-        settings.spec = v;
-    }
-    if let Some(v) = vision {
-        settings.vision = v;
-    }
+    let overridden = req.ctx.is_some() || req.kv.is_some() || req.spec.is_some() || req.vision.is_some();
+    let meter = RefCell::new(None);
+    let s = run::start(req, &Cancel::default(), &|e| print_event(&meter, e))?;
+    let (state, port) = (&s.state, s.state.port);
 
-    let alias = paths::slug(&m.name);
-    let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
-    args.extend(extra);
-    let log = paths::logs_dir().join("server.log");
-    note!("Starting {} ({}) on engine {engine_name} ...", m.name, settings.label());
-    let began = Instant::now();
-    let mut child = server::spawn(&eng.server, &args, &log)?;
-    let state = State {
-        pid: child.id(),
-        port,
-        model: m.name.clone(),
-        alias,
-        engine: engine_name,
-        ctx: settings.ctx,
-        label: settings.label(),
-        vision: settings.vision != Vision::Off,
-        args,
-        started_unix: now_unix(),
-        log: log.clone(),
-    };
-    // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
-    state.save()?;
-    if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15)) {
-        server::stop_all().ok();
-        return Err(e);
-    }
-
-    out!("Running {} in {:.0} s", m.name, began.elapsed().as_secs_f64());
-    out!("  settings: {}{}", settings.label(), if state.vision { ", image input on" } else { "" });
-    if let (Some(r), false) = (&measured, overridden) {
+    out!("Running {} in {:.0} s", state.model, s.seconds);
+    out!("  settings: {}{}", s.settings.label(), if state.vision { ", image input on" } else { "" });
+    if let (Some(r), false) = (&s.measured, overridden) {
         out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
     out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
-    let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
-    if let Some((on_gpu, all)) = server::parse_offload(&log_text)
+    if let Some((on_gpu, all)) = s.layers
         && on_gpu < all
     {
         out!("  warning:  only {on_gpu} of {all} layers fit on the GPU; the rest runs on the CPU and is slower");
     }
-    if let Some(g) = gpu::query(cfg.gpu_index) {
+    if let Some(g) = &s.gpu_after {
         out!("  GPU:      {} of {} MiB in use", g.used_mib, g.total_mib);
-        let own = g.used_mib.saturating_sub(gpu.as_ref().map_or(0, |b| b.used_mib));
-        if gpu_unused(own, &m.path) {
+        if s.on_cpu {
             out!("  warning:  {GPU_UNUSED}");
         }
     }
-    if gpu::shared_mib(state.pid).is_some_and(|mib| mib > 300) {
+    if s.shared_mib.is_some_and(|mib| mib > 300) {
         out!(
             "  warning:  the model overflowed into system RAM (shared GPU memory). It will be slow and the PC may stutter."
         );
         out!("            `ember stop`, close GPU-heavy programs, then `ember tune` again.");
     }
     out!("  stop:     ember stop");
-    Ok(state)
+    Ok(s.state)
 }
 
 fn stop() -> Result<()> {
-    let cfg = Config::load()?;
-    let before = gpu::query(cfg.gpu_index);
-    let killed = server::stop_all()?;
-    if killed.is_empty() {
+    let s = run::stop()?;
+    if s.killed.is_empty() {
         out!("Nothing is running.");
         return Ok(());
     }
-    // the driver returns the memory a moment after the process is gone
-    let mut after = gpu::query(cfg.gpu_index);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5)
-        && after.as_ref().zip(before.as_ref()).is_some_and(|(a, b)| a.used_mib + 500 > b.used_mib)
-    {
-        std::thread::sleep(Duration::from_millis(300));
-        after = gpu::query(cfg.gpu_index);
-    }
-    out!("Stopped ({} process{}).", killed.len(), if killed.len() == 1 { "" } else { "es" });
-    if let (Some(b), Some(a)) = (before, after) {
+    out!("Stopped ({} process{}).", s.killed.len(), if s.killed.len() == 1 { "" } else { "es" });
+    if let (Some(b), Some(a)) = (s.before, s.after) {
         out!("GPU memory in use: {} -> {} MiB of {}", b.used_mib, a.used_mib, a.total_mib);
     }
     Ok(())
@@ -494,7 +396,7 @@ fn stop() -> Result<()> {
 fn status() -> Result<()> {
     let cfg = Config::load()?;
     if let Some(st) = server::running() {
-        let up = now_unix().saturating_sub(st.started_unix);
+        let up = run::now_unix().saturating_sub(st.started_unix);
         let health = if server::healthy(st.port) { "ready" } else { "loading or not answering" };
         out!("Running: {} ({health})", st.model);
         out!("  settings: {}{}", st.label, if st.vision { ", image input on" } else { "" });
@@ -534,9 +436,10 @@ fn tune_cmd(
         bail!("{} is running; `ember stop` first (tuning needs the GPU to itself)", st.model);
     }
     let m = models::resolve(&mut cfg, model)?;
-    let (engine_name, eng) = engine::active(&mut cfg)?;
+    let meter = RefCell::new(None);
+    let (engine_name, eng) = engine::active(&mut cfg, &Cancel::default(), &|e| print_event(&meter, e))?;
     let caps = engine::caps(&eng)?;
-    if port_busy(cfg.port) {
+    if run::port_busy(cfg.port) {
         bail!("port {} is in use by another program; change \"port\" in ember's config", cfg.port);
     }
     let meta = gguf::read(&m.path)?;
@@ -561,7 +464,7 @@ fn tune_cmd(
     }
     let gpu = gpu::query(cfg.gpu_index);
     let avail_mib = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
-    let vision = vision.unwrap_or_else(|| default_vision(&m));
+    let vision = vision.unwrap_or_else(|| run::default_vision(&m));
     let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
 
     note!("Tuning {} on engine {engine_name}", m.name);
@@ -595,12 +498,12 @@ fn tune_cmd(
         gpu: gpu.as_ref().map_or_default(|g| g.name.clone()),
         total_mib: gpu.as_ref().map(|g| g.total_mib),
         base_used_mib: gpu.as_ref().map(|g| g.used_mib),
-        tuned_unix: now_unix(),
+        tuned_unix: run::now_unix(),
         results,
     };
     paths::save_json(&paths::tune_file(&m.name), &file)?;
     tune::print_table(&file.results, chosen, avail_mib);
-    if file.results.first().is_some_and(|r| r.own_vram_mib.is_some_and(|own| gpu_unused(own, &m.path))) {
+    if file.results.first().is_some_and(|r| r.own_vram_mib.is_some_and(|own| run::gpu_unused(own, &m.path))) {
         out!("\nwarning: {GPU_UNUSED}");
     }
     match chosen {
@@ -708,7 +611,7 @@ fn opencode_cmd(
     })?;
     let st = match server::running() {
         Some(st) => st,
-        None => start(None, None, None, None, None, None, Vec::new())?,
+        None => start(&StartRequest::default())?,
     };
     let link = opencode::Link { alias: &st.alias, display: &st.model, port: st.port, ctx: st.ctx, vision: st.vision };
     let (path, lost_comments) = opencode::write(&opencode::Change::Link { link: &link, format, default }, config_dir)?;
@@ -777,7 +680,9 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
     let mut cfg = Config::load()?;
     match cmd {
         EngineCmd::Install { tag, stable, backend, cuda, repo } => {
-            let name = engine::install(&mut cfg, &engine::InstallOpts { repo, tag, stable, backend, cuda })?;
+            let opts = engine::InstallOpts { repo, tag, stable, backend, cuda };
+            let meter = RefCell::new(None);
+            let name = engine::install(&mut cfg, &opts, &Cancel::default(), &|e| print_event(&meter, e))?;
             out!("Engine {name} is installed and active.");
             if server::running().is_some() {
                 out!("The running model still uses the previous engine until you `ember stop` and `ember start`.");
@@ -814,7 +719,6 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::{Cli, Cmd};
     use clap::Parser;

@@ -2,7 +2,7 @@
 
 use crate::gguf;
 use crate::paths::{Config, ModelEntry};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -97,22 +97,25 @@ pub fn add(
     }
     let (found_proj, found_draft) = discover(&path);
     let name = name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    let old = cfg.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
-    let entry = ModelEntry {
-        name: name.clone(),
-        path: path.clone(),
-        mmproj: mmproj.or(found_proj),
-        draft: draft.or(found_draft),
-        repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
-        extra_args: old.map_or_default(|m| m.extra_args),
-    };
-    cfg.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);
-    cfg.models.push(entry.clone());
-    if cfg.default_model.is_none() {
-        cfg.default_model = Some(name);
-    }
-    cfg.save()?;
-    Ok(entry)
+    let mut made = None;
+    *cfg = Config::update(|c| {
+        let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
+        let entry = ModelEntry {
+            name: name.clone(),
+            path: path.clone(),
+            mmproj: mmproj.or(found_proj),
+            draft: draft.or(found_draft),
+            repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
+            extra_args: old.map_or_default(|m| m.extra_args),
+        };
+        c.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);
+        c.models.push(entry.clone());
+        if c.default_model.is_none() {
+            c.default_model = Some(name);
+        }
+        made = Some(entry);
+    })?;
+    made.context("the model was not saved")
 }
 
 /// Find a model by name (exact, then unique partial match) or by file path.

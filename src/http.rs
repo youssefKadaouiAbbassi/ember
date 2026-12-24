@@ -1,5 +1,6 @@
 //! Small HTTP helpers shared by the GitHub, Hugging Face and local-server calls.
 
+use crate::events::Cancel;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -56,8 +57,55 @@ pub fn human_size(bytes: u64) -> String {
     if gb >= 1.0 { format!("{gb:.2} GB") } else { format!("{:.0} MB", bytes as f64 / 1e6) }
 }
 
+/// Prints one download's progress line on the terminal, at most twice a second.
+pub struct Meter {
+    name: String,
+    start: Instant,
+    last: Instant,
+    first: Option<u64>,
+}
+
+impl Meter {
+    pub fn new(name: impl Into<String>) -> Meter {
+        Meter { name: name.into(), start: Instant::now(), last: Instant::now(), first: None }
+    }
+
+    /// Takes what `download` reports: bytes done and the full size (0 while unknown).
+    pub fn tick(&mut self, done: u64, total: u64) {
+        let name = &self.name;
+        let first = *self.first.get_or_insert(done);
+        if total > 0 && done >= total {
+            note!("\r  {name}: done, {}{}", human_size(done), " ".repeat(40));
+            return;
+        }
+        if self.last.elapsed() <= Duration::from_millis(500) {
+            return;
+        }
+        self.last = Instant::now();
+        let speed = done.saturating_sub(first) as f64 / 1e6 / self.start.elapsed().as_secs_f64().max(0.001);
+        if total > 0 {
+            note_part!(
+                "\r  {name}: {:>5.1}%  {} / {}  {speed:.0} MB/s   ",
+                done as f64 * 100.0 / total as f64,
+                human_size(done),
+                human_size(total)
+            );
+        } else {
+            note_part!("\r  {name}: {}  {speed:.0} MB/s   ", human_size(done));
+        }
+    }
+}
+
 /// Download `url` to `dest`, resuming a partial `.part` file. Returns the SHA-256 of the whole file.
-pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> {
+/// `progress` gets the bytes done and the full size (0 while unknown) after every piece; its last
+/// call, once the file is in place, has both equal. A cancelled download keeps its `.part` file.
+pub fn download(
+    url: &str,
+    dest: &Path,
+    bearer: Option<&str>,
+    cancel: &Cancel,
+    progress: &dyn Fn(u64, u64),
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
@@ -82,7 +130,7 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
         // the partial file is already complete, or no longer matches: start over
         416 => {
             std::fs::remove_file(&part).ok();
-            return download(url, dest, bearer);
+            return download(url, dest, bearer, cancel, progress);
         }
         401 | 403 => {
             bail!("{url} needs a login (HTTP {status}): set HF_TOKEN to a Hugging Face token")
@@ -112,7 +160,7 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 1 << 20];
-    let (start, mut last, mut done) = (Instant::now(), Instant::now(), have);
+    let mut done = have;
     loop {
         let n = reader
             .read(&mut buf)
@@ -123,33 +171,88 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
         file.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
         done += n as u64;
-        if last.elapsed() > Duration::from_millis(500) {
-            last = Instant::now();
-            let speed = (done - have) as f64 / 1e6 / start.elapsed().as_secs_f64().max(0.001);
-            if let Some(t) = total {
-                note_part!(
-                    "\r  {name}: {:>5.1}%  {} / {}  {speed:.0} MB/s   ",
-                    done as f64 * 100.0 / t as f64,
-                    human_size(done),
-                    human_size(t)
-                );
-            } else {
-                note_part!("\r  {name}: {}  {speed:.0} MB/s   ", human_size(done));
-            }
+        if total.is_none_or(|t| done < t) {
+            progress(done, total.unwrap_or(0));
+        }
+        if cancel.is_cancelled() {
+            file.flush()?;
+            bail!("download of {name} was cancelled; what arrived is kept and the next try continues from it");
         }
     }
     file.flush()?;
     drop(file);
-    note!("\r  {name}: done, {}{}", human_size(done), " ".repeat(40));
     if let Some(t) = total
         && done != t
     {
         bail!("download of {name} stopped at {done} of {t} bytes; run the same command again to resume");
     }
     std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
+    progress(done, done);
     let mut hex = String::new();
     for byte in hasher.finalize() {
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader};
+
+    const CHUNK: usize = 64 << 10;
+
+    /// Serves one request: three chunks of 64 KiB, a pause between them, with Content-Length.
+    fn serve() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 3 * CHUNK);
+            let _ = stream.write_all(head.as_bytes());
+            for _ in 0..3 {
+                if stream.write_all(&vec![7u8; CHUNK]).and_then(|()| stream.flush()).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        url
+    }
+
+    fn dest(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ember-http-test-{}-{name}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        dir.join("file.bin")
+    }
+
+    #[test]
+    fn a_cancelled_download_stops_and_keeps_its_part_file() {
+        let (url, dest, cancel) = (serve(), dest("cancel"), Cancel::default());
+        let err = download(&url, &dest, None, &cancel, &|done, _| {
+            if done > 0 {
+                cancel.cancel();
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(dest.with_extension("bin.part").exists() && !dest.exists());
+    }
+
+    #[test]
+    fn progress_ends_at_the_full_size() {
+        let (url, dest) = (serve(), dest("progress"));
+        let calls = RefCell::new(Vec::new());
+        download(&url, &dest, None, &Cancel::default(), &|done, total| calls.borrow_mut().push((done, total))).unwrap();
+        let calls = calls.into_inner();
+        assert!(calls.len() >= 2, "more than the final call: {calls:?}");
+        assert_eq!(calls.last(), Some(&(196_608, 196_608)));
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 196_608);
+    }
 }

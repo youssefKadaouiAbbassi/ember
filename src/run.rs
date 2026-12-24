@@ -1,0 +1,305 @@
+//! Starting and stopping a model. Nothing here prints: progress goes out as events, so the
+//! command line and the window can each show it their own way.
+
+use crate::events::{Cancel, Event, Step};
+use crate::gpu::{self, Gpu};
+use crate::paths::{self, Config, ModelEntry, State};
+use crate::server::{self, Settings, Spec, Vision};
+use crate::{engine, gguf, models, tune};
+use anyhow::{Result, bail};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// What to start. Every `None` means "what ember would pick".
+#[derive(Clone, Debug, Default)]
+pub struct StartRequest {
+    pub model: Option<String>,
+    pub ctx: Option<u32>,
+    pub kv: Option<String>,
+    pub spec: Option<Spec>,
+    pub vision: Option<Vision>,
+    pub port: Option<u16>,
+    /// Extra llama-server arguments for this run only.
+    pub extra: Vec<String>,
+    /// Leave the draft model out even when the measured best uses it.
+    pub without_draft: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Started {
+    pub state: State,
+    pub settings: Settings,
+    /// The measured result these settings came from, when they came from one.
+    pub measured: Option<tune::RunResult>,
+    pub gpu_after: Option<Gpu>,
+    /// Layers on the GPU / all layers, when the engine reports it.
+    pub layers: Option<(u32, u32)>,
+    /// System RAM used as overflow GPU memory (Windows only).
+    pub shared_mib: Option<u64>,
+    pub seconds: f64,
+    /// The model took far less GPU memory than its size: it is running on the CPU.
+    pub on_cpu: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stopped {
+    pub killed: Vec<u32>,
+    pub before: Option<Gpu>,
+    pub after: Option<Gpu>,
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+pub fn default_vision(m: &ModelEntry) -> Vision {
+    if m.mmproj.is_some() { Vision::Cpu } else { Vision::Off }
+}
+
+/// True when the model took far less GPU memory than its file size: it is running on the CPU.
+pub fn gpu_unused(own_mib: u64, model: &std::path::Path) -> bool {
+    let size_mib = std::fs::metadata(model).map_or(0, |m| m.len() >> 20);
+    size_mib > 1024 && own_mib < size_mib / 4
+}
+
+pub fn port_busy(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
+fn uses_draft_model(spec: Spec) -> bool {
+    match spec {
+        Spec::None | Spec::Ngram => false,
+        Spec::Draft | Spec::DraftCpu => true,
+    }
+}
+
+/// The settings to start with: the best measured result that fits right now (the one needing the
+/// least memory when none fits), else safe defaults for a model that was never measured.
+/// The second value is the measured result the settings were taken from unchanged.
+pub fn pick_settings(
+    cfg: &Config,
+    model: &ModelEntry,
+    tuned: Option<&tune::TuneFile>,
+    avail: Option<u64>,
+    without_draft: bool,
+) -> Result<(Settings, Option<tune::RunResult>)> {
+    let Some(tuned) = tuned else {
+        let train = gguf::read(&model.path)?.ctx_train().unwrap_or(u64::MAX);
+        let ctx = u32::try_from(u64::from(cfg.min_ctx).min(train)).unwrap_or(cfg.min_ctx);
+        return Ok((Settings { ctx, kv: "f16".into(), spec: Spec::None, vision: default_vision(model) }, None));
+    };
+    let plain: Vec<tune::RunResult> =
+        tuned.results.iter().filter(|r| !uses_draft_model(r.settings.spec)).cloned().collect();
+    let results = if without_draft && plain.iter().any(tune::RunResult::usable) { &plain } else { &tuned.results };
+    let pick = tune::choose(results, avail, cfg.min_ctx).or_else(|| {
+        (0..results.len()).filter(|&i| results[i].usable()).min_by_key(|&i| results[i].own_vram_mib.unwrap_or(u64::MAX))
+    });
+    let Some(best) = pick.map(|i| &results[i]) else {
+        bail!("the last `ember tune` found no working settings for {}; run it again", model.name);
+    };
+    if without_draft && uses_draft_model(best.settings.spec) {
+        // only drafter runs were measured: take that context, drop the drafter
+        let plain = Settings {
+            ctx: best.settings.ctx,
+            kv: best.settings.kv.clone(),
+            spec: Spec::None,
+            vision: best.settings.vision,
+        };
+        return Ok((plain, None));
+    }
+    Ok((best.settings.clone(), Some(best.clone())))
+}
+
+/// Start a model and wait until it answers. Installs the default engine first when there is none.
+/// Cancelling stops the download or the load and returns an error.
+pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
+    let note = |text: &str| on(Event::Note(text.to_string()));
+    let mut cfg = Config::load()?;
+    if let Some(st) = server::running() {
+        bail!("{} is running; `ember stop` first", st.model);
+    }
+    let m = models::resolve(&mut cfg, req.model.as_deref())?;
+    if !m.path.is_file() {
+        bail!("model file is missing: {}", m.path.display());
+    }
+    let (engine_name, eng) = engine::active(&mut cfg, cancel, on)?;
+    let caps = engine::caps(&eng)?;
+    let port = req.port.unwrap_or(cfg.port);
+    if port_busy(port) {
+        bail!("port {port} is already in use by another program; pass --port or change \"port\" in ember's config");
+    }
+
+    let gpu = gpu::query(cfg.gpu_index);
+    let avail = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
+    let tuned = tune::TuneFile::load(&m);
+    if tuned.is_none() {
+        note("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
+    }
+    let (mut settings, measured) = pick_settings(&cfg, &m, tuned.as_ref(), avail, req.without_draft)?;
+    if measured.as_ref().is_some_and(|r| !r.fits(avail)) {
+        note("warning: other programs hold more GPU memory than when this model was tuned;");
+        note("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
+    }
+    if let Some(v) = req.ctx {
+        settings.ctx = v;
+    }
+    if let Some(v) = &req.kv {
+        settings.kv.clone_from(v);
+    }
+    if let Some(v) = req.spec {
+        settings.spec = v;
+    }
+    if let Some(v) = req.vision {
+        settings.vision = v;
+    }
+
+    let alias = paths::slug(&m.name);
+    let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
+    args.extend(req.extra.iter().cloned());
+    let log = paths::logs_dir().join("server.log");
+    if cancel.is_cancelled() {
+        bail!("starting was cancelled");
+    }
+    on(Event::Note(format!("Starting {} ({}) on engine {engine_name} ...", m.name, settings.label())));
+    on(Event::Step(Step::LoadingModel));
+    let began = Instant::now();
+    let mut child = server::spawn(&eng.server, &args, &log)?;
+    let mut state = State {
+        pid: child.id(),
+        port,
+        model: m.name.clone(),
+        alias,
+        engine: engine_name,
+        ctx: settings.ctx,
+        label: settings.label(),
+        vision: settings.vision != Vision::Off,
+        args,
+        started_unix: now_unix(),
+        log: log.clone(),
+        own_mib: None,
+    };
+    // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
+    state.save()?;
+    if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15), cancel) {
+        server::stop_all().ok();
+        return Err(e);
+    }
+    let seconds = began.elapsed().as_secs_f64();
+
+    let gpu_after = gpu::query(cfg.gpu_index);
+    state.own_mib = gpu_after.as_ref().zip(gpu.as_ref()).map(|(a, b)| a.used_mib.saturating_sub(b.used_mib));
+    state.save()?;
+    let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    let started = Started {
+        on_cpu: state.own_mib.is_some_and(|own| gpu_unused(own, &m.path)),
+        shared_mib: gpu::shared_mib(state.pid),
+        layers: server::parse_offload(&log_text),
+        state,
+        settings,
+        measured,
+        gpu_after,
+        seconds,
+    };
+    on(Event::Step(Step::Ready));
+    Ok(started)
+}
+
+/// Stop every engine process ember knows of and wait for the card to get its memory back.
+/// `killed` is empty when nothing was running.
+pub fn stop() -> Result<Stopped> {
+    let cfg = Config::load()?;
+    let before = gpu::query(cfg.gpu_index);
+    let killed = server::stop_all()?;
+    if killed.is_empty() {
+        return Ok(Stopped { killed, before: before.clone(), after: before });
+    }
+    // the driver returns the memory a moment after the process is gone
+    let mut after = gpu::query(cfg.gpu_index);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5)
+        && after.as_ref().zip(before.as_ref()).is_some_and(|(a, b)| a.used_mib + 500 > b.used_mib)
+    {
+        std::thread::sleep(Duration::from_millis(300));
+        after = gpu::query(cfg.gpu_index);
+    }
+    Ok(Stopped { killed, before, after })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(spec: Spec, tps: f64) -> tune::RunResult {
+        tune::RunResult {
+            settings: Settings { ctx: 65536, kv: "f16".into(), spec, vision: Vision::Off },
+            ok: true,
+            error: None,
+            gen_tps: tps,
+            prompt_tps: 0.0,
+            own_vram_mib: Some(14000),
+            shared_mib: None,
+            spilled: false,
+            offload: None,
+            load_secs: 1.0,
+        }
+    }
+
+    fn tuned(results: Vec<tune::RunResult>) -> tune::TuneFile {
+        tune::TuneFile {
+            model_path: "/m/model.gguf".into(),
+            model_size: 0,
+            engine: "e".into(),
+            gpu: "g".into(),
+            total_mib: Some(16380),
+            base_used_mib: Some(300),
+            tuned_unix: 0,
+            results,
+        }
+    }
+
+    fn entry(path: &std::path::Path) -> ModelEntry {
+        ModelEntry { name: "m".into(), path: path.into(), draft: Some("/m/draft.gguf".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn without_draft_drops_the_drafter_from_a_measured_pick() {
+        let cfg = Config::default();
+        let m = entry(std::path::Path::new("/m/model.gguf"));
+        let t = tuned(vec![result(Spec::Draft, 40.0), result(Spec::None, 21.0)]);
+        let (s, r) = pick_settings(&cfg, &m, Some(&t), Some(16000), true).unwrap();
+        assert_eq!((s.spec, r.unwrap().gen_tps), (Spec::None, 21.0));
+        let (s, r) = pick_settings(&cfg, &m, Some(&t), Some(16000), false).unwrap();
+        assert_eq!((s.spec, r.unwrap().gen_tps), (Spec::Draft, 40.0));
+    }
+
+    #[test]
+    fn without_draft_and_only_drafter_results_runs_the_pick_plain() {
+        let cfg = Config::default();
+        let m = entry(std::path::Path::new("/m/model.gguf"));
+        let t = tuned(vec![result(Spec::Draft, 40.0), result(Spec::DraftCpu, 30.0)]);
+        let (s, r) = pick_settings(&cfg, &m, Some(&t), Some(16000), true).unwrap();
+        assert_eq!((s.ctx, s.spec), (65536, Spec::None));
+        assert!(r.is_none(), "that combination was never measured");
+    }
+
+    #[test]
+    fn an_untuned_model_gets_safe_defaults() {
+        let dir = std::env::temp_dir().join(format!("ember-run-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("muse.gguf");
+        std::fs::write(&path, crate::gguf::tests::sample("muse", 8192)).unwrap();
+        let cfg = Config { min_ctx: 16384, ..Config::default() };
+        let (s, r) = pick_settings(&cfg, &entry(&path), None, Some(16000), false).unwrap();
+        assert_eq!((s.ctx, s.kv.as_str(), s.spec, s.vision), (8192, "f16", Spec::None, Vision::Off));
+        assert!(r.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nothing_usable_in_the_tuning_is_an_error() {
+        let mut bad = result(Spec::None, 20.0);
+        bad.ok = false;
+        let m = entry(std::path::Path::new("/m/model.gguf"));
+        assert!(pick_settings(&Config::default(), &m, Some(&tuned(vec![bad])), Some(16000), false).is_err());
+    }
+}

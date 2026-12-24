@@ -1,5 +1,6 @@
 //! Hugging Face: find GGUF models, list a repository's files, download with resume and checksum.
 
+use crate::events::Cancel;
 use crate::http;
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
@@ -209,7 +210,9 @@ fn fetch(repo: &str, f: &RepoFile, dir: &std::path::Path) -> Result<PathBuf> {
         return Ok(dest);
     }
     let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", f.path);
-    let sum = http::download(&url, &dest, token().as_deref())?;
+    let meter = std::cell::RefCell::new(http::Meter::new(dest.file_name().unwrap_or_default().to_string_lossy()));
+    let show = |done, total| meter.borrow_mut().tick(done, total);
+    let sum = http::download(&url, &dest, token().as_deref(), &Cancel::default(), &show)?;
     if let Some(want) = &f.sha256
         && !want.eq_ignore_ascii_case(&sum)
     {

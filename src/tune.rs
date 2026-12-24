@@ -2,6 +2,7 @@
 //! and stability for each, and pick the fastest one that is safe.
 
 use crate::engine::Caps;
+use crate::events::Cancel;
 use crate::gpu;
 use crate::paths::{self, ModelEntry};
 use crate::server::{self, Settings, Spec, Vision};
@@ -363,14 +364,15 @@ impl Runner<'_> {
         let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
             let mut child = server::spawn(self.server, &args, &log)?;
             let sampler = gpu::Sampler::start(self.gpu_index, child.id());
-            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15)).and_then(|()| {
-                r.load_secs = start.elapsed().as_secs_f64();
-                let speed = bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu));
-                match child.try_wait() {
-                    Ok(Some(status)) => Err(anyhow!("the engine crashed ({status})")),
-                    _ => speed,
-                }
-            });
+            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15), &Cancel::default())
+                .and_then(|()| {
+                    r.load_secs = start.elapsed().as_secs_f64();
+                    let speed = bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu));
+                    match child.try_wait() {
+                        Ok(Some(status)) => Err(anyhow!("the engine crashed ({status})")),
+                        _ => speed,
+                    }
+                });
             let peaks = sampler.finish();
             child.kill().ok();
             child.wait().ok();

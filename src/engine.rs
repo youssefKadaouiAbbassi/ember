@@ -1,6 +1,7 @@
 //! Engines: llama.cpp `llama-server` builds, downloaded from GitHub releases or added from disk.
 //! Flags change between builds, so ember reads each build's `--help` and only uses what it has.
 
+use crate::events::{Cancel, Event, Step};
 use crate::http;
 use crate::paths::{self, Config, EngineEntry};
 use anyhow::{Context, Result, anyhow, bail};
@@ -226,7 +227,7 @@ impl Default for InstallOpts {
 }
 
 /// Download a build, unpack it, check that it runs and make it the active engine.
-pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
+pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
     let api = format!("https://api.github.com/repos/{}", opts.repo);
     let os = Os::current();
     let pick = |rel: &serde_json::Value| {
@@ -275,16 +276,20 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
     let dir = paths::engines_dir().join(&name);
 
     if find_file(&dir, server_file_name()).is_none() {
-        note!("Downloading engine {name} from {}", opts.repo);
+        on(Event::Note(format!("Downloading engine {name} from {}", opts.repo)));
+        let fetch = |file: &str, to: &Path| {
+            on(Event::File(file.to_string()));
+            http::download(&url_of(file)?, to, None, cancel, &|done, total| on(Event::Progress { done, total }))
+        };
         let tmp = paths::engines_dir().join("_download");
         let main_archive = tmp.join(&picked.main);
-        http::download(&url_of(&picked.main)?, &main_archive, None)?;
+        fetch(&picked.main, &main_archive)?;
         extract(&main_archive, &dir).with_context(|| format!("cannot unpack {}", picked.main))?;
         let server = find_file(&dir, server_file_name())
             .ok_or_else(|| anyhow!("{} has no {}", picked.main, server_file_name()))?;
         if let Some(rt) = &picked.runtime {
             let rt_archive = tmp.join(rt);
-            http::download(&url_of(rt)?, &rt_archive, None)?;
+            fetch(rt, &rt_archive)?;
             let rt_dir = dir.join("_runtime");
             extract(&rt_archive, &rt_dir).with_context(|| format!("cannot unpack {rt}"))?;
             flatten_into(&rt_dir, server.parent().unwrap_or(&dir))?;
@@ -293,9 +298,11 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
     }
     let server = find_file(&dir, server_file_name()).context("engine has no server binary")?;
     probe(&server)?;
-    cfg.engines.insert(name.clone(), EngineEntry { server, tag, source: opts.repo.clone() });
-    cfg.engine = Some(name.clone());
-    cfg.save()?;
+    let entry = EngineEntry { server, tag, source: opts.repo.clone() };
+    *cfg = Config::update(|c| {
+        c.engines.insert(name.clone(), entry);
+        c.engine = Some(name.clone());
+    })?;
     Ok(name)
 }
 
@@ -333,7 +340,7 @@ pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
 }
 
 /// The active engine, installing the newest llama.cpp build first when there is none.
-pub fn active(cfg: &mut Config) -> Result<(String, EngineEntry)> {
+pub fn active(cfg: &mut Config, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<(String, EngineEntry)> {
     if let Some(name) = &cfg.engine
         && let Some(e) = cfg.engines.get(name)
     {
@@ -342,8 +349,9 @@ pub fn active(cfg: &mut Config) -> Result<(String, EngineEntry)> {
         }
         return Ok((name.clone(), e.clone()));
     }
-    note!("No engine installed yet.");
-    let name = install(cfg, &InstallOpts::default())?;
+    on(Event::Note("No engine installed yet.".into()));
+    on(Event::Step(Step::FetchingEngine));
+    let name = install(cfg, &InstallOpts::default(), cancel, on)?;
     Ok((name.clone(), cfg.engines[&name].clone()))
 }
 

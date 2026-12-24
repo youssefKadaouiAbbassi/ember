@@ -1,6 +1,7 @@
 //! Building the llama-server command line, starting it detached, and stopping it for good.
 
 use crate::engine::Caps;
+use crate::events::Cancel;
 use crate::paths::{self, ModelEntry, State};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -202,9 +203,15 @@ pub fn healthy(port: u16) -> bool {
 }
 
 /// Wait until the model is loaded and the server answers, or explain why it did not.
-pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration) -> Result<()> {
+/// Cancelling stops the engine and ends the wait with an error that says so.
+pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration, cancel: &Cancel) -> Result<()> {
     let start = Instant::now();
     loop {
+        if cancel.is_cancelled() {
+            child.kill().ok();
+            child.wait().ok();
+            bail!("loading was cancelled");
+        }
         if let Some(status) = child.try_wait()? {
             bail!(
                 "the engine stopped while loading ({status}). Last lines of {}:\n{}",
@@ -374,6 +381,28 @@ mod tests {
         assert!(build_args(&caps, &bare, &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
         assert!(build_args(&Caps::default(), &model(), &s(Spec::Ngram, Vision::Off), 1, "m", 0).is_err());
         assert!(build_args(&Caps::default(), &model(), &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
+    }
+
+    #[test]
+    fn a_path_with_spaces_and_accents_stays_one_argument() {
+        let mut m = model();
+        m.path = "C:/Users/Zoé/My Models/x.gguf".into();
+        let s = Settings { ctx: 8192, kv: "f16".into(), spec: Spec::None, vision: Vision::Off };
+        let a = build_args(&Caps::from_help(HELP), &m, &s, 9931, "m", 512).unwrap();
+        assert_eq!(a[0..2], ["-m", "C:/Users/Zoé/My Models/x.gguf"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_wait_kills_the_engine_and_says_so() {
+        // a stand-in engine that never answers on the port
+        let mut child = crate::proc::command("sleep").arg("60").spawn().unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let err =
+            wait_ready(&mut child, 1, Path::new("/nonexistent.log"), Duration::from_secs(30), &cancel).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(child.try_wait().unwrap().is_some(), "the engine process is gone");
     }
 
     #[test]

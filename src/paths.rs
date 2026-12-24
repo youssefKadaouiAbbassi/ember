@@ -122,6 +122,9 @@ pub struct State {
     pub args: Vec<String>,
     pub started_unix: u64,
     pub log: PathBuf,
+    /// GPU memory the engine took when it loaded (MiB), other programs excluded.
+    #[serde(default)]
+    pub own_mib: Option<u64>,
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -144,9 +147,22 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Read the newest copy on disk, change it, write it back: a change made from a copy read
+/// earlier cannot undo what another part of ember saved since.
+fn update_file<T: Default + Serialize + DeserializeOwned>(path: &Path, change: impl FnOnce(&mut T)) -> Result<T> {
+    let mut value: T = load_json(path)?.unwrap_or_default();
+    change(&mut value);
+    save_json(path, &value)?;
+    Ok(value)
+}
+
 impl Config {
     pub fn load() -> Result<Config> {
         Ok(load_json(&config_file())?.unwrap_or_default())
+    }
+    /// Apply `change` to the config on disk and return the result.
+    pub fn update(change: impl FnOnce(&mut Config)) -> Result<Config> {
+        update_file(&config_file(), change)
     }
     pub fn save(&self) -> Result<()> {
         save_json(&config_file(), self)
@@ -173,6 +189,25 @@ mod tests {
     fn slug_is_safe_for_files_and_aliases() {
         assert_eq!(slug("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M"), "muse-glimmer-1.5-30b-uncensored-q3-k-m");
         assert_eq!(slug("  a//b  "), "a-b");
+    }
+
+    #[test]
+    fn updates_from_two_stale_copies_both_survive() {
+        let dir = std::env::temp_dir().join(format!("ember-paths-test-{}", std::process::id()));
+        let file = dir.join("config.json");
+        update_file(&file, |c: &mut Config| c.port = 1234).unwrap();
+        update_file(&file, |c: &mut Config| c.safety_mib = 777).unwrap();
+        let c: Config = load_json(&file).unwrap().unwrap();
+        assert_eq!((c.port, c.safety_mib), (1234, 777));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_state_file_from_0_1_still_loads() {
+        let old = r#"{"pid":1,"port":9931,"model":"m","alias":"m","engine":"e","ctx":8192,"label":"l","vision":false,
+            "args":[],"started_unix":0,"log":"x"}"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.own_mib, None);
     }
 
     #[test]
