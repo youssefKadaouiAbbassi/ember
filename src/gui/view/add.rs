@@ -161,17 +161,18 @@ fn which(offer: &Offer, k: &Kit) -> El {
         .label("Versions shown")
         .segment_key(0, "show:fit")
         .segment_key(1, "show:all")
-        .width(Some(160.0))
+        .width(Some(184.0))
         .on_pick(|s: &mut AppState, i, _| s.show_all_versions(i == 1))
         .build(&k)
 }
 
 /// What the card would have left with this version on it, in few words.
-fn leaves(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> Option<(String, Color)> {
+fn leaves(s: &AppState, version: &Version, drafter: bool, k: &Kit) -> Option<(String, Color)> {
     let (fit, free) = (s.fit_of(version)?, s.card_free_mib()?);
-    Some(match (fit, free.checked_sub(AppState::version_mib(offer, version))) {
+    Some(match (fit, free.checked_sub(AppState::version_mib(version, drafter))) {
         (Fit::TooBig, _) => ("too big".into(), k.c.text_muted),
-        (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("not with drafter".into(), k.c.warning.fg),
+        // only the chosen one, with its drafter switched on by hand
+        (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("too much".into(), k.c.danger.fg),
         (Fit::WithDrafter | Fit::Fits | Fit::Tight, Some(left)) => {
             let ink = if left < s.safety_mib { k.c.warning.fg } else { k.c.text_base };
             (format!("leaves {} GB", gb(left)), ink)
@@ -183,8 +184,10 @@ fn leaves(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> Option<(St
 fn version_row(s: &AppState, offer: &Offer, index: usize, best: bool, k: &Kit) -> El {
     let version = &offer.versions[index];
     let chosen = index == offer.chosen;
-    let left = leaves(s, offer, version, k);
+    let drafter = if chosen { offer.drafter } else { s.takes_drafter(version) };
+    let left = leaves(s, version, drafter, k);
     let too_big = s.fit_of(version) == Some(Fit::TooBig);
+    let alone = version.drafter.is_some() && !drafter && !too_big;
     let ink = |rest: Color| if too_big { k.c.text_muted } else { rest };
     let font = figures(k.ty.ui);
     let mut bright = k.clone();
@@ -206,6 +209,7 @@ fn version_row(s: &AppState, offer: &Offer, index: usize, best: bool, k: &Kit) -
         .radius(8.0)
         .child(name)
         .children(best.then(|| Badge::new("Best fit").build(&bright)))
+        .children(alone.then(|| quiet("no drafter", k).truncate().shrink()))
         .child(spacer())
         .child(bytes.color(if chosen { k.c.text_base } else { k.c.text_muted }).nowrap())
         .children(
@@ -240,7 +244,8 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
     let bytes = text(format!("{} to download", size(total)))
         .font(figures(TextStyle::new(12.0, 400.0).lh(16.0)))
         .color(k.c.text_muted);
-    let needs = AppState::version_mib(offer, version);
+    let needs = AppState::version_mib(version, offer.drafter);
+    let alone_fits = version.drafter.is_some() && matches!(s.fit_of(version), Some(Fit::Fits | Fit::Tight));
     let line = |words: String| text(words).font(figures(k.ty.ui.lh(18.0))).color(k.c.text_base).wrap();
     let mut card = panel(k)
         .w_full()
@@ -252,11 +257,18 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         .child(line(format!("Uses about {} GB of GPU memory.", gb(needs))));
     if let Some((gpu, free)) = s.gpu.as_ref().zip(s.card_free_mib()) {
         let whole = gb(gpu.total_mib);
-        let after = match free.checked_sub(needs) {
-            Some(left) => line(format!("Leaves {} GB free of {whole} GB.", gb(left))).color(k.c.text_muted),
-            None => line(format!("That is {} GB more than your card has free.", gb(needs - free))).color(k.c.danger.fg),
+        let after = if let Some(left) = free.checked_sub(needs) {
+            line(format!("Leaves {} GB free of {whole} GB.", gb(left))).color(k.c.text_muted)
+        } else {
+            let way_out = if offer.drafter && alone_fits { " It fits without the drafter." } else { "" };
+            let over = gb(needs - free);
+            line(format!("That is {over} GB more than your card has free.{way_out}")).color(k.c.danger.fg)
         };
         card = card.child(memory::preview(s.others_mib(), needs, gpu.total_mib, k)).child(after.key("leaves"));
+        if alone_fits && !offer.drafter {
+            card =
+                card.child(line("Without the drafter: there is no safe room for both.".into()).color(k.c.text_muted));
+        }
     }
     let busy = s.is_downloading();
     let label = if busy { "Another download is running" } else { "Download" };

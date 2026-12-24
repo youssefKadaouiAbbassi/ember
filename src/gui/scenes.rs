@@ -34,6 +34,7 @@ pub const ALL: &[Scene] = &[
     ("download-loading", download_loading),
     ("versions", versions),
     ("versions-drafter", versions_drafter),
+    ("versions-busy", versions_busy),
     ("downloading", downloading),
     ("download-stopped", download_stopped),
     ("download-done", download_done),
@@ -298,6 +299,17 @@ fn versions(s: &mut AppState) {
 fn versions_drafter(s: &mut AppState) {
     offer(s, MUSE_REPO, &repo_files());
     s.show_all_versions(true);
+}
+
+/// Other programs hold 2.5 GB, and the chosen version fits only without its drafter.
+fn versions_busy(s: &mut AppState) {
+    offer(s, MUSE_REPO, &repo_files());
+    s.gpu = Some(card(2590));
+    if let Listing::Ready(offer) = &s.listing
+        && let Some(index) = offer.versions.iter().position(|v| v.label == "Q3_K_M")
+    {
+        s.choose_version(index);
+    }
 }
 
 /// Pressing Download leads back to the first page.

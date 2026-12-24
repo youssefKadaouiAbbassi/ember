@@ -7,8 +7,8 @@ out=target/snaps
 mkdir -p "$out"
 cargo build --quiet
 bin=target/debug/ember
-for scene in empty idle notice fetching loading running failed overflow switch close missing drop remove \
-    download download-loading download-versions downloading download-stopped download-done download-error download-close; do
+for scene in empty idle notice fetching loading running picker options other-running failed overflow switch \
+    close missing drop remove find download-loading versions versions-drafter versions-busy downloading download-stopped download-done download-error download-close; do
     for theme in dark light; do
         "$bin" gui --snap "$out/$scene-$theme.png" --scene "$scene" --theme "$theme" --size 900x620 --scale 2
     done

@@ -1078,7 +1078,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 25);
+    assert_eq!(scenes::ALL.len(), 26);
 }
 
 #[test]
@@ -1357,7 +1357,7 @@ fn removing_with_its_files_keeps_what_another_model_uses_and_what_ember_did_not_
 fn the_download_page_lists_marks_ticks_and_downloads() {
     let (s, jobs, _) = listed(REPO);
     let mut rt = window(s);
-    for wanted in ["owner/Muse-GGUF", "Best fit", "leaves", "not with drafter", "All 3", "13.5 GB to download"] {
+    for wanted in ["owner/Muse-GGUF", "Best fit", "leaves", "no drafter", "All 3", "13.5 GB to download"] {
         assert_shows(&rt, wanted);
     }
     assert!(rt.find("version:Q8_0").is_none(), "too big, so only under All");
@@ -1378,7 +1378,54 @@ fn versions_that_fit_come_first_and_too_big_ones_last() {
     let Listing::Ready(offer) = &s.listing else { panic!("versions are listed") };
     let order: Vec<&str> =
         s.version_order(&offer.versions).into_iter().map(|i| offer.versions[i].label.as_str()).collect();
-    assert_eq!(order, ["IQ3_S", "Q3_K_M", "IQ3_XXS", "IQ2_M", "IQ4_XS", "Q8_0", "Q6_K", "Q4_K_M"]);
+    assert_eq!(order, ["IQ3_S", "IQ4_XS", "Q3_K_M", "IQ3_XXS", "IQ2_M", "Q8_0", "Q6_K", "Q4_K_M"]);
+}
+
+/// The owner's PC on 2026-12-24: 2.5 GB held by other programs, and 20 versions to choose from.
+fn versions_beside_busy_programs() -> AppState {
+    let (mut s, _, now) = app();
+    s.show_page(Page::Add);
+    s.gpu = Some(Gpu { name: "RTX 4080 SUPER".into(), total_mib: 16380, used_mib: 2590, driver: "591.44".into() });
+    s.link = rune::TextEdit::new(REPO);
+    s.look_up();
+    let sizes = [("Q4_K_M", 16_180), ("Q3_K_M", 13_005), ("IQ3_S", 11_944), ("IQ3_XXS", 10_650)];
+    let small = (0..16).map(|i| (format!("IQ2_{i}"), 9_400 - i * 100));
+    let versions = sizes.map(|(label, mib)| (label.to_string(), mib)).into_iter().chain(small);
+    let versions = versions.map(|(label, mib)| Version {
+        files: vec![file(&format!("Muse-{label}.gguf"), mib)],
+        label,
+        images: Some(file("mmproj-Muse.gguf", 3671)),
+        drafter: Some(file("dflash-Muse.gguf", 1501)),
+    });
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(versions.collect()) }, now);
+    s
+}
+
+#[test]
+fn a_version_that_only_fits_alone_is_chosen_without_its_drafter() {
+    let mut rt = window(versions_beside_busy_programs());
+    assert_eq!(chosen(&rt.state), "IQ3_XXS");
+    rt.click("version:Q3_K_M");
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Leaves 0.3 GB free of 16.0 GB.");
+    assert_shows(&rt, "Without the drafter: there is no safe room for both.");
+    rt.click("with:drafter");
+    rt.frame(2.0 / 60.0);
+    assert_shows(&rt, "That is 1.7 GB more than your card has free. It fits without the drafter.");
+    rt.click("version:IQ3_XXS");
+    rt.frame(3.0 / 60.0);
+    let Listing::Ready(offer) = &rt.state.listing else { panic!("versions are listed") };
+    assert!(offer.drafter, "back on where it fits");
+}
+
+#[test]
+fn the_versions_switch_shows_its_words_whole_with_twenty_versions() {
+    let rt = window_of(versions_beside_busy_programs(), SMALLEST);
+    for words in ["Fits your card", "All 20"] {
+        let cut = rt.elements().iter().filter(|e| e.text.as_deref() == Some(words)).any(|e| e.text_cut);
+        assert_shows(&rt, words);
+        assert!(!cut, "{words}");
+    }
 }
 
 #[test]

@@ -639,7 +639,8 @@ impl AppState {
                 let chosen = linked.or_else(|| self.best_of(&versions)).unwrap_or(versions.len().saturating_sub(1));
                 // the version that is chosen is always among those listed
                 let all = versions.get(chosen).and_then(|v| self.fit_of(v)).is_none_or(|fit| fit == Fit::TooBig);
-                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter: true, all })
+                let drafter = versions.get(chosen).is_none_or(|v| self.takes_drafter(v));
+                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter, all })
             }
             Err(why) => Listing::Failed(why),
         };
@@ -659,25 +660,33 @@ impl AppState {
         self.models.iter().find(|m| m.name == name)
     }
 
-    /// The order the versions are shown in: the best fit, the others that fit, the tight ones, then
-    /// those that are too big, each from large to small.
+    /// The order the versions are shown in: the best fit, the others that fit, then those that are
+    /// too big, each from large to small.
     pub fn version_order(&self, versions: &[Version]) -> Vec<usize> {
         let best = self.best_of(versions);
         let mut order: Vec<usize> = (0..versions.len()).collect();
         // versions come largest first and the sort keeps that
         order.sort_by_key(|&i| match self.fit_of(&versions[i]) {
             _ if best == Some(i) => 0,
-            Some(Fit::WithDrafter | Fit::Fits) | None => 1,
-            Some(Fit::Tight) => 2,
-            Some(Fit::TooBig) => 3,
+            Some(Fit::WithDrafter | Fit::Fits | Fit::Tight) | None => 1,
+            Some(Fit::TooBig) => 2,
         });
         order
     }
 
+    /// A version comes with its drafter when the card holds both, or when the card cannot be read.
+    pub fn takes_drafter(&self, version: &Version) -> bool {
+        self.fit_of(version).is_none_or(|fit| fit == Fit::WithDrafter)
+    }
+
     pub fn choose_version(&mut self, index: usize) {
-        if let Listing::Ready(offer) = &mut self.listing
-            && index < offer.versions.len()
-        {
+        let Listing::Ready(offer) = &self.listing else { return };
+        let Some(drafter) = offer.versions.get(index).map(|v| self.takes_drafter(v)) else { return };
+        if let Listing::Ready(offer) = &mut self.listing {
+            // pressing the chosen one again keeps what was switched by hand
+            if offer.chosen != index {
+                offer.drafter = drafter;
+            }
             offer.chosen = index;
         }
     }
@@ -687,9 +696,10 @@ impl AppState {
         let Listing::Ready(offer) = &self.listing else { return };
         let hidden = !all && offer.version().and_then(|v| self.fit_of(v)) == Some(Fit::TooBig);
         let first = self.version_order(&offer.versions).first().copied();
+        let chosen = first.filter(|_| hidden).unwrap_or(offer.chosen);
+        self.choose_version(chosen);
         if let Listing::Ready(offer) = &mut self.listing {
             offer.all = all;
-            offer.chosen = first.filter(|_| hidden).unwrap_or(offer.chosen);
         }
     }
 
@@ -705,9 +715,9 @@ impl AppState {
         }
     }
 
-    /// What a version is expected to take, with its drafter when that is switched on.
-    pub fn version_mib(offer: &Offer, version: &Version) -> u64 {
-        let drafter = version.drafter.as_ref().filter(|_| offer.drafter);
+    /// What a version is expected to take, alone or with its drafter.
+    pub fn version_mib(version: &Version, drafter: bool) -> u64 {
+        let drafter = version.drafter.as_ref().filter(|_| drafter);
         hf::needs_mib(version) + drafter.map_or(0, |d| (d.size >> 20) + hf::WORK_MIB)
     }
 

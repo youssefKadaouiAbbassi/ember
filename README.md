@@ -20,8 +20,9 @@ the engine and its CUDA libraries are downloaded by ember into its own folder.
 
 ## The window (preview)
 
-Double-click `ember.exe` and a window opens. This is preview `0.2.0-alpha.1`: it was built and tested on Linux
-and has not yet run on a real Windows PC. Every command further down still works from a terminal.
+Double-click `ember.exe` and a window opens. This is preview `0.2.0-alpha.2`. It is built and tested on Linux; on a
+real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
+still works from a terminal.
 
 ![ember ready to start a model](docs/img/window-ready.png)
 ![ember with a model running](docs/img/window-running.png)
@@ -34,7 +35,8 @@ What the window does:
 - **GPU memory, always visible.** The band at the bottom shows what other programs hold, what the model takes and
   what stays free. Before Start, a striped block shows what the model will take.
 - **Add a model.** Copy a Hugging Face link (or type `owner/name`) and press "Add a model": ember lists the
-  versions, marks the best fit for your card, hides the ones that are too big, and downloads the one you choose.
+  versions, marks the best fit for your card (the largest that fits with its drafter, for speed), says which ones
+  fit only without the drafter, hides the ones that are too big, and downloads the one you choose.
   A download can be cancelled and resumed. The same screen has buttons that open Hugging Face on trending,
   uncensored and abliterated GGUF models, and "Add a file from disk" for a file you already have.
   Dropping a `.gguf` file on the window adds it too.
@@ -44,7 +46,7 @@ What the window does:
 Not in the window yet: measuring the fastest settings (`ember tune` in a terminal does it), updating the engine,
 and an "Open opencode" button.
 
-What to check on Windows, since it has not been run there:
+What to check on Windows, since most of it has not been seen there yet:
 
 1. Double-click: a window opens and no black console window appears or flashes, also while a model starts.
 2. The window looks like the pictures above.

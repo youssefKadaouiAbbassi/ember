@@ -4,14 +4,17 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Released: pre-release `v0.2.0-alpha.1` from `main`, with `ember.exe`. The window is the "Launcher": one model in a
+Released: pre-release `v0.2.0-alpha.2` from `main`, with `ember.exe`. The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.
 
-Checked on the code of `cc4b703`: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
+alpha.2 (the owner ran alpha.1 on Windows and reported it): a version that fits only without its drafter is offered
+that way instead of being called too big. Best fit stays the largest that fits with its drafter.
+
+Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
 builds; a real run on Linux (start in 13 s, 39 tok/s, stop frees the GPU in 1 s, nothing left running); under Wine
-`ember.exe --version` and `status`. Not done: any run on real Windows, a second reader's review of the branch.
+`ember.exe --version` and `status`. Not done: start and stop seen on real Windows, a second reader's review of the branch.
 
 Open: the owner tries the exe on Windows with the nine checks in the README section "The window (preview)".
 Next after that: measuring inside Start, engine update button, settings dialog, "Open opencode" button.
