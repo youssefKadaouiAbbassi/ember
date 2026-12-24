@@ -75,6 +75,16 @@ pub enum Page {
     Download,
 }
 
+/// What is pointed at, where that changes what is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Nothing,
+    /// The pointer or the keyboard is on the memory bar: its parts are listed.
+    MemoryBar,
+    /// A model file is being dragged over the window.
+    WindowWithFile,
+}
+
 /// What the Download page shows under the paste box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Listing {
@@ -250,8 +260,7 @@ pub struct AppState {
     pub transfer: Option<Transfer>,
     /// A model link found on the clipboard, offered under the paste box.
     pub clipboard: Option<String>,
-    /// A model file is being dragged over the window.
-    pub drop_hover: bool,
+    pub over: Over,
     pub models: Vec<ModelInfo>,
     pub engine: Option<String>,
     pub gpu: Option<Gpu>,
@@ -285,13 +294,13 @@ impl AppState {
         AppState {
             page: Page::Models,
             selected: None,
-            sidebar: PaneState::new(256.0).range(216.0, 360.0),
+            sidebar: PaneState::new(276.0).range(216.0, 360.0),
             copy: CopyButtonState::new(),
             link: TextEdit::new(""),
             listing: Listing::Empty,
             transfer: None,
             clipboard: None,
-            drop_hover: false,
+            over: Over::Nothing,
             models: Vec::new(),
             engine: None,
             gpu: None,
@@ -328,6 +337,10 @@ impl AppState {
             self.selected =
                 self.active_model().map(String::from).or_else(|| self.models.first().map(|m| m.name.clone()));
         }
+    }
+
+    pub fn point_at(&mut self, what: Over, on: bool) {
+        self.over = if on { what } else { Over::Nothing };
     }
 
     fn send(&self, job: Job) {
@@ -462,6 +475,10 @@ impl AppState {
                         Err(_) if matches!(transfer.phase, Phase::Cancelling) => Phase::Stopped { error: None },
                         Err(why) => Phase::Stopped { error: Some(first_line(&why)) },
                     };
+                    // elsewhere a toast offers to open it
+                    if self.page == Page::Download {
+                        self.show_downloaded();
+                    }
                 }
             }
             Msg::Failed(text) => {
@@ -541,6 +558,18 @@ impl AppState {
         }
     }
 
+    /// Something was pasted into the box. A whole link or name replaces what was there and is looked
+    /// up at once; true when it was.
+    pub fn paste_link(&mut self, text: &str) -> bool {
+        let link = text.trim();
+        let whole = hf::parse_link(link).is_ok();
+        if whole {
+            self.link = TextEdit::new(link);
+            self.look_up();
+        }
+        whole
+    }
+
     /// Asks for the versions of what is in the paste box.
     pub fn look_up(&mut self) {
         self.clipboard = None;
@@ -570,6 +599,21 @@ impl AppState {
             }
             Err(why) => Listing::Failed(why),
         };
+    }
+
+    /// The order the versions are shown in: the best fit, the others that fit, the tight ones, then
+    /// those that are too big, each from large to small.
+    pub fn version_order(&self, versions: &[Version]) -> Vec<usize> {
+        let best = self.best_of(versions);
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        // versions come largest first and the sort keeps that
+        order.sort_by_key(|&i| match self.fit_of(&versions[i]) {
+            _ if best == Some(i) => 0,
+            Some(Fit::WithDrafter | Fit::Fits) | None => 1,
+            Some(Fit::Tight) => 2,
+            Some(Fit::TooBig) => 3,
+        });
+        order
     }
 
     pub fn choose_version(&mut self, index: usize) {
@@ -730,6 +774,11 @@ impl AppState {
         self.send(Job::Start { model: model.to_string(), without_draft, cancel });
     }
 
+    /// The engine is on its way up or down: no other model can start.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.run, Run::Starting { .. } | Run::Stopping { .. })
+    }
+
     /// Start on a model. A second press while one start is under way does nothing.
     pub fn press_start(&mut self, model: &str, without_draft: bool) {
         match &self.run {
@@ -840,7 +889,7 @@ impl AppState {
 
     /// Files dropped on the window: every model file among them is added.
     pub fn drop_files(&mut self, files: &[PathBuf]) {
-        self.drop_hover = false;
+        self.over = Over::Nothing;
         for file in files {
             if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
                 self.add(file.clone());

@@ -1,11 +1,11 @@
-//! Where the card's memory goes: one slim bar in the sidebar, always visible, and the same bar
-//! with its figures on a model's page.
+//! Where the card's memory goes: one slim bar in the sidebar, always visible. Its parts are listed
+//! in a card that opens on hover and on keyboard focus.
 
-use super::group::{group, quiet, value};
-use crate::gui::state::{AppState, Run, gb};
+use super::group::{quiet, value};
+use crate::gui::state::{AppState, Over, Run, gb};
 use crate::memory::{Part, Segment};
-use rune::{Color, El, col, el, row, text};
-use rune_kit::Kit;
+use rune::{Color, El, Tx, col, el, row, text};
+use rune_kit::{HoverCard, Kit, Placement};
 
 const HEIGHT: f32 = 6.0;
 
@@ -50,11 +50,11 @@ fn overflowed(s: &AppState) -> bool {
 }
 
 /// Each block is exactly its share of the bar wide, with a 2 point gap to the next.
-fn bar(prefix: &str, segments: &[Segment], total_mib: u64, overflow: bool, k: &Kit) -> El {
+fn bar(segments: &[Segment], total_mib: u64, overflow: bool, k: &Kit) -> El {
     let mut bar = row().w_full().h(HEIGHT).clip_rounded(HEIGHT / 2.0);
     for segment in segments {
         bar = bar.child(
-            el().key(format!("{prefix}:{}", key(segment.part)))
+            el().key(format!("seg:{}", key(segment.part)))
                 .w_frac(segment.mib as f32 / total_mib as f32)
                 .h_full()
                 .px(1.0)
@@ -65,7 +65,7 @@ fn bar(prefix: &str, segments: &[Segment], total_mib: u64, overflow: bool, k: &K
 }
 
 /// The bar and its one line, at the bottom of the sidebar.
-pub fn strip(s: &AppState, k: &Kit) -> El {
+pub fn strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let area = col().key("strip-area").w_full().px(8.0).gap(8.0);
     let (Some(gpu), Some(segments)) = (&s.gpu, s.strip()) else {
         return area.child(quiet("GPU memory cannot be read (nvidia-smi not found)", k).wrap());
@@ -77,7 +77,24 @@ pub fn strip(s: &AppState, k: &Kit) -> El {
         let free = gb(gpu.total_mib.saturating_sub(gpu.used_mib));
         quiet(format!("{free} GB free of {} GB", gb(gpu.total_mib)), k)
     };
-    area.child(bar("seg", &segments, gpu.total_mib, overflow, k).key("strip")).child(line)
+    let trigger = area
+        .child(bar(&segments, gpu.total_mib, overflow, k).key("strip"))
+        .child(line)
+        .focusable(true)
+        .role("group")
+        .label("GPU memory")
+        .on_hover_change(|s: &mut AppState, over, _| s.point_at(Over::MemoryBar, over));
+    HoverCard::new("memory")
+        .trigger(trigger)
+        .open(s.over == Over::MemoryBar)
+        .placement(Placement::TopStart)
+        .gutter(8.0)
+        .width(248.0)
+        .label("GPU memory")
+        .on_trigger_focus(|s: &mut AppState, focused| s.point_at(Over::MemoryBar, focused))
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.point_at(Over::MemoryBar, false))
+        .child(parts(s, &segments, overflow, k))
+        .build(k, layer)
 }
 
 fn figure(swatch: Option<Color>, words: &str, mib: u64, k: &Kit) -> El {
@@ -91,19 +108,11 @@ fn figure(swatch: Option<Color>, words: &str, mib: u64, k: &Kit) -> El {
         .child(value(format!("{} GB", gb(mib)), k))
 }
 
-/// The same bar with a line per part, on a model's page.
-pub fn details(s: &AppState, k: &Kit) -> Option<El> {
-    let (gpu, segments) = (s.gpu.as_ref()?, s.strip()?);
-    let overflow = overflowed(s);
-    let mut body = col()
-        .key("memory")
-        .w_full()
-        .padding(16.0)
-        .gap(10.0)
-        .child(bar("part", &segments, gpu.total_mib, overflow, k).mb(6.0));
+/// A line per part of the bar, and what is kept free of it.
+fn parts(s: &AppState, segments: &[Segment], overflow: bool, k: &Kit) -> El {
+    let mut body = col().w_full().padding(8.0).gap(6.0);
     for segment in segments {
         body = body.child(figure(Some(colour(segment.part, k, overflow)), name(segment.part), segment.mib, k));
     }
-    body = body.child(figure(None, "Safety margin kept free", s.safety_mib, k));
-    Some(group("GPU memory", [body], k))
+    body.child(figure(None, "Safety margin kept free", s.safety_mib, k))
 }

@@ -4,10 +4,11 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 CLI stays as the core; llama.cpp only. Design: `docs/superpowers/specs/2026-12-24-ember-gui-design.md`.
 
 Branch `gui`, committed, nothing pushed. Done: everything in the first delivery, and the second look.
-The owner rejected the first look ("too crowded and weird", "leverage Rune"). It is now Rune's shell demo (sidebar and
-page panel) with its settings demo's groups of rows, stock rune-kit controls on `Kit::neutral`: one page per selected
-model, a Download page, GPU memory and the running download at the bottom of the sidebar. No hand-drawn widget where the
-kit has one. `view::kit` only strengthens the faint dark hairlines to what Rune's demo pictures show.
+The look is Rune's shell and settings demos with stock rune-kit controls on `Kit::neutral`; the owner likes the style.
+UX round done: Start/Stop is the page's one large button and each sidebar row has its own; names without the
+quantisation; a pasted link lists at once; what fits comes first; switches, total and Download stay fixed under the
+list; GPU memory only in the sidebar, its parts in a hover card; a finished download opens its model or shows a toast.
+This round has headless tests and pictures only: no live run, no Windows clippy, no `cargo deny` yet.
 
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames and
 catches up when uncovered. `release_gpu_when_closed` stays off (crash in the tray at the pinned Rune).

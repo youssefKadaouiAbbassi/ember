@@ -1,11 +1,12 @@
-//! The page of the selected model: what it is doing, its files, and the card's memory.
+//! The page of the selected model: Start or Stop, what it is doing, and its files.
 
 use super::group::{card, group, quiet, setting, setting_with, size, value};
-use super::{choose_file, memory, open_download, scroller};
+use super::{choose_file, open_download, scroller};
 use crate::events::Step;
 use crate::gui::core::ModelInfo;
 use crate::gui::state::{AppState, Run};
-use rune::{El, col, icon, row, text};
+use crate::hf;
+use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Progress, Switch};
 use rune_theme_opencode::icons;
 
@@ -33,12 +34,12 @@ fn button(label: &str, variant: ButtonVariant) -> Button {
     Button::new(label).variant(variant).control_size(ControlSize::Large)
 }
 
-/// The page and its title.
+/// The page and its title in the toolbar: a model's page has the name in its header.
 pub fn page(s: &AppState, k: &Kit) -> (String, El) {
     let stray = s.stray();
     let shown = s.selected().and_then(|name| stray.iter().chain(&s.models).find(|m| m.name == name));
     match shown {
-        Some(m) => (m.name.clone(), scroller(format!("model:{}", m.name), groups(s, m, k))),
+        Some(m) => (String::new(), scroller(format!("model:{}", m.name), groups(s, m, k))),
         // the list has not been read yet, or the model that was just added is not in it yet
         None if !s.loaded || !s.models.is_empty() => (String::new(), col()),
         None => ("Models".into(), empty(k)),
@@ -83,63 +84,81 @@ fn groups(s: &AppState, m: &ModelInfo, k: &Kit) -> Vec<El> {
         Some(Run::Failed { error, log, had_draft, .. }) => groups.push(failed(m, error, log, *had_draft, k)),
         Some(Run::Idle | Run::Starting { .. } | Run::Running { .. } | Run::Stopping { .. }) | None => {}
     }
-    groups.push(group("Model", status(s, m, k), k));
+    groups.push(header(s, m, k));
+    groups.extend(figures(s, m, k));
     // a model that is not registered has no files ember knows of
     if !m.file.is_empty() {
         groups.push(group("Files", files(s, m, k), k));
     }
-    groups.extend(memory::details(s, k));
     groups
 }
 
 fn stop_button(k: &Kit) -> El {
-    button("Stop", ButtonVariant::Neutral).on_press(AppState::press_stop).build(k).key("stop")
+    primary("Stop").on_press(AppState::press_stop).build(k).key("stop")
 }
 
 fn start_button(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
-    let busy = matches!(s.run, Run::Starting { .. } | Run::Stopping { .. });
     let name = m.name.clone();
-    button("Start", ButtonVariant::Submit)
-        .disabled(m.missing || busy)
+    primary("Start")
+        .disabled(m.missing || s.is_busy())
         .on_press(move |s: &mut AppState| s.press_start(&name, false))
         .build(k)
         .key(format!("start:{}", m.name))
 }
 
-fn status_row(words: &str, action: Option<El>, k: &Kit) -> El {
-    setting("Status", row().gap(16.0).center_y().child(value(words, k).key("status")).children(action), k)
+/// The page's one large button.
+fn primary(label: &str) -> Button {
+    Button::new(label).variant(ButtonVariant::Submit).control_size(ControlSize::ExtraLarge)
 }
 
-/// The rows of the first group, for whatever the model is doing.
-fn status(s: &AppState, m: &ModelInfo, k: &Kit) -> Vec<El> {
-    match s.slot(&m.name) {
+/// The model's name, what it is doing, and the button that starts or stops it.
+fn header(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
+    let mut below = None;
+    let (words, action) = match s.slot(&m.name) {
         None | Some(Run::Idle) => {
-            let speed = m.measured_tps.map_or_else(|| "not measured".into(), |tps| format!("{tps:.1} tok/s"));
-            vec![
-                status_row("Not running", Some(start_button(s, m, k)), k),
-                setting("Measured speed", value(speed, k), k),
-            ]
+            let speed = m.measured_tps.map_or_else(String::new, |tps| format!(" · measured {tps:.1} tok/s"));
+            (format!("Not running{speed}"), Some(start_button(s, m, k)))
         }
-        Some(Run::Starting { step, progress, .. }) => vec![starting(*step, *progress, k)],
-        Some(Run::Stopping { .. }) => vec![status_row("Stopping…", None, k)],
-        // the notice above the group has the buttons
-        Some(Run::Failed { .. }) => vec![status_row("Not running", None, k)],
-        Some(Run::Running { state, live, tps, .. }) => {
+        Some(Run::Starting { step, progress, .. }) => {
+            let (words, done) = starting(*step, *progress);
+            below = Some(Progress::new(done).build(k).label("Starting"));
+            (words, Some(stop_button(k)))
+        }
+        Some(Run::Running { .. }) => {
             let up = s.up_minutes().map_or_else(String::new, |minutes| format!(" · up {minutes} min"));
-            let speed = tps.map_or_else(|| "no answer yet".into(), |tps| format!("{tps:.1} tok/s"));
-            let (used, ctx) = live.as_ref().map_or((0, state.ctx), |l| (l.used, l.ctx));
-            vec![
-                status_row(&format!("Running{up}"), Some(stop_button(k)), k),
-                setting("Speed", value(speed, k).key("speed"), k),
-                setting("Context", context(used, ctx, k), k),
-                setting("Address", address(s, state.port, k), k),
-            ]
+            (format!("Running{up}"), Some(stop_button(k)))
         }
-    }
+        Some(Run::Stopping { .. }) => ("Stopping…".into(), None),
+        // the notice above has the buttons
+        Some(Run::Failed { .. }) => ("Not running".into(), None),
+    };
+    let name = text(hf::split_quant(&m.name).0).key("name").role("heading");
+    let names = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(name.font(TextStyle::new(20.0, 600.0).lh(26.0)).color(k.c.text_base).wrap())
+        .child(value(words, k).key("status"));
+    let line = row().w_full().gap(24.0).center_y().child(names).children(action);
+    col().w_full().px(16.0).gap(16.0).child(line).children(below)
 }
 
-fn starting(step: Step, progress: Option<(u64, u64)>, k: &Kit) -> El {
-    let (line, done) = match (step, progress) {
+/// What a running model is doing, under its header.
+fn figures(s: &AppState, m: &ModelInfo, k: &Kit) -> Option<El> {
+    let Some(Run::Running { state, live, tps, .. }) = s.slot(&m.name) else { return None };
+    let speed = tps.map_or_else(|| "no answer yet".into(), |tps| format!("{tps:.1} tok/s"));
+    let (used, ctx) = live.as_ref().map_or((0, state.ctx), |l| (l.used, l.ctx));
+    let rows = [
+        setting("Speed", value(speed, k).key("speed"), k),
+        setting("Context", context(used, ctx, k), k),
+        setting("Address", address(s, state.port, k), k),
+    ];
+    Some(card(rows, k))
+}
+
+fn starting(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
+    match (step, progress) {
         (Step::FetchingEngine, Some((done, total))) if total > 0 => (
             format!("Fetching the engine… {} of {} MB", megabytes(done), megabytes(total)),
             Some(done as f32 / total as f32),
@@ -147,11 +166,7 @@ fn starting(step: Step, progress: Option<(u64, u64)>, k: &Kit) -> El {
         (Step::FetchingEngine, Some((done, _))) => (format!("Fetching the engine… {} MB", megabytes(done)), None),
         (Step::FetchingEngine, None) => ("Fetching the engine…".to_string(), None),
         (Step::LoadingModel | Step::Ready, _) => ("Loading the model…".to_string(), None),
-    };
-    col()
-        .w_full()
-        .child(status_row(&line, Some(stop_button(k)), k))
-        .child(col().w_full().px(16.0).pt(4.0).pb(16.0).child(Progress::new(done).build(k).label("Starting")))
+    }
 }
 
 fn context(used: u32, ctx: u32, k: &Kit) -> El {
@@ -184,7 +199,8 @@ fn files(s: &AppState, m: &ModelInfo, k: &Kit) -> Vec<El> {
     let mut rows = vec![if m.missing {
         setting("Size", value("file missing", k).color(k.c.danger.fg), k)
     } else {
-        setting("Size", value(size(m.size_bytes), k), k)
+        let quant = hf::split_quant(&m.name).1.map_or_else(String::new, |v| format!("{v} · "));
+        setting("Size", value(format!("{quant}{}", size(m.size_bytes)), k), k)
     }];
     if let Some(file) = &m.found_images {
         let name = m.name.clone();

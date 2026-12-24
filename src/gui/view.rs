@@ -10,7 +10,8 @@ mod model;
 mod sidebar;
 mod transfer;
 
-use super::state::{AppState, Page};
+use super::state::{AppState, Over, Page, Phase, Transfer};
+use crate::hf;
 use rune::{Cx, El, FileDialogOptions, ScrollSpec, Transition, Tx, col, el, icon, text};
 use rune_kit::shell::{SidebarToggle, SplitView, Toolbar};
 use rune_kit::{ControlSize, Kit, Toast, ToastRegion};
@@ -18,12 +19,13 @@ use rune_theme_opencode::icons;
 
 pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = &kit(cx.system_dark());
+    let mut layer = Vec::new();
     let (title, main) = match s.page {
         Page::Models => model::page(s, k),
         Page::Download => ("Download".to_string(), download::page(s, k)),
     };
     let shell = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, sidebar::build(s, k))
+        .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, sidebar::build(s, k, &mut layer))
         .toolbar(Toolbar::new().title(title))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
@@ -37,18 +39,31 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .accepts_extensions(&["gguf"])
-        .on_drop_hover_within(|s: &mut AppState, over, _| s.drop_hover = over)
+        .on_drop_hover_within(|s: &mut AppState, over, _| s.point_at(Over::WindowWithFile, over))
         .on_drop_files(|s: &mut AppState, files, _| s.drop_files(files))
         .child(shell);
-    if s.drop_hover {
+    if s.over == Over::WindowWithFile {
         page = page.child(drop_overlay(k));
     }
-    let mut layer = Vec::new();
+    let mut toasts = Vec::new();
+    if let Some(Transfer { phase: Phase::Done(name), .. }) = &s.transfer {
+        let name = hf::split_quant(name).0;
+        toasts.push(
+            Toast::new("downloaded", format!("{name} is downloaded."))
+                .wrap_title(true)
+                .action(k, "Open", true, |s: &mut AppState, _| s.show_downloaded())
+                .on_close(AppState::dismiss_download)
+                .build(k),
+        );
+    }
     if let Some(notice) = &s.notice {
-        let toast = Toast::new("notice", notice.as_str()).wrap_title(true).on_close(AppState::dismiss_notice).build(k);
-        // above the Download button, when that page has one
-        let bottom = if s.page == Page::Download && s.downloadable().is_some() { 84.0 } else { 24.0 };
-        layer.push(ToastRegion::new().pin(None, None, Some(24.0), Some(bottom)).toast(toast).build(k));
+        toasts.push(Toast::new("notice", notice.as_str()).wrap_title(true).on_close(AppState::dismiss_notice).build(k));
+    }
+    if !toasts.is_empty() {
+        // above the fixed area of the Download page, when it has one
+        let bottom = if s.page == Page::Download && s.downloadable().is_some() { 140.0 } else { 24.0 };
+        let region = ToastRegion::new().pin(None, None, Some(24.0), Some(bottom));
+        layer.push(toasts.into_iter().fold(region, ToastRegion::toast).build(k));
     }
     dialogs::build(s, k, &mut layer);
     rune_kit::root(page, layer)

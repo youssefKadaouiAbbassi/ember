@@ -860,9 +860,48 @@ fn the_strip_blocks_are_as_wide_as_their_share() {
     let rt = window(s);
     let share = rect(&rt, "seg:model")[2] / rect(&rt, "strip")[2];
     assert!((share - 14089.0 / 16380.0).abs() < 0.01, "{share}");
-    for label in ["1.2 GB free of 16.0 GB", "Other programs", "1.0 GB", "13.8 GB", "Safety margin"] {
+    assert_shows(&rt, "1.2 GB free of 16.0 GB");
+}
+
+#[test]
+fn the_parts_of_the_memory_bar_show_only_while_it_is_pointed_at() {
+    let (s, _) = scene("running");
+    let mut rt = window(s);
+    let shown = |rt: &Runtime<AppState>| texts(rt).iter().any(|t| t == "Other programs");
+    assert!(!shown(&rt));
+    let strip = rect(&rt, "strip");
+    rt.pointer_move(strip[0] + strip[2] / 2.0, strip[1] + strip[3] / 2.0);
+    rt.frame(1.0);
+    rt.frame(2.0);
+    for label in ["Other programs", "Model", "9.2 GB", "Drafter", "Safety margin kept free"] {
         assert_shows(&rt, label);
     }
+    rt.pointer_move(strip[0] + strip[2] + 200.0, 200.0);
+    rt.frame(3.0);
+    rt.frame(4.0);
+    assert!(!shown(&rt));
+}
+
+#[test]
+fn a_row_starts_and_stops_its_model_without_opening_its_page() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("row-start:B");
+    assert_eq!(jobs.starts(), ["B"]);
+    assert_eq!(rt.state.selected(), Some("A"), "only the button was pressed");
+    rt.frame(1.0 / 60.0);
+    assert!(is_disabled(&rt, "row-start:A"), "one engine at a time");
+    rt.click("row-stop:B");
+    assert!(matches!(jobs.take()[..], [Job::Stop]));
+}
+
+#[test]
+fn start_on_a_row_asks_before_it_stops_the_running_model() {
+    let (s, jobs) = scene("running");
+    let mut rt = window(s);
+    rt.click("row-start:gemma-3-4b-it-Q4_K_M");
+    assert!(jobs.is_empty());
+    assert!(matches!(rt.state.dialog, Some(Dialog::Switch { .. })));
 }
 
 #[test]
@@ -983,10 +1022,11 @@ fn a_running_model_fits_the_smallest_window() {
             assert!(!overlap(rect(&rt, key), rect(&rt, other)), "{key} is over {other}");
         }
     }
-    // only a long name in the sidebar is shortened: the page's title has it whole
     let cut: Vec<String> = rt.elements().into_iter().filter(|e| e.text_cut).filter_map(|e| e.text).collect();
-    assert_eq!(cut, ["Muse-Glimmer-1.5-30B-Uncensored"]);
-    assert_shows(&rt, "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S");
+    assert!(cut.is_empty(), "{cut:?}");
+    // the version is on the second line and under Files, not in the name
+    assert!(!texts(&rt).iter().any(|t| t == "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S"));
+    assert_shows(&rt, "IQ3_S · 12.5 GB");
 }
 
 #[test]
@@ -1012,7 +1052,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 21);
+    assert_eq!(scenes::ALL.len(), 22);
 }
 
 #[test]
@@ -1181,10 +1221,22 @@ fn a_download_that_breaks_says_why_and_can_be_discarded() {
 fn a_finished_download_leads_to_the_page_of_its_model() {
     let (mut s, _, now) = listed(REPO);
     s.press_download();
+    s.show_page(Page::Models);
     s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
     assert!(matches!(&s.transfer.as_ref().unwrap().phase, Phase::Done(n) if n == "Muse-IQ3_S"));
     assert!(s.close_requested(), "nothing is downloading any more");
-    s.show_downloaded();
+    let mut rt = window(s);
+    assert_shows(&rt, "Muse is downloaded.");
+    rt.click_by_role("button", "Open");
+    let s = &rt.state;
+    assert!(s.transfer.is_none() && s.page == Page::Models && s.selected() == Some("Muse-IQ3_S"));
+}
+
+#[test]
+fn a_download_that_ends_on_its_own_page_opens_the_model_at_once() {
+    let (mut s, _, now) = listed(REPO);
+    s.press_download();
+    s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
     assert!(s.transfer.is_none() && s.page == Page::Models && s.selected() == Some("Muse-IQ3_S"));
 }
 
@@ -1273,17 +1325,44 @@ fn removing_with_its_files_keeps_what_another_model_uses_and_what_ember_did_not_
 fn the_download_page_lists_marks_ticks_and_downloads() {
     let (s, jobs, _) = listed(REPO);
     let mut rt = window(s);
-    for wanted in
-        ["owner/Muse-GGUF", "Estimates", "Best fit", "fits with drafter", "too big", "Download IQ3_S, 13.5 GB"]
-    {
+    for wanted in ["owner/Muse-GGUF", "Estimates", "Best fit", "fits with drafter", "too big", "Download 13.5 GB"] {
         assert_shows(&rt, wanted);
     }
     assert!(rect(&rt, "version:IQ3_S")[1] < rect(&rt, "version:Q8_0")[1], "the best fit comes first");
     rt.click("with:images");
     rt.frame(1.0 / 60.0);
-    assert_shows(&rt, "Download IQ3_S, 12.5 GB");
+    assert_shows(&rt, "Download 12.5 GB");
     rt.click("download-start");
     assert!(matches!(&jobs.take()[..], [Job::Download { what, .. }] if what.version.images.is_none()));
+}
+
+#[test]
+fn versions_that_fit_come_first_and_too_big_ones_last() {
+    let (s, _) = scene("download-versions");
+    let Listing::Ready(offer) = &s.listing else { panic!("versions are listed") };
+    let order: Vec<&str> =
+        s.version_order(&offer.versions).into_iter().map(|i| offer.versions[i].label.as_str()).collect();
+    assert_eq!(order, ["IQ3_S", "Q3_K_M", "IQ3_XXS", "IQ2_M", "IQ4_XS", "Q8_0", "Q6_K", "Q4_K_M"]);
+}
+
+#[test]
+fn the_download_area_stays_in_reach_and_says_what_the_total_holds() {
+    let (s, _) = scene("download-versions");
+    let rt = window_of(s, SMALLEST);
+    for key in ["with:images", "with:drafter", "download-holds", "download-start"] {
+        assert!(inside_the_smallest_window(rect(&rt, key)), "{key}");
+    }
+    assert_shows(&rt, "IQ3_S 11.7 GB + image projector 3.6 GB + drafter 1.5 GB");
+    assert!(rt.find("browse:trending").is_some(), "the listings stay reachable");
+}
+
+#[test]
+fn a_running_download_can_be_cancelled_from_its_page() {
+    let (s, _) = scene("downloading");
+    let mut rt = window(s);
+    assert!(rt.find("download:running").is_some() && rt.find("transfer").is_some());
+    rt.click("download:cancel");
+    assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
 }
 
 #[test]
@@ -1292,20 +1371,24 @@ fn a_notice_never_covers_the_download_button() {
         let (mut s, _) = scene("download-versions");
         s.say("Stopped. 13.8 GB of GPU memory is free again.".into());
         let rt = window_of(s, size);
-        assert!(!overlap(rect(&rt, "notice"), rect(&rt, "download-start")));
+        for key in ["download-start", "download-holds", "with:images"] {
+            assert!(!overlap(rect(&rt, "notice"), rect(&rt, key)), "{key}");
+        }
     }
 }
 
 #[test]
-fn pasting_a_name_and_return_asks_for_its_versions() {
+fn pasting_a_name_asks_for_its_versions_at_once_and_other_text_waits() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
     rt.click("page:download");
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
-    rt.paste("owner/Muse-GGUF");
+    rt.paste("owner/");
     rt.frame(3.0 / 60.0);
-    rt.key(rune::Key::Enter.into());
+    assert_eq!(rt.state.link.text, "owner/");
+    assert!(jobs.is_empty() && rt.state.listing == Listing::Empty);
+    rt.paste(" owner/Muse-GGUF\n");
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.state.link.text, "owner/Muse-GGUF");
     assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO), "{:?}", rt.state.listing);

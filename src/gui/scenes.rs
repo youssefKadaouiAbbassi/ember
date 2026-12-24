@@ -1,7 +1,7 @@
 //! Fixed states of the window: what the screenshots show and what the view tests draw.
 
 use super::core::ModelInfo;
-use super::state::{AppState, Dialog, Listing, Offer, Page, Phase, Run, Transfer};
+use super::state::{AppState, Dialog, Listing, Offer, Over, Page, Phase, Run, Transfer};
 use crate::events::{Cancel, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Pending, RepoFile};
@@ -20,6 +20,7 @@ pub const ALL: &[Scene] = &[
     ("fetching", fetching),
     ("loading", loading),
     ("running", running),
+    ("memory", memory),
     ("failed", failed),
     ("overflow", overflow),
     ("switch", switch),
@@ -154,6 +155,11 @@ fn running(s: &mut AppState) {
     };
 }
 
+fn memory(s: &mut AppState) {
+    running(s);
+    s.over = Over::MemoryBar;
+}
+
 fn failed(s: &mut AppState) {
     idle(s);
     s.run = Run::Failed {
@@ -199,7 +205,7 @@ fn missing(s: &mut AppState) {
 
 fn drop_hover(s: &mut AppState) {
     idle(s);
-    s.drop_hover = true;
+    s.over = Over::WindowWithFile;
 }
 
 fn remove(s: &mut AppState) {
@@ -274,6 +280,7 @@ fn download_stopped(s: &mut AppState) {
 fn download_done(s: &mut AppState) {
     download_versions(s);
     transfer(s, Phase::Done(MUSE.into()));
+    s.select(GEMMA);
 }
 
 fn download_error(s: &mut AppState) {
