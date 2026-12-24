@@ -6,7 +6,7 @@ use crate::gpu::{self, Gpu};
 use crate::hf::{self, Pending, Version};
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
-use crate::server::{self, Live};
+use crate::server::{self, Live, Spec};
 use crate::{models, tune};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -27,6 +27,10 @@ pub struct ModelInfo {
     pub found_drafter: Option<String>,
     /// Speed of the best measured result, when the model was measured.
     pub measured_tps: Option<f64>,
+    /// What the model took of the card in that result (MiB), and whether its drafter was on.
+    pub measured_mib: Option<(bool, u64)>,
+    /// Size of the drafter that is in use or would be used.
+    pub drafter_bytes: u64,
     /// The file was moved or deleted.
     pub missing: bool,
     /// ember downloaded it into its own folder, so it may delete it again.
@@ -84,8 +88,8 @@ fn file_name(path: &Path) -> String {
 fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
     let (found_images, found_drafter) = models::discover(&model.path);
     let measured = tune::TuneFile::load(model);
-    let best =
-        measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| t.results[i].gen_tps));
+    let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
+    let found_drafter = model.draft.clone().or(found_drafter);
     ModelInfo {
         name: model.name.clone(),
         file: model.path.display().to_string(),
@@ -93,8 +97,10 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         images: model.mmproj.as_deref().map(file_name),
         drafter: model.draft.as_deref().map(file_name),
         found_images: model.mmproj.clone().or(found_images).as_deref().map(file_name),
-        found_drafter: model.draft.clone().or(found_drafter).as_deref().map(file_name),
-        measured_tps: best,
+        found_drafter: found_drafter.as_deref().map(file_name),
+        measured_tps: best.map(|r| r.gen_tps),
+        measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
+        drafter_bytes: found_drafter.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         missing: !model.path.is_file(),
         downloaded: is_ours(model),
     }

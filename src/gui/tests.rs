@@ -2,7 +2,7 @@
 
 use super::core::{Core, ModelInfo, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
-use super::state::{AppState, Dialog, Job, Listing, Msg, Next, Page, Phase, Run};
+use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Page, Phase, Run};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
@@ -51,6 +51,8 @@ fn info(name: &str) -> ModelInfo {
         found_images: None,
         found_drafter: Some("dflash.gguf".into()),
         measured_tps: Some(40.0),
+        measured_mib: None,
+        drafter_bytes: 1_500_000_000,
         missing: false,
         downloaded: false,
     }
@@ -152,7 +154,7 @@ fn a_start_shows_its_steps_and_then_runs() {
     s.apply(Msg::Event(Event::Step(Step::LoadingModel)), now);
     assert!(matches!(s.run, Run::Starting { step: Step::LoadingModel, progress: None, .. }));
     s.apply(Msg::Started(started("A")), now);
-    assert!(matches!(&s.run, Run::Running { model, overflow: false, .. } if model == "A"));
+    assert!(matches!(&s.run, Run::Running { model, overflow: None, .. } if model == "A"));
     assert_eq!(s.gpu, Some(card(15146)));
 }
 
@@ -316,9 +318,9 @@ fn overflow_is_flagged_from_a_reading() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
     s.apply(Msg::Reading(reading(Some("A"), None, Some(900))), now);
-    assert!(matches!(s.run, Run::Running { overflow: true, .. }));
+    assert!(matches!(s.run, Run::Running { overflow: Some(true), .. }));
     s.apply(Msg::Reading(reading(Some("A"), None, Some(100))), now);
-    assert!(matches!(s.run, Run::Running { overflow: false, .. }));
+    assert!(matches!(s.run, Run::Running { overflow: Some(false), .. }));
 }
 
 #[test]
@@ -482,9 +484,9 @@ fn the_running_model_is_shown_first_and_else_the_first_one() {
 #[test]
 fn a_selection_stays_until_its_model_is_gone() {
     let (mut s, _, now) = app();
-    s.show_page(Page::Download);
+    s.show_page(Page::Add);
     s.select("B");
-    assert_eq!((s.selected(), s.page), (Some("B"), Page::Models));
+    assert_eq!((s.selected(), s.page), (Some("B"), Page::Home));
     running(&mut s, "A", now);
     s.apply(Msg::Snapshot(Box::new(snapshot(None))), now);
     assert_eq!(s.selected(), Some("B"));
@@ -497,9 +499,9 @@ fn a_selection_stays_until_its_model_is_gone() {
 #[test]
 fn an_added_model_is_shown() {
     let (mut s, _, now) = app();
-    s.show_page(Page::Download);
+    s.show_page(Page::Add);
     s.apply(Msg::Added(Ok("B".into())), now);
-    assert_eq!((s.selected(), s.page), (Some("B"), Page::Models));
+    assert_eq!((s.selected(), s.page), (Some("B"), Page::Home));
 }
 
 #[test]
@@ -775,11 +777,10 @@ fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
 fn the_empty_state_offers_add_and_find() {
     let (s, _) = scene("empty");
     let mut rt = window(s);
-    assert_shows(&rt, "Add a file from disk");
     assert_shows(&rt, "Drop a model here");
-    assert!(rt.find("add-file").is_some() && rt.find("add-file:page").is_some());
+    assert!(rt.find("add-file:page").is_some() && rt.find("options").is_none());
     rt.click("find-model");
-    assert_eq!(rt.state.page, Page::Download);
+    assert_eq!(rt.state.page, Page::Add);
     rt.frame(1.0 / 60.0);
     rt.click("browse:trending");
     assert_eq!(rt.take_url_requests(), ["https://huggingface.co/models?library=gguf&sort=trending"]);
@@ -794,15 +795,15 @@ fn tapping_start_sends_one_start_job() {
 }
 
 #[test]
-fn a_sidebar_row_opens_the_page_of_its_model() {
+fn the_model_picked_from_the_list_is_the_one_that_starts() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
     assert!(rt.find("start:B").is_none());
-    rt.click("page:download");
+    rt.click("picker-trigger");
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("start:A").is_none());
-    rt.click("select:B");
+    rt.click("picker-option-B");
     rt.frame(2.0 / 60.0);
+    assert!(!rt.state.picker.is_open() && rt.find("start:A").is_none());
     rt.click("start:B");
     assert_eq!(jobs.starts(), ["B"]);
 }
@@ -811,9 +812,13 @@ fn a_sidebar_row_opens_the_page_of_its_model() {
 fn the_switches_change_the_companions_only_while_the_model_is_stopped() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
+    assert!(rt.find("drafter").is_none(), "the options are behind their button");
+    rt.click("options");
+    rt.frame(1.0 / 60.0);
     rt.click("drafter");
     assert!(matches!(&jobs.take()[..], [Job::SetCompanions { model, images: false, drafter: false }] if model == "A"));
-    let (s, jobs) = scene("running");
+    let (mut s, jobs) = scene("running");
+    s.toggle_options();
     let mut rt = window(s);
     assert!(is_disabled(&rt, "drafter"));
     rt.click("drafter");
@@ -821,19 +826,21 @@ fn the_switches_change_the_companions_only_while_the_model_is_stopped() {
 }
 
 #[test]
-fn remove_is_on_the_page_of_the_model() {
-    let (s, jobs, _) = app();
+fn remove_is_among_the_options_of_the_model_and_closes_them() {
+    let (mut s, jobs, _) = app();
+    s.toggle_options();
     let mut rt = window(s);
     rt.click("remove:A");
     assert!(matches!(&jobs.take()[..], [Job::Remove { model, delete_files: false }] if model == "A"));
+    assert_eq!(rt.state.over, Over::Nothing);
 }
 
 #[test]
 fn a_running_model_shows_speed_context_and_address() {
     let (s, _) = scene("running");
     let rt = window(s);
-    assert_shows(&rt, "Running · up 12 min");
-    assert_shows(&rt, "40.3 tok/s");
+    assert_shows(&rt, "Running for 12 min");
+    assert_shows(&rt, "40.3");
     assert_shows(&rt, "3,120 of 65,536");
     assert_shows(&rt, "http://127.0.0.1:9931/v1");
 }
@@ -860,46 +867,58 @@ fn the_strip_blocks_are_as_wide_as_their_share() {
     let rt = window(s);
     let share = rect(&rt, "seg:model")[2] / rect(&rt, "strip")[2];
     assert!((share - 14089.0 / 16380.0).abs() < 0.01, "{share}");
-    assert_shows(&rt, "1.2 GB free of 16.0 GB");
+    assert_shows(&rt, "1.2 GB free");
+    assert_shows(&rt, "of 16.0 GB");
 }
 
 #[test]
-fn the_parts_of_the_memory_bar_show_only_while_it_is_pointed_at() {
+fn the_memory_band_names_every_part_of_a_running_model() {
     let (s, _) = scene("running");
-    let mut rt = window(s);
-    let shown = |rt: &Runtime<AppState>| texts(rt).iter().any(|t| t == "Other programs");
-    assert!(!shown(&rt));
-    let strip = rect(&rt, "strip");
-    rt.pointer_move(strip[0] + strip[2] / 2.0, strip[1] + strip[3] / 2.0);
-    rt.frame(1.0);
-    rt.frame(2.0);
-    for label in ["Other programs", "Model", "9.2 GB", "Drafter", "Safety margin kept free"] {
+    let rt = window(s);
+    for label in ["Other programs", "Model", "9.2 GB", "Context", "Drafter", "Working memory", "1.3 GB free"] {
         assert_shows(&rt, label);
     }
-    rt.pointer_move(strip[0] + strip[2] + 200.0, 200.0);
-    rt.frame(3.0);
-    rt.frame(4.0);
-    assert!(!shown(&rt));
+    assert_shows(&rt, "Nothing spilled into system RAM");
+    assert!(rt.find("seg:forecast").is_none(), "what runs is measured, not foretold");
 }
 
 #[test]
-fn a_row_starts_and_stops_its_model_without_opening_its_page() {
-    let (s, jobs, _) = app();
+fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
+    let (s, _, now) = app();
     let mut rt = window(s);
-    rt.click("row-start:B");
-    assert_eq!(jobs.starts(), ["B"]);
-    assert_eq!(rt.state.selected(), Some("A"), "only the button was pressed");
-    rt.frame(1.0 / 60.0);
-    assert!(is_disabled(&rt, "row-start:A"), "one engine at a time");
-    rt.click("row-stop:B");
-    assert!(matches!(jobs.take()[..], [Job::Stop]));
+    // 12.5 and 1.5 billion bytes, and 512 MiB of working memory for each
+    let mib = (12_500_000_000_u64 >> 20) + (1_500_000_000 >> 20) + 1024;
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true }));
+    assert_shows(&rt, "(estimate)");
+    let share = rect(&rt, "seg:forecast")[2] / rect(&rt, "strip")[2];
+    assert!((share - mib as f32 / 16380.0).abs() < 0.01, "{share}");
+
+    running(&mut rt.state, "A", now);
+    assert_eq!(rt.state.next_forecast(), None);
+    rt.state.press_stop();
+    rt.state.apply(Msg::Stopped(stopped()), now);
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false }));
+    // without its drafter it takes something else, which is not known yet
+    rt.state.models[0].drafter = None;
+    assert!(rt.state.next_forecast().is_some_and(|f| f.estimate));
 }
 
 #[test]
-fn start_on_a_row_asks_before_it_stops_the_running_model() {
-    let (s, jobs) = scene("running");
+fn a_model_that_needs_more_than_is_free_says_so_and_stays_inside_the_bar() {
+    let (mut s, _, _) = app();
+    s.gpu = Some(card(9000));
+    let rt = window(s);
+    assert_shows(&rt, "GB more than is free");
+    let (block, strip) = (rect(&rt, "seg:forecast"), rect(&rt, "strip"));
+    assert!(block[0] + block[2] <= strip[0] + strip[2] + 0.5);
+}
+
+#[test]
+fn start_on_another_model_asks_before_it_stops_the_running_one() {
+    let (s, jobs) = scene("other-running");
     let mut rt = window(s);
-    rt.click("row-start:gemma-3-4b-it-Q4_K_M");
+    assert_shows(&rt, "Only one model runs at a time.");
+    rt.click("start:gemma-3-4b-it-Q4_K_M");
     assert!(jobs.is_empty());
     assert!(matches!(rt.state.dialog, Some(Dialog::Switch { .. })));
 }
@@ -920,7 +939,7 @@ fn a_missing_file_says_so_and_cannot_be_started() {
     let (s, jobs) = scene("missing");
     let missing = s.models.iter().find(|m| m.missing).expect("the scene has a missing file").name.clone();
     let mut rt = window(s);
-    assert_shows(&rt, "file missing");
+    assert_shows(&rt, "File missing");
     let start = format!("start:{missing}");
     assert!(is_disabled(&rt, &start));
     rt.click(&start);
@@ -941,7 +960,8 @@ fn a_dropped_gguf_becomes_an_add_job_and_other_files_do_not() {
 
 #[test]
 fn the_file_dialog_answer_becomes_an_add_job() {
-    let (s, jobs, _) = app();
+    let (mut s, jobs, _) = app();
+    s.open_add();
     let mut rt = window(s);
     rt.click("add-file");
     let (_, options) = rt.file_dialog().expect("the file dialog is open");
@@ -1024,20 +1044,26 @@ fn a_running_model_fits_the_smallest_window() {
     }
     let cut: Vec<String> = rt.elements().into_iter().filter(|e| e.text_cut).filter_map(|e| e.text).collect();
     assert!(cut.is_empty(), "{cut:?}");
-    // the version is on the second line and under Files, not in the name
+    // the version stands beside the name, not in it
     assert!(!texts(&rt).iter().any(|t| t == "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S"));
-    assert_shows(&rt, "IQ3_S · 12.5 GB");
+    assert_shows(&rt, "IQ3_S");
 }
 
 #[test]
-fn the_download_page_keeps_its_controls_in_the_smallest_window() {
-    // the list scrolls and may be cut; what stays in place may not
+fn a_download_fits_the_smallest_window_beside_start() {
     let (s, _) = scene("downloading");
     let rt = window_of(s, SMALLEST);
-    for key in ["link", "look-up", "transfer", "transfer:cancel", "strip"] {
+    let keys = [&format!("start:{}", rt.state.selected().unwrap()), "transfer", "strip"];
+    for (i, key) in keys.iter().enumerate() {
         assert!(inside_the_smallest_window(rect(&rt, key)), "{key}");
+        for other in &keys[i + 1..] {
+            assert!(!overlap(rect(&rt, key), rect(&rt, other)), "{key} is over {other}");
+        }
     }
-    assert!(!overlap(rect(&rt, "transfer"), rect(&rt, "strip")));
+}
+
+fn s_adds(rt: &Runtime<AppState>) -> bool {
+    rt.state.page == Page::Add && rt.find("add").is_some()
 }
 
 #[test]
@@ -1048,11 +1074,11 @@ fn every_scene_draws_in_both_themes_and_sizes() {
                 let (s, _) = scene(name);
                 let mut rt = Runtime::new(s, view::root, size, Env::new(dark, 1.0));
                 rt.frame(0.0);
-                assert!(rt.find("strip").is_some(), "{name}");
+                assert!(rt.find("strip").is_some() || s_adds(&rt), "{name}");
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 22);
+    assert_eq!(scenes::ALL.len(), 25);
 }
 
 #[test]
@@ -1063,7 +1089,7 @@ fn a_tick_is_due_every_two_seconds_only() {
     assert!(super::tick_due(Some(last), last + Duration::from_secs(2)));
 }
 
-// ---- the Download page
+// ---- the Add page
 
 const REPO: &str = "owner/Muse-GGUF";
 
@@ -1083,10 +1109,10 @@ fn offered() -> Vec<Version> {
         .into()
 }
 
-/// A window whose Download page lists the versions of REPO.
+/// A window whose Add page lists the versions of REPO.
 fn listed(link: &str) -> (AppState, Jobs, Instant) {
     let (mut s, jobs, now) = app();
-    s.show_page(Page::Download);
+    s.show_page(Page::Add);
     s.link = rune::TextEdit::new(link);
     s.look_up();
     assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
@@ -1142,15 +1168,22 @@ fn an_unreadable_card_counts_two_gigabytes_for_others_and_judges_nothing() {
 }
 
 #[test]
-fn only_a_model_link_on_the_clipboard_is_offered() {
-    let (mut s, jobs, _) = app();
+fn a_model_link_on_the_clipboard_is_looked_up_at_once_and_nothing_else_is() {
+    let (mut s, jobs, now) = app();
+    s.open_add();
     for other in ["", "owner/name", "https://example.com/a/b", "a password"] {
-        s.clipboard_read(other);
-        assert_eq!(s.clipboard, None, "{other}");
+        assert!(!s.clipboard_read(other), "{other}");
     }
-    s.clipboard_read(" https://huggingface.co/owner/Muse-GGUF\n");
-    s.use_clipboard();
+    assert!(jobs.is_empty());
+    let link = " https://huggingface.co/owner/Muse-GGUF\n";
+    assert!(s.clipboard_read(link) && s.copied);
     assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    s.choose_version(1);
+    assert!(s.clipboard_read(link) && jobs.is_empty(), "the versions are there already");
+    assert_eq!(chosen(&s), "Q4_K_M");
+    s.change_model();
+    assert!(s.listing == Listing::Empty && !s.copied);
 }
 
 #[test]
@@ -1185,16 +1218,13 @@ fn a_cancelled_download_resumes_where_it_stopped() {
     let [Job::Download { what, cancel }] = &sent[..] else { panic!("{sent:?}") };
     s.apply(Msg::Transfer(Event::Progress { done: 1000, total: what.total() }), now);
     s.cancel_download();
-    assert!(cancel.is_cancelled() && s.is_downloading() && s.downloadable().is_none());
+    assert!(cancel.is_cancelled() && s.is_downloading());
     s.apply(Msg::Downloaded(Err("cancelled".into())), now);
     assert!(matches!(s.transfer.as_ref().unwrap().phase, Phase::Stopped { error: None }));
     let mut snap = snapshot(None);
     snap.pending = Some((what.clone(), 1500));
     s.apply(Msg::Snapshot(Box::new(snap)), now);
     assert_eq!(s.transfer.as_ref().unwrap().done, 1500, "the disk knows better than the last report");
-    assert!(s.downloadable().is_none(), "the strip's Resume is the one way on");
-    s.choose_version(0);
-    assert!(s.downloadable().is_some());
     s.resume_download();
     assert_eq!(s.transfer.as_ref().unwrap().done, 1500);
     assert!(
@@ -1221,7 +1251,7 @@ fn a_download_that_breaks_says_why_and_can_be_discarded() {
 fn a_finished_download_leads_to_the_page_of_its_model() {
     let (mut s, _, now) = listed(REPO);
     s.press_download();
-    s.show_page(Page::Models);
+    s.show_page(Page::Home);
     s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
     assert!(matches!(&s.transfer.as_ref().unwrap().phase, Phase::Done(n) if n == "Muse-IQ3_S"));
     assert!(s.close_requested(), "nothing is downloading any more");
@@ -1229,15 +1259,17 @@ fn a_finished_download_leads_to_the_page_of_its_model() {
     assert_shows(&rt, "Muse is downloaded.");
     rt.click_by_role("button", "Open");
     let s = &rt.state;
-    assert!(s.transfer.is_none() && s.page == Page::Models && s.selected() == Some("Muse-IQ3_S"));
+    assert!(s.transfer.is_none() && s.page == Page::Home && s.selected() == Some("Muse-IQ3_S"));
 }
 
 #[test]
-fn a_download_that_ends_on_its_own_page_opens_the_model_at_once() {
+fn download_leads_back_to_the_first_page_and_its_end_leaves_the_picked_model() {
     let (mut s, _, now) = listed(REPO);
     s.press_download();
+    assert_eq!(s.page, Page::Home);
     s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
-    assert!(s.transfer.is_none() && s.page == Page::Models && s.selected() == Some("Muse-IQ3_S"));
+    assert_eq!(s.selected(), Some("A"), "Start does not change under the pointer");
+    assert!(s.transfer.is_some(), "a toast offers to open it");
 }
 
 #[test]
@@ -1325,20 +1357,24 @@ fn removing_with_its_files_keeps_what_another_model_uses_and_what_ember_did_not_
 fn the_download_page_lists_marks_ticks_and_downloads() {
     let (s, jobs, _) = listed(REPO);
     let mut rt = window(s);
-    for wanted in ["owner/Muse-GGUF", "Estimates", "Best fit", "fits with drafter", "too big", "Download 13.5 GB"] {
+    for wanted in ["owner/Muse-GGUF", "Best fit", "leaves", "not with drafter", "All 3", "13.5 GB to download"] {
         assert_shows(&rt, wanted);
     }
+    assert!(rt.find("version:Q8_0").is_none(), "too big, so only under All");
+    rt.click("show:all");
+    rt.frame(0.5 / 60.0);
+    assert_shows(&rt, "too big");
     assert!(rect(&rt, "version:IQ3_S")[1] < rect(&rt, "version:Q8_0")[1], "the best fit comes first");
     rt.click("with:images");
     rt.frame(1.0 / 60.0);
-    assert_shows(&rt, "Download 12.5 GB");
+    assert_shows(&rt, "12.5 GB to download");
     rt.click("download-start");
     assert!(matches!(&jobs.take()[..], [Job::Download { what, .. }] if what.version.images.is_none()));
 }
 
 #[test]
 fn versions_that_fit_come_first_and_too_big_ones_last() {
-    let (s, _) = scene("download-versions");
+    let (s, _) = scene("versions-drafter");
     let Listing::Ready(offer) = &s.listing else { panic!("versions are listed") };
     let order: Vec<&str> =
         s.version_order(&offer.versions).into_iter().map(|i| offer.versions[i].label.as_str()).collect();
@@ -1346,33 +1382,54 @@ fn versions_that_fit_come_first_and_too_big_ones_last() {
 }
 
 #[test]
-fn the_download_area_stays_in_reach_and_says_what_the_total_holds() {
-    let (s, _) = scene("download-versions");
-    let rt = window_of(s, SMALLEST);
-    for key in ["with:images", "with:drafter", "download-holds", "download-start"] {
+fn the_choice_stays_in_reach_in_the_smallest_window() {
+    let (s, _) = scene("versions-drafter");
+    let mut rt = window_of(s, SMALLEST);
+    for key in ["with:images", "with:drafter", "version-bar", "leaves", "download-start", "change-model"] {
         assert!(inside_the_smallest_window(rect(&rt, key)), "{key}");
     }
-    assert_shows(&rt, "IQ3_S 11.7 GB + image projector 3.6 GB + drafter 1.5 GB");
-    assert!(rt.find("browse:trending").is_some(), "the listings stay reachable");
+    assert_shows(&rt, "16.7 GB to download");
+    assert_shows(&rt, "Leaves 1.0 GB free of 16.0 GB.");
+    rt.click("with:drafter");
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Leaves 2.9 GB free of 16.0 GB.");
 }
 
 #[test]
-fn a_running_download_can_be_cancelled_from_its_page() {
-    let (s, _) = scene("downloading");
-    let mut rt = window(s);
-    assert!(rt.find("download:running").is_some() && rt.find("transfer").is_some());
-    rt.click("download:cancel");
-    assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
+fn hiding_the_versions_that_are_too_big_never_hides_the_chosen_one() {
+    let (mut s, _, _) = listed("https://huggingface.co/owner/Muse-GGUF/blob/main/Muse-Q8_0.gguf");
+    assert!(matches!(&s.listing, Listing::Ready(offer) if offer.all), "the linked file is too big");
+    s.show_all_versions(false);
+    assert_eq!(chosen(&s), "IQ3_S");
+    s.show_all_versions(true);
+    assert_eq!(chosen(&s), "IQ3_S");
 }
 
 #[test]
-fn a_notice_never_covers_the_download_button() {
+fn a_second_download_waits_for_the_first() {
+    let (mut s, _) = scene("downloading");
+    s.show_page(Page::Add);
+    let rt = window(s);
+    assert!(is_disabled(&rt, "download-start"));
+    assert_shows(&rt, "Another download is running");
+}
+
+#[test]
+fn a_notice_never_covers_a_button() {
+    let start = "start:Muse-Glimmer-1.5-30B-Uncensored-IQ3_S";
+    let screens: [(&str, &[&str]); 3] = [
+        ("versions-drafter", &["download-start", "with:images"]),
+        ("downloading", &[start, "transfer:cancel"]),
+        ("running", &["stop", "copy-url"]),
+    ];
     for size in [WINDOW, SMALLEST] {
-        let (mut s, _) = scene("download-versions");
-        s.say("Stopped. 13.8 GB of GPU memory is free again.".into());
-        let rt = window_of(s, size);
-        for key in ["download-start", "download-holds", "with:images"] {
-            assert!(!overlap(rect(&rt, "notice"), rect(&rt, key)), "{key}");
+        for (name, keys) in screens {
+            let (mut s, _) = scene(name);
+            s.say("Stopped. 13.8 GB of GPU memory is free again.".into());
+            let rt = window_of(s, size);
+            for key in keys {
+                assert!(!overlap(rect(&rt, "notice"), rect(&rt, key)), "{name}: {key}");
+            }
         }
     }
 }
@@ -1381,7 +1438,7 @@ fn a_notice_never_covers_the_download_button() {
 fn pasting_a_name_asks_for_its_versions_at_once_and_other_text_waits() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
-    rt.click("page:download");
+    rt.click("page:add");
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
     rt.paste("owner/");
@@ -1395,11 +1452,10 @@ fn pasting_a_name_asks_for_its_versions_at_once_and_other_text_waits() {
 }
 
 #[test]
-fn the_download_shows_on_every_page_and_cancels() {
-    let (mut s, _) = scene("downloading");
-    s.show_page(Page::Models);
+fn the_download_shows_under_start_and_cancels() {
+    let (s, _) = scene("downloading");
     let mut rt = window(s);
-    assert_shows(&rt, "5.2 of 16.7 GB · 48.3 MB/s · 5 min left");
+    assert_shows(&rt, "Q8_0 · 3.8 of 12.4 GB · 48.3 MB/s · 4 min left");
     rt.click("transfer:cancel");
     assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
 }
@@ -1410,7 +1466,7 @@ fn small_files_are_shown_in_megabytes() {
     small.truncate(1);
     small[0].files[0].size = 84 << 20;
     let (mut s, _, now) = app();
-    s.show_page(Page::Download);
+    s.show_page(Page::Add);
     s.link = rune::TextEdit::new(REPO);
     s.look_up();
     s.apply(Msg::Listed { repo: REPO.into(), found: Ok(small) }, now);
@@ -1421,4 +1477,45 @@ fn small_files_are_shown_in_megabytes() {
 fn a_model_that_cannot_be_listed_says_why() {
     let (s, _) = scene("download-error");
     assert_shows(&window(s), "has no GGUF model files");
+}
+
+/// Answers the window's one question about the clipboard. Focus changes and answers arrive with
+/// the next frame, at `now` and after it.
+#[track_caller]
+fn hold_on_the_clipboard(rt: &mut Runtime<AppState>, text: &str, now: f64) {
+    rt.frame(now);
+    let asked = rt.take_clipboard_read_requests();
+    let [request] = &asked[..] else { panic!("{} questions about the clipboard", asked.len()) };
+    assert!(rt.complete_clipboard_read(request.id, rune::ClipboardContent::from(text.to_string())));
+    rt.frame(now + 0.1);
+}
+
+fn leave_and_come_back(rt: &mut Runtime<AppState>, now: f64) {
+    rt.window_focus(false);
+    rt.frame(now);
+    rt.window_focus(true);
+}
+
+#[test]
+fn a_link_copied_in_the_browser_is_picked_up_when_the_window_comes_back() {
+    let link = "https://huggingface.co/owner/Muse-GGUF";
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("page:add");
+    hold_on_the_clipboard(&mut rt, "a password", 1.0);
+    assert!(jobs.is_empty() && rt.state.listing == Listing::Empty);
+    leave_and_come_back(&mut rt, 2.0);
+    hold_on_the_clipboard(&mut rt, link, 3.0);
+    assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
+    // "Change", and back with the same link still copied: it is not looked up again by itself
+    rt.state.change_model();
+    leave_and_come_back(&mut rt, 4.0);
+    hold_on_the_clipboard(&mut rt, link, 5.0);
+    assert!(jobs.is_empty());
+    // but "Add a model" pressed anew starts from the clipboard
+    rt.state.show_page(Page::Home);
+    rt.frame(6.0);
+    rt.click("page:add");
+    hold_on_the_clipboard(&mut rt, link, 7.0);
+    assert_eq!(jobs.take().len(), 1);
 }

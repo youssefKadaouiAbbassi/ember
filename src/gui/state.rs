@@ -11,7 +11,7 @@ use crate::run::{Started, Stopped};
 use crate::server::{Live, SpeedMeter};
 use rune::TextEdit;
 use rune_kit::CopyButtonState;
-use rune_kit::shell::PaneState;
+use rune_kit::headless::SelectState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,8 +45,8 @@ pub enum Run {
         live: Option<Live>,
         /// Speed of the current answer, or of the last one.
         tps: Option<f64>,
-        /// The model spilled into system RAM.
-        overflow: bool,
+        /// The model spilled into system RAM. Nothing when that cannot be read.
+        overflow: Option<bool>,
     },
     Stopping {
         model: String,
@@ -71,21 +71,31 @@ pub enum Dialog {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Models,
-    Download,
+    /// The model picker, Start or Stop, and the card's memory.
+    Home,
+    /// Finding a model on Hugging Face and choosing its version.
+    Add,
 }
 
-/// What is pointed at, where that changes what is drawn.
+/// What lies over the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
     Nothing,
-    /// The pointer or the keyboard is on the memory bar: its parts are listed.
-    MemoryBar,
-    /// A model file is being dragged over the window.
+    /// The options of the selected model.
+    Options,
+    /// A file is held over the window.
     WindowWithFile,
 }
 
-/// What the Download page shows under the paste box.
+/// What a model is expected to take of the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forecast {
+    pub mib: u64,
+    /// Worked out from the file sizes, because the model never ran here.
+    pub estimate: bool,
+}
+
+/// What the Add page knows of the model asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Listing {
     Empty,
@@ -102,6 +112,8 @@ pub struct Offer {
     pub chosen: usize,
     pub images: bool,
     pub drafter: bool,
+    /// Versions that are too big are listed too.
+    pub all: bool,
 }
 
 impl Offer {
@@ -135,7 +147,7 @@ pub enum Phase {
     Done(String),
 }
 
-/// The one download, shown in the sidebar.
+/// The one download, shown under Start.
 #[derive(Clone, Debug)]
 pub struct Transfer {
     pub what: Pending,
@@ -248,18 +260,18 @@ pub struct Ticks {
 
 pub struct AppState {
     pub page: Page,
-    /// The model whose page is shown. Read it through `selected`.
+    /// The model in the picker. Read it through `selected`.
     selected: Option<String>,
-    /// The sidebar's width, and whether it is open.
-    pub sidebar: PaneState,
+    /// The list the selected model is picked from.
+    pub picker: SelectState,
     /// The copy button beside the address, while it says "copied".
     pub copy: CopyButtonState,
     /// The paste box.
     pub link: TextEdit,
     pub listing: Listing,
     pub transfer: Option<Transfer>,
-    /// A model link found on the clipboard, offered under the paste box.
-    pub clipboard: Option<String>,
+    /// The link in the paste box came from the clipboard by itself.
+    pub copied: bool,
     pub over: Over,
     pub models: Vec<ModelInfo>,
     pub engine: Option<String>,
@@ -278,11 +290,18 @@ pub struct AppState {
     pub ticks: Ticks,
     jobs: JobSink,
     meter: SpeedMeter,
+    /// What each model took of the card in this session, with and without its drafter.
+    taken: Vec<(String, bool, u64)>,
 }
 
 /// MiB as GB with one decimal, the way every size is shown.
 pub fn gb(mib: u64) -> String {
     format!("{:.1}", mib as f64 / 1024.0)
+}
+
+/// Whether the engine spilled into system RAM, when that can be read.
+fn spilled(shared_mib: Option<u64>) -> Option<bool> {
+    shared_mib.map(|mib| memory::overflowed(Some(mib)))
 }
 
 fn first_line(text: &str) -> String {
@@ -292,14 +311,14 @@ fn first_line(text: &str) -> String {
 impl AppState {
     pub fn new(jobs: JobSink) -> AppState {
         AppState {
-            page: Page::Models,
+            page: Page::Home,
             selected: None,
-            sidebar: PaneState::new(276.0).range(216.0, 360.0),
+            picker: SelectState::new(),
             copy: CopyButtonState::new(),
             link: TextEdit::new(""),
             listing: Listing::Empty,
             transfer: None,
-            clipboard: None,
+            copied: false,
             over: Over::Nothing,
             models: Vec::new(),
             engine: None,
@@ -314,18 +333,19 @@ impl AppState {
             ticks: Ticks::default(),
             jobs,
             meter: SpeedMeter::default(),
+            taken: Vec::new(),
         }
     }
 
-    /// The model whose page is shown.
+    /// The model in the picker.
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
 
-    /// Shows a model's page.
+    /// Picks a model.
     pub fn select(&mut self, model: &str) {
         self.selected = Some(model.to_string());
-        self.show_page(Page::Models);
+        self.show_page(Page::Home);
     }
 
     /// With nothing selected, or a model that is gone: the running model, else the first one.
@@ -341,6 +361,10 @@ impl AppState {
 
     pub fn point_at(&mut self, what: Over, on: bool) {
         self.over = if on { what } else { Over::Nothing };
+    }
+
+    pub fn toggle_options(&mut self) {
+        self.point_at(Over::Options, self.over != Over::Options);
     }
 
     fn send(&self, job: Job) {
@@ -383,6 +407,8 @@ impl AppState {
             found_images: None,
             found_drafter: None,
             measured_tps: None,
+            measured_mib: None,
+            drafter_bytes: 0,
             missing: false,
             downloaded: false,
         })
@@ -398,8 +424,11 @@ impl AppState {
         Some(memory::segments(gpu.total_mib, gpu.used_mib, own, report))
     }
 
-    fn show_running(&mut self, state: State, overflow: bool) {
+    fn show_running(&mut self, state: State, overflow: Option<bool>) {
         self.meter = SpeedMeter::default();
+        if let Some(mib) = state.own_mib {
+            self.remember_taken(&state.model, state.label.contains("+draft"), mib);
+        }
         self.run = Run::Running { model: state.model.clone(), state: Box::new(state), live: None, tps: None, overflow };
     }
 
@@ -437,7 +466,7 @@ impl AppState {
                     if started.gpu_after.is_some() {
                         self.gpu = started.gpu_after;
                     }
-                    self.show_running(started.state, memory::overflowed(started.shared_mib));
+                    self.show_running(started.state, spilled(started.shared_mib));
                 }
             }
             Msg::StartFailed { error, log } => {
@@ -475,10 +504,6 @@ impl AppState {
                         Err(_) if matches!(transfer.phase, Phase::Cancelling) => Phase::Stopped { error: None },
                         Err(why) => Phase::Stopped { error: Some(first_line(&why)) },
                     };
-                    // elsewhere a toast offers to open it
-                    if self.page == Page::Download {
-                        self.show_downloaded();
-                    }
                 }
             }
             Msg::Failed(text) => {
@@ -514,7 +539,7 @@ impl AppState {
         if let Some(state) = snap.running
             && matches!(self.run, Run::Idle | Run::Failed { .. })
         {
-            self.show_running(state, false);
+            self.show_running(state, None);
         }
         self.settle_selection();
     }
@@ -543,19 +568,36 @@ impl AppState {
         self.page = page;
     }
 
-    /// What the clipboard held when the Download page was opened.
-    pub fn clipboard_read(&mut self, text: &str) {
-        // a bare "owner/name" could be anything: only a real link is offered
-        let link = text.trim();
-        let offered = link.contains("://") && hf::parse_link(link).is_ok() && link != self.link.text;
-        self.clipboard = offered.then(|| link.to_string());
+    /// The Add page starts from what the clipboard holds: `clipboard_read` follows.
+    pub fn open_add(&mut self) {
+        self.over = Over::Nothing;
+        // with no versions on the page, the link looked up last counts as new again
+        if !matches!(self.listing, Listing::Ready(_)) {
+            self.link = TextEdit::new("");
+        }
+        self.show_page(Page::Add);
     }
 
-    pub fn use_clipboard(&mut self) {
-        if let Some(link) = self.clipboard.take() {
+    /// What the clipboard held when the Add page was opened, or when the window came back to it.
+    /// A model link is looked up at once, unless it is the one looked up last. False: no link.
+    pub fn clipboard_read(&mut self, text: &str) -> bool {
+        // a bare "owner/name" could be anything: only a real link counts
+        let link = text.trim();
+        if !link.contains("://") || hf::parse_link(link).is_err() {
+            return false;
+        }
+        if link != self.link.text {
             self.link = TextEdit::new(link);
             self.look_up();
+            self.copied = true;
         }
+        true
+    }
+
+    /// "Change": back to the paste box, for another model.
+    pub fn change_model(&mut self) {
+        self.listing = Listing::Empty;
+        self.copied = false;
     }
 
     /// Something was pasted into the box. A whole link or name replaces what was there and is looked
@@ -572,7 +614,7 @@ impl AppState {
 
     /// Asks for the versions of what is in the paste box.
     pub fn look_up(&mut self) {
-        self.clipboard = None;
+        self.copied = false;
         match hf::parse_link(&self.link.text) {
             Ok(link) => {
                 self.listing = Listing::Loading { repo: link.repo.clone(), file: link.file };
@@ -595,10 +637,26 @@ impl AppState {
                     .and_then(|f| versions.iter().position(|v| v.files.iter().any(|part| part.path == *f)));
                 // versions come largest first: with nothing that fits, the last one is closest to it
                 let chosen = linked.or_else(|| self.best_of(&versions)).unwrap_or(versions.len().saturating_sub(1));
-                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter: true })
+                // the version that is chosen is always among those listed
+                let all = versions.get(chosen).and_then(|v| self.fit_of(v)).is_none_or(|fit| fit == Fit::TooBig);
+                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter: true, all })
             }
             Err(why) => Listing::Failed(why),
         };
+    }
+
+    /// The forecast of the selected model, while nothing holds the card.
+    pub fn next_forecast(&self) -> Option<Forecast> {
+        match self.run {
+            Run::Idle | Run::Failed { .. } => self.forecast(self.picked()?),
+            Run::Starting { .. } | Run::Running { .. } | Run::Stopping { .. } => None,
+        }
+    }
+
+    /// The registered model in the picker.
+    pub fn picked(&self) -> Option<&ModelInfo> {
+        let name = self.selected()?;
+        self.models.iter().find(|m| m.name == name)
     }
 
     /// The order the versions are shown in: the best fit, the others that fit, the tight ones, then
@@ -624,6 +682,17 @@ impl AppState {
         }
     }
 
+    /// "Fits your card" or "All". A chosen version that is no longer listed gives way to the best one.
+    pub fn show_all_versions(&mut self, all: bool) {
+        let Listing::Ready(offer) = &self.listing else { return };
+        let hidden = !all && offer.version().and_then(|v| self.fit_of(v)) == Some(Fit::TooBig);
+        let first = self.version_order(&offer.versions).first().copied();
+        if let Listing::Ready(offer) = &mut self.listing {
+            offer.all = all;
+            offer.chosen = first.filter(|_| hidden).unwrap_or(offer.chosen);
+        }
+    }
+
     pub fn toggle_images(&mut self) {
         if let Listing::Ready(offer) = &mut self.listing {
             offer.images = !offer.images;
@@ -636,11 +705,33 @@ impl AppState {
         }
     }
 
-    /// The chosen version, unless a download is under way or it is the one the strip already shows.
-    pub fn downloadable(&self) -> Option<&Offer> {
-        let Listing::Ready(offer) = &self.listing else { return None };
-        let shown = self.transfer.as_ref().is_some_and(|t| t.is_active() || Some(&t.what) == offer.wanted().as_ref());
-        (!shown).then_some(offer)
+    /// What a version is expected to take, with its drafter when that is switched on.
+    pub fn version_mib(offer: &Offer, version: &Version) -> u64 {
+        let drafter = version.drafter.as_ref().filter(|_| offer.drafter);
+        hf::needs_mib(version) + drafter.map_or(0, |d| (d.size >> 20) + hf::WORK_MIB)
+    }
+
+    fn remember_taken(&mut self, model: &str, drafter: bool, mib: u64) {
+        self.taken.retain(|(name, with, _)| name != model || *with != drafter);
+        self.taken.push((model.to_string(), drafter, mib));
+    }
+
+    /// What a model will take once it is started: what it took before, else an estimate.
+    pub fn forecast(&self, m: &ModelInfo) -> Option<Forecast> {
+        if m.missing || m.file.is_empty() {
+            return None;
+        }
+        let drafter = m.drafter.is_some();
+        let taken = self.taken.iter().find(|(name, with, _)| *name == m.name && *with == drafter);
+        let measured = taken.map(|(_, _, mib)| *mib);
+        let tuned = m.measured_mib.filter(|(with, _)| *with == drafter).map(|(_, mib)| mib);
+        Some(measured.or(tuned).map_or_else(
+            || {
+                let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
+                Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true }
+            },
+            |mib| Forecast { mib, estimate: false },
+        ))
     }
 
     pub fn is_downloading(&self) -> bool {
@@ -663,6 +754,8 @@ impl AppState {
         {
             let done = self.transfer.as_ref().filter(|t| t.what == what).map_or(0, |t| t.done);
             self.begin_download(what, done);
+            // it goes on under Start, where the model will be
+            self.show_page(Page::Home);
         }
     }
 
@@ -695,7 +788,7 @@ impl AppState {
         self.transfer.take_if(|t| matches!(t.phase, Phase::Done(_)));
     }
 
-    /// Opens the page of the model that was just downloaded.
+    /// Picks the model that was just downloaded.
     pub fn show_downloaded(&mut self) {
         if let Some(Transfer { phase: Phase::Done(name), .. }) = &self.transfer {
             let name = name.clone();
@@ -715,7 +808,7 @@ impl AppState {
                     *tps = if sample.busy { sampled } else { reading.answered_tps.or(sampled) };
                 }
                 *live = reading.live;
-                *overflow = memory::overflowed(reading.shared_mib);
+                *overflow = spilled(reading.shared_mib);
             }
             (Run::Running { model, state, .. }, None) => {
                 self.run = Run::Failed {
@@ -728,7 +821,7 @@ impl AppState {
             }
             // started from the command line while the window was open
             (Run::Idle | Run::Failed { .. }, Some(state)) => {
-                self.show_running(state, memory::overflowed(reading.shared_mib));
+                self.show_running(state, spilled(reading.shared_mib));
             }
             (Run::Idle | Run::Failed { .. }, None) | (Run::Starting { .. } | Run::Stopping { .. }, _) => {}
         }
@@ -907,6 +1000,7 @@ impl AppState {
 
     /// Remove on a model. For a file ember downloaded it first asks what becomes of the file.
     pub fn remove(&mut self, model: &str) {
+        self.over = Over::Nothing;
         if self.active_model() == Some(model) {
             self.notice = Some(format!("Stop {model} before removing it."));
         } else if self.models.iter().any(|m| m.name == model && m.downloaded && !m.missing) {

@@ -20,7 +20,9 @@ pub const ALL: &[Scene] = &[
     ("fetching", fetching),
     ("loading", loading),
     ("running", running),
-    ("memory", memory),
+    ("picker", picker),
+    ("options", options),
+    ("other-running", other_running),
     ("failed", failed),
     ("overflow", overflow),
     ("switch", switch),
@@ -28,9 +30,10 @@ pub const ALL: &[Scene] = &[
     ("missing", missing),
     ("drop", drop_hover),
     ("remove", remove),
-    ("download", download),
+    ("find", find),
     ("download-loading", download_loading),
-    ("download-versions", download_versions),
+    ("versions", versions),
+    ("versions-drafter", versions_drafter),
     ("downloading", downloading),
     ("download-stopped", download_stopped),
     ("download-done", download_done),
@@ -64,6 +67,8 @@ fn models() -> Vec<ModelInfo> {
             found_images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
             found_drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
             measured_tps: Some(40.0),
+            measured_mib: Some((true, ENGINE_MIB)),
+            drafter_bytes: 1434 << 20,
             missing: false,
             downloaded: true,
         },
@@ -76,6 +81,8 @@ fn models() -> Vec<ModelInfo> {
             found_images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
             found_drafter: None,
             measured_tps: None,
+            measured_mib: None,
+            drafter_bytes: 0,
             missing: false,
             downloaded: true,
         },
@@ -151,13 +158,25 @@ fn running(s: &mut AppState) {
         state: Box::new(engine()),
         live: Some(Live { ctx: 65536, used: 3120, decoded: 0, busy: false }),
         tps: Some(40.3),
-        overflow: false,
+        overflow: Some(false),
     };
 }
 
-fn memory(s: &mut AppState) {
+/// The list is open; the model picked in it never ran, so its forecast is an estimate.
+fn picker(s: &mut AppState) {
+    idle(s);
+    s.select(GEMMA);
+    s.picker.open();
+}
+
+fn options(s: &mut AppState) {
+    idle(s);
+    s.over = Over::Options;
+}
+
+fn other_running(s: &mut AppState) {
     running(s);
-    s.over = Over::MemoryBar;
+    s.select(GEMMA);
 }
 
 fn failed(s: &mut AppState) {
@@ -181,7 +200,7 @@ fn overflow(s: &mut AppState) {
     running(s);
     s.gpu = Some(card(16290));
     if let Run::Running { overflow, .. } = &mut s.run {
-        *overflow = true;
+        *overflow = Some(true);
     }
 }
 
@@ -214,19 +233,33 @@ fn remove(s: &mut AppState) {
     s.dialog = Some(Dialog::Remove { model: GEMMA.into() });
 }
 
-const REPO: &str = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF";
+const REPO: &str = "unsloth/gemma-3-12b-it-GGUF";
+const MUSE_REPO: &str = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF";
 
-fn download(s: &mut AppState) {
+fn find(s: &mut AppState) {
     idle(s);
-    s.page = Page::Download;
-    s.clipboard = Some(format!("https://huggingface.co/{REPO}"));
+    s.page = Page::Add;
 }
 
 fn download_loading(s: &mut AppState) {
-    download(s);
-    s.clipboard = None;
+    find(s);
     s.link = TextEdit::new(format!("https://huggingface.co/{REPO}"));
     s.listing = Listing::Loading { repo: REPO.into(), file: None };
+}
+
+/// The versions the design page shows.
+fn gemma_files() -> Vec<RepoFile> {
+    [
+        ("gemma-3-12b-it-BF16.gguf", 219),
+        ("gemma-3-12b-it-Q8_0.gguf", 116),
+        ("gemma-3-12b-it-Q6_K.gguf", 90),
+        ("gemma-3-12b-it-Q5_K_M.gguf", 79),
+        ("gemma-3-12b-it-Q4_K_M.gguf", 68),
+        ("gemma-3-12b-it-Q3_K_M.gguf", 56),
+        ("mmproj-gemma-3-12b-it-F16.gguf", 8),
+    ]
+    .map(|(path, tenths)| RepoFile { path: path.into(), size: gigabytes(tenths), sha256: None })
+    .into()
 }
 
 /// The test model's files as Hugging Face listed them on 2026-12-24.
@@ -247,25 +280,40 @@ fn repo_files() -> Vec<RepoFile> {
     .into()
 }
 
-fn download_versions(s: &mut AppState) {
-    download_loading(s);
-    let versions = hf::versions(&repo_files());
+fn offer(s: &mut AppState, repo: &str, files: &[RepoFile]) {
+    find(s);
+    s.link = TextEdit::new(format!("https://huggingface.co/{repo}"));
+    s.copied = true;
+    let versions = hf::versions(files);
     let chosen = s.best_of(&versions).unwrap_or(0);
-    s.listing = Listing::Ready(Offer { repo: REPO.into(), versions, chosen, images: true, drafter: true });
+    let repo = repo.into();
+    s.listing = Listing::Ready(Offer { repo, versions, chosen, images: true, drafter: true, all: false });
 }
 
+fn versions(s: &mut AppState) {
+    offer(s, REPO, &gemma_files());
+}
+
+/// A model with a drafter, and with versions that are too big listed too.
+fn versions_drafter(s: &mut AppState) {
+    offer(s, MUSE_REPO, &repo_files());
+    s.show_all_versions(true);
+}
+
+/// Pressing Download leads back to the first page.
 fn transfer(s: &mut AppState, phase: Phase) {
+    versions(s);
     if let Listing::Ready(offer) = &s.listing
         && let Some(version) = offer.version()
     {
         let what = Pending { repo: REPO.into(), version: version.clone() };
-        let done = if matches!(phase, Phase::Done(_)) { what.total() } else { gigabytes(52) };
+        let done = if matches!(phase, Phase::Done(_)) { what.total() } else { gigabytes(38) };
         s.transfer = Some(Transfer::new(what, phase, done));
     }
+    s.show_page(Page::Home);
 }
 
 fn downloading(s: &mut AppState) {
-    download_versions(s);
     transfer(s, Phase::Active(Cancel::default()));
     if let Some(transfer) = &mut s.transfer {
         transfer.speed = Some(48_300_000);
@@ -273,14 +321,11 @@ fn downloading(s: &mut AppState) {
 }
 
 fn download_stopped(s: &mut AppState) {
-    download_versions(s);
     transfer(s, Phase::Stopped { error: None });
 }
 
 fn download_done(s: &mut AppState) {
-    download_versions(s);
-    transfer(s, Phase::Done(MUSE.into()));
-    s.select(GEMMA);
+    transfer(s, Phase::Done(GEMMA.into()));
 }
 
 fn download_error(s: &mut AppState) {

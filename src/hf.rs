@@ -480,7 +480,7 @@ pub enum Fit {
 
 /// The least the engine needs beyond the file for its context and working memory, and what a
 /// drafter needs beyond its own file: measured on the test model at 16k context.
-const WORK_MIB: u64 = 512;
+pub const WORK_MIB: u64 = 512;
 
 /// The memory a version needs on the card, in MiB, without the drafter.
 pub fn needs_mib(version: &Version) -> u64 {

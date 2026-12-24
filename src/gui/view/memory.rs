@@ -1,22 +1,35 @@
-//! Where the card's memory goes: one slim bar in the sidebar, always visible. Its parts are listed
-//! in a card that opens on hover and on keyboard focus.
+//! Where the card's memory goes: the band at the bottom of the window, and the small bar beside a
+//! version that is about to be downloaded. What a model will take before it runs is striped.
 
-use super::group::{quiet, value};
-use crate::gui::state::{AppState, Over, Run, gb};
-use crate::memory::{Part, Segment};
-use rune::{Color, El, Tx, col, el, row, text};
-use rune_kit::{HoverCard, Kit, Placement};
+use super::group::{dot, figures, muted, quiet};
+use crate::gui::state::{AppState, Forecast, Run, gb};
+use crate::hf;
+use crate::memory::Part;
+use rune::{Color, El, Shape, TextStyle, canvas_with, col, el, row, spacer, text};
+use rune_kit::Kit;
 
-const HEIGHT: f32 = 6.0;
+/// How a block of the bar is filled.
+#[derive(Clone, Copy)]
+enum Ink {
+    Solid(Color),
+    Striped(Color),
+}
+
+struct Block {
+    key: &'static str,
+    label: String,
+    mib: u64,
+    ink: Ink,
+}
 
 fn key(part: Part) -> &'static str {
     match part {
-        Part::Other => "other",
-        Part::Model => "model",
-        Part::Context => "context",
-        Part::Drafter => "drafter",
-        Part::Working => "working",
-        Part::Free => "free",
+        Part::Other => "seg:other",
+        Part::Model => "seg:model",
+        Part::Context => "seg:context",
+        Part::Drafter => "seg:drafter",
+        Part::Working => "seg:working",
+        Part::Free => "seg:free",
     }
 }
 
@@ -32,87 +45,149 @@ fn name(part: Part) -> &'static str {
 }
 
 /// One colour per part, in a fixed order that keeps neighbours apart for colour-blind eyes too.
-/// Free memory is the empty track; other programs are neutral.
-fn colour(part: Part, k: &Kit, overflow: bool) -> Color {
+fn colour(part: Part, k: &Kit) -> Color {
     let (light, dark) = match part {
-        Part::Other => (0x008a_8f98, 0x0073_7780),
+        Part::Other => (0x0073_7780, 0x0073_7780),
         Part::Model => (0x0025_7de0, 0x0033_8ced),
         Part::Context => (0x00f4_7230, 0x00e7_6624),
         Part::Drafter => (0x0000_b894, 0x0000_a888),
         Part::Working => (0x00f2_a600, 0x00d2_8e05),
-        Part::Free => return if overflow { k.c.danger.icon } else { k.c.pressed },
+        Part::Free => return k.c.surface_weak,
     };
     Color::srgb(if k.dark { dark } else { light })
 }
 
-fn overflowed(s: &AppState) -> bool {
-    matches!(s.run, Run::Running { overflow: true, .. })
+/// Diagonal stripes of 3 points with 3 points between them.
+fn stripes(ink: Color) -> El {
+    let period = 6.0 * std::f32::consts::SQRT_2;
+    canvas_with(move |[w, h], _| {
+        let starts = std::iter::successors(Some(0.0_f32), |x| Some(x + period)).take_while(|x| *x < w + h);
+        starts.fold(Shape::new(), |shape, from| {
+            let to = from + period / 2.0;
+            shape.fill(vec![[from, 0.0], [to, 0.0], [to - h, h], [from - h, h]], ink)
+        })
+    })
 }
 
-/// Each block is exactly its share of the bar wide, with a 2 point gap to the next.
-fn bar(segments: &[Segment], total_mib: u64, overflow: bool, k: &Kit) -> El {
-    let mut bar = row().w_full().h(HEIGHT).clip_rounded(HEIGHT / 2.0);
-    for segment in segments {
-        bar = bar.child(
-            el().key(format!("seg:{}", key(segment.part)))
-                .w_frac(segment.mib as f32 / total_mib as f32)
-                .h_full()
-                .px(1.0)
-                .child(el().w_full().h_full().fill(colour(segment.part, k, overflow))),
-        );
+fn paint(ink: Ink) -> El {
+    match ink {
+        Ink::Solid(ink) => el().w_full().h_full().fill(ink),
+        // the stripes start and end outside their block
+        Ink::Striped(ink) => row().w_full().h_full().clip_rounded(0.0).child(stripes(ink).w_full().h_full()),
+    }
+}
+
+/// Each block is exactly its share of the bar wide, a gap of 1 point to the next included.
+fn bar(blocks: &[Block], total_mib: u64, height: f32, radius: f32, k: &Kit) -> El {
+    let mut bar = row().w_full().h(height).clip_rounded(radius).fill(k.c.surface_weak);
+    for block in blocks {
+        let share = block.mib as f32 / total_mib as f32;
+        bar = bar.child(el().key(block.key).w_frac(share).h_full().pr(1.0).child(paint(block.ink)));
     }
     bar
 }
 
-/// The bar and its one line, at the bottom of the sidebar.
-pub fn strip(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let area = col().key("strip-area").w_full().px(8.0).gap(8.0);
-    let (Some(gpu), Some(segments)) = (&s.gpu, s.strip()) else {
-        return area.child(quiet("GPU memory cannot be read (nvidia-smi not found)", k).wrap());
-    };
-    let overflow = overflowed(s);
-    let line = if overflow {
-        quiet("GPU memory overflowed", k).color(k.c.danger.fg)
-    } else {
-        let free = gb(gpu.total_mib.saturating_sub(gpu.used_mib));
-        quiet(format!("{free} GB free of {} GB", gb(gpu.total_mib)), k)
-    };
-    let trigger = area
-        .child(bar(&segments, gpu.total_mib, overflow, k).key("strip"))
-        .child(line)
-        .focusable(true)
-        .role("group")
-        .label("GPU memory")
-        .on_hover_change(|s: &mut AppState, over, _| s.point_at(Over::MemoryBar, over));
-    HoverCard::new("memory")
-        .trigger(trigger)
-        .open(s.over == Over::MemoryBar)
-        .placement(Placement::TopStart)
-        .gutter(8.0)
-        .width(248.0)
-        .label("GPU memory")
-        .on_trigger_focus(|s: &mut AppState, focused| s.point_at(Over::MemoryBar, focused))
-        .on_escape(|s: &mut AppState, _: &mut Tx| s.point_at(Over::MemoryBar, false))
-        .child(parts(s, &segments, overflow, k))
-        .build(k, layer)
+fn striped(label: String, mib: u64, k: &Kit) -> Block {
+    Block { key: "seg:forecast", label, mib, ink: Ink::Striped(k.c.bg_accent) }
 }
 
-fn figure(swatch: Option<Color>, words: &str, mib: u64, k: &Kit) -> El {
-    let dot = el().size(8.0, 8.0).radius(4.0);
+fn legend(block: &Block, k: &Kit) -> El {
+    let swatch = match block.ink {
+        Ink::Solid(ink) => dot(ink),
+        Ink::Striped(ink) => row().size(8.0, 8.0).clip_rounded(4.0).child(stripes(ink).w_full().h_full()),
+    };
+    let figure = text(format!("{} GB", gb(block.mib)));
+    // the space to the next one, kept out of the gap between two lines
     row()
-        .w_full()
-        .gap(10.0)
+        .pr(12.0)
+        .gap(6.0)
         .center_y()
-        .child(if let Some(ink) = swatch { dot.fill(ink) } else { dot })
-        .child(text(words).font(k.ty.ui).color(k.c.text_muted).grow(1.0))
-        .child(value(format!("{} GB", gb(mib)), k))
+        .child(swatch)
+        .child(quiet(block.label.as_str(), k).nowrap())
+        .child(figure.font(figures(k.ty.small_medium.lh(16.0))).color(k.c.text_base).nowrap().ml(-3.0))
 }
 
-/// A line per part of the bar, and what is kept free of it.
-fn parts(s: &AppState, segments: &[Segment], overflow: bool, k: &Kit) -> El {
-    let mut body = col().w_full().padding(8.0).gap(6.0);
-    for segment in segments {
-        body = body.child(figure(Some(colour(segment.part, k, overflow)), name(segment.part), segment.mib, k));
+/// The bar of the version about to be downloaded, on a card of `total_mib`.
+pub fn preview(others_mib: u64, needs_mib: u64, total_mib: u64, k: &Kit) -> El {
+    let others =
+        Block { key: "seg:others", label: String::new(), mib: others_mib, ink: Ink::Solid(colour(Part::Other, k)) };
+    let needs = striped(String::new(), needs_mib.min(total_mib.saturating_sub(others_mib)), k);
+    bar(&[others, needs], total_mib, 20.0, 6.0, k).key("version-bar").role("img").label("GPU memory it would use")
+}
+
+/// What there is to say on the right of the band, and whether it is bad news.
+fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(String, bool)> {
+    match &s.run {
+        Run::Running { overflow, .. } => overflow.map(|spilled| {
+            let words = if spilled { "GPU memory overflowed" } else { "Nothing spilled into system RAM" };
+            (words.to_string(), spilled)
+        }),
+        Run::Starting { .. } | Run::Stopping { .. } => None,
+        Run::Idle | Run::Failed { .. } => {
+            let (name, mib) = (hf::split_quant(s.selected()?).0, forecast?.mib);
+            Some(match free_mib.checked_sub(mib) {
+                Some(left) => (format!("{name} would leave {} GB free", gb(left)), false),
+                None => (format!("{name} would need {} GB more than is free", gb(mib - free_mib)), true),
+            })
+        }
     }
-    body.child(figure(None, "Safety margin kept free", s.safety_mib, k))
+}
+
+/// The band at the bottom of the window, always there.
+pub fn band(s: &AppState, k: &Kit) -> El {
+    let band = col()
+        .key("memory")
+        .w_full()
+        .px(24.0)
+        .pt(17.0)
+        .pb(20.0)
+        .gap(10.0)
+        .fill(k.c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .role("group")
+        .label("GPU memory");
+    let (Some(gpu), Some(segments)) = (&s.gpu, s.strip()) else {
+        return band.child(muted("GPU memory cannot be read (nvidia-smi not found)", k).wrap());
+    };
+    let running = matches!(s.run, Run::Running { .. });
+    let free = gpu.total_mib.saturating_sub(gpu.used_mib);
+    let forecast = s.next_forecast();
+    let mut blocks: Vec<Block> = Vec::new();
+    for segment in segments {
+        // nothing is drawn for what is free, and it is only worth a figure beside the others
+        if segment.part != Part::Free || running {
+            let (key, label) = (key(segment.part), name(segment.part).to_string());
+            blocks.push(Block { key, label, mib: segment.mib, ink: Ink::Solid(colour(segment.part, k)) });
+        }
+    }
+    let mut names: Vec<El> = blocks.iter().map(|b| legend(b, k)).collect();
+    if let Some((model, forecast)) = s.selected().zip(forecast) {
+        let guess = if forecast.estimate { " (estimate)" } else { "" };
+        let label = format!("{}, once started{guess}", hf::split_quant(model).0);
+        let block = striped(label, forecast.mib, k);
+        names.push(legend(&block, k));
+        // drawn no wider than the room there is
+        blocks.push(Block { mib: forecast.mib.min(free), ..block });
+    }
+    let drawn = bar(&blocks, gpu.total_mib, 28.0, 8.0, k).key("strip");
+    let names = row().w_full().flex_wrap().gap(4.0).children(names);
+    let said = verdict(s, forecast, free).map(|(words, bad)| {
+        let line = muted(words, k).key("verdict").truncate().shrink();
+        if bad { line.color(k.c.danger.fg) } else { line }
+    });
+    let line = row()
+        .w_full()
+        .gap(6.0)
+        .items_baseline()
+        .child(
+            text(format!("{} GB free", gb(free)))
+                .key("free")
+                .font(figures(TextStyle::new(17.0, 600.0).lh(22.0)))
+                .color(k.c.text_base)
+                .nowrap(),
+        )
+        .child(muted(format!("of {} GB", gb(gpu.total_mib)), k).nowrap())
+        .child(spacer())
+        .children(said);
+    band.child(line).child(drawn).child(names)
 }

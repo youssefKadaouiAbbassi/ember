@@ -1,0 +1,272 @@
+//! The Add page. First which model: a paste box and links to Hugging Face's listings. Then its
+//! versions, with what each is expected to leave free, and the one chosen beside them.
+
+use super::group::{button, figures, heading, muted, panel, quiet, rows, size};
+use super::{choose_file, memory};
+use crate::gui::state::{AppState, Listing, Offer, gb};
+use crate::hf::{Fit, Version};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, Switch, TextInput};
+
+/// Hugging Face's own listings, filtered to GGUF files.
+pub const LISTINGS: [(&str, &str, &str); 5] = [
+    ("trending", "Trending", "https://huggingface.co/models?library=gguf&sort=trending"),
+    (
+        "trending-uncensored",
+        "Trending uncensored",
+        "https://huggingface.co/models?library=gguf&sort=trending&search=uncensored",
+    ),
+    (
+        "trending-abliterated",
+        "Trending abliterated",
+        "https://huggingface.co/models?library=gguf&sort=trending&search=abliterated",
+    ),
+    (
+        "downloads-uncensored",
+        "Most downloaded uncensored",
+        "https://huggingface.co/models?library=gguf&sort=downloads&search=uncensored",
+    ),
+    ("newest", "Newest", "https://huggingface.co/models?library=gguf&sort=created"),
+];
+
+/// The versions of a model once they are read, else the question which model.
+pub fn page(s: &AppState, k: &Kit) -> El {
+    let content = match &s.listing {
+        Listing::Ready(offer) => versions(s, offer, k),
+        Listing::Empty => find(s, None, k),
+        Listing::Loading { repo, .. } => {
+            let words = muted(format!("Reading the versions of {repo}"), k).truncate().shrink();
+            let line = row().gap(10.0).center_y().child(Spinner::new().color(k.c.icon_muted).build(k)).child(words);
+            find(s, Some(line), k)
+        }
+        Listing::Failed(why) => {
+            let callout = Callout::warning().title("No versions to show").description(why.as_str()).build(k);
+            find(s, Some(callout.key("listing:failed")), k)
+        }
+    };
+    col()
+        .key("add")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(24.0)
+        .pt(16.0)
+        .pb(24.0)
+        .items_center()
+        .child(content)
+}
+
+fn find(s: &AppState, answer: Option<El>, k: &Kit) -> El {
+    // the field is a hole in the page, not a card on it
+    let mut hole = k.clone();
+    hole.c.bg_base = k.c.page;
+    let input = TextInput::new(&s.link)
+        .placeholder("Paste a Hugging Face link or owner/name")
+        .label("Hugging Face link or owner/name")
+        .large()
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.link)
+        .on_submit(|s: &mut AppState, _: &mut Tx| s.look_up())
+        .on_input_paste(|s: &mut AppState, pasted, _| s.paste_link(pasted.text()))
+        .build(&hole)
+        .key("link");
+    let show = button("Show versions", ButtonVariant::Submit)
+        .control_size(ControlSize::Large)
+        .disabled(s.link.text.trim().is_empty())
+        .on_press(AppState::look_up)
+        .build(k)
+        .key("look-up");
+    let title = text("Which model?").font(TextStyle::new(20.0, 600.0).lh(26.0)).color(k.c.text_base).role("heading");
+    let line = row().w_full().gap(8.0).center_y().child(el().grow(1.0).min_w(0.0).child(input)).child(show);
+    let small = |label: &str| button(label, ButtonVariant::Neutral).control_size(ControlSize::Small);
+    let links = LISTINGS.map(|(key, label, url)| {
+        small(label)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if let Err(why) = tx.open_url(url) {
+                    s.say(format!("The browser could not be opened: {why}"));
+                }
+            })
+            .build(k)
+            .key(format!("browse:{key}"))
+            .role("link")
+    });
+    let browse = muted("Or browse on Hugging Face, copy a model's link and come back: ember picks it up.", k).wrap();
+    let file = small("Add a file from disk").on_press(choose_file).build(k).key("add-file");
+    col()
+        .w_full()
+        .max_w(560.0)
+        .pt(110.0)
+        .gap(16.0)
+        .child(col().w_full().gap(14.0).child(title).child(line))
+        .children(answer)
+        .child(col().w_full().gap(10.0).child(browse).child(row().max_w(500.0).flex_wrap().gap(6.0).children(links)))
+        .child(col().gap(10.0).items_start().child(muted("Or use a .gguf file you already have.", k)).child(file))
+}
+
+fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
+    let model = offer.repo.rsplit('/').next().unwrap_or(&offer.repo).trim_end_matches("-GGUF");
+    let best = s.best_of(&offer.versions);
+    let order = s.version_order(&offer.versions);
+    let too_big = |i: usize| s.fit_of(&offer.versions[i]) == Some(Fit::TooBig);
+    let some_fit = s.card_free_mib().is_some() && !order.iter().all(|&i| too_big(i));
+    let shown = some_fit.then(|| which(offer, k));
+    let listed: Vec<usize> = order.into_iter().filter(|&i| offer.all || !too_big(i)).collect();
+    let filled = listed.iter().position(|&i| i == offer.chosen);
+    let lines = listed.into_iter().map(|i| version_row(s, offer, i, best == Some(i), k));
+    let head =
+        row().w_full().min_h(28.0).gap(12.0).center_y().child(heading(model, k).shrink().grow(1.0)).children(shown);
+    let list = panel(k)
+        .w_full()
+        .padding(4.0)
+        .key("versions")
+        .role("radiogroup")
+        .label("Versions")
+        .child(rows(lines, filled, k));
+    let from = if s.copied { format!("{}, the link you copied.", offer.repo) } else { format!("{}.", offer.repo) };
+    let change = text("Change").font(TextStyle { weight: 500.0, ..k.ty.small.lh(16.0) }).color(k.c.text_accent);
+    let change = row()
+        .key("change-model")
+        .role("button")
+        .label("Change the model")
+        .focusable(true)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.change_model();
+            tx.focus_when_shown("link", false);
+        })
+        .child(change);
+    let source = row().px(12.0).mt(4.0).gap(4.0).child(quiet(from, k).truncate().shrink()).child(change);
+    let choice = offer.version().map(|version| {
+        let head = row().min_h(28.0).center_y().child(heading("Your choice", k));
+        col().w(300.0).gap(8.0).child(head).child(choice(s, offer, version, k))
+    });
+    row()
+        .w_full()
+        .gap(32.0)
+        .items_start()
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(8.0).child(head).child(list).child(source))
+        .children(choice)
+}
+
+/// "Fits your card" or all of them, each segment as wide as its words.
+fn which(offer: &Offer, k: &Kit) -> El {
+    let mut k = k.clone();
+    k.segments_fit_labels = true;
+    k.ty.ui = TextStyle::new(12.0, 500.0).lh(16.0);
+    if let Some(look) = &mut k.metrics.segmented_look {
+        look.inactive_ink = k.c.text_base.alpha(0.85);
+    }
+    let all = format!("All {}", offer.versions.len());
+    SegmentedControl::new(&["Fits your card", all.as_str()], Some(usize::from(offer.all)))
+        .label("Versions shown")
+        .segment_key(0, "show:fit")
+        .segment_key(1, "show:all")
+        .width(Some(160.0))
+        .on_pick(|s: &mut AppState, i, _| s.show_all_versions(i == 1))
+        .build(&k)
+}
+
+/// What the card would have left with this version on it, in few words.
+fn leaves(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> Option<(String, Color)> {
+    let (fit, free) = (s.fit_of(version)?, s.card_free_mib()?);
+    Some(match (fit, free.checked_sub(AppState::version_mib(offer, version))) {
+        (Fit::TooBig, _) => ("too big".into(), k.c.text_muted),
+        (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("not with drafter".into(), k.c.warning.fg),
+        (Fit::WithDrafter | Fit::Fits | Fit::Tight, Some(left)) => {
+            let ink = if left < s.safety_mib { k.c.warning.fg } else { k.c.text_base };
+            (format!("leaves {} GB", gb(left)), ink)
+        }
+    })
+}
+
+/// One version. The chosen one is filled like the pill of a segmented control.
+fn version_row(s: &AppState, offer: &Offer, index: usize, best: bool, k: &Kit) -> El {
+    let version = &offer.versions[index];
+    let chosen = index == offer.chosen;
+    let left = leaves(s, offer, version, k);
+    let too_big = s.fit_of(version) == Some(Fit::TooBig);
+    let ink = |rest: Color| if too_big { k.c.text_muted } else { rest };
+    let font = figures(k.ty.ui);
+    let mut bright = k.clone();
+    bright.c.text_muted = k.c.text_base;
+    let name = text(version.label.as_str()).font(k.ty.ui).color(ink(k.c.text_base)).nowrap();
+    let bytes = text(size(version.size())).font(font);
+    let line = row()
+        .key(format!("version:{}", version.label))
+        .role("radio")
+        .label(version.label.as_str())
+        .checked(chosen)
+        .focusable(true)
+        .on_press(move |s: &mut AppState| s.choose_version(index))
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .child(name)
+        .children(best.then(|| Badge::new("Best fit").build(&bright)))
+        .child(spacer())
+        .child(bytes.color(if chosen { k.c.text_base } else { k.c.text_muted }).nowrap())
+        .children(
+            left.map(|(words, ink)| row().w(104.0).justify_end().child(text(words).font(font).color(ink).nowrap())),
+        );
+    if chosen {
+        // light has no fill between the card and the track that would show
+        k.elevate(line.fill(if k.dark { k.c.layer_03 } else { k.c.layer_02 }), &k.elevation.elements)
+    } else {
+        line.hover(k.c.hover)
+    }
+}
+
+/// The chosen version: what comes along, what it does to the card, and Download.
+fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
+    let mut total = version.size();
+    let mut switches = Vec::new();
+    let companions = [
+        (&version.images, offer.images, "with:images", "Image projector", AppState::toggle_images as fn(&mut AppState)),
+        (&version.drafter, offer.drafter, "with:drafter", "Drafter", AppState::toggle_drafter),
+    ];
+    for (file, on, key, label, toggle) in companions {
+        let Some(file) = file else { continue };
+        if on {
+            total += file.size;
+        }
+        let words = text(label).font(k.ty.ui).color(k.c.text_base).grow(1.0);
+        let switch = Switch::new(on).key(key).label(label).hide_label().on_toggle(toggle).build(k);
+        switches.push(row().w_full().gap(12.0).center_y().child(words).child(switch));
+    }
+    let title = text(version.label.as_str()).font(TextStyle::new(20.0, 600.0).lh(26.0)).color(k.c.text_base).truncate();
+    let bytes = text(format!("{} to download", size(total)))
+        .font(figures(TextStyle::new(12.0, 400.0).lh(16.0)))
+        .color(k.c.text_muted);
+    let needs = AppState::version_mib(offer, version);
+    let line = |words: String| text(words).font(figures(k.ty.ui.lh(18.0))).color(k.c.text_base).wrap();
+    let mut card = panel(k)
+        .w_full()
+        .px(16.0)
+        .py(15.0)
+        .gap(12.0)
+        .child(col().child(title).child(bytes.key("download-holds")))
+        .children(switches)
+        .child(line(format!("Uses about {} GB of GPU memory.", gb(needs))));
+    if let Some((gpu, free)) = s.gpu.as_ref().zip(s.card_free_mib()) {
+        let whole = gb(gpu.total_mib);
+        let after = match free.checked_sub(needs) {
+            Some(left) => line(format!("Leaves {} GB free of {whole} GB.", gb(left))).color(k.c.text_muted),
+            None => line(format!("That is {} GB more than your card has free.", gb(needs - free))).color(k.c.danger.fg),
+        };
+        card = card.child(memory::preview(s.others_mib(), needs, gpu.total_mib, k)).child(after.key("leaves"));
+    }
+    let busy = s.is_downloading();
+    let label = if busy { "Another download is running" } else { "Download" };
+    let download = Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::ExtraLarge)
+        .disabled(busy)
+        .on_press(AppState::press_download)
+        .build(k)
+        .w_full()
+        .key("download-start");
+    card.child(download)
+}

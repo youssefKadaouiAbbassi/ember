@@ -20,8 +20,8 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 # The window. Rune is pre-release and has no crates.io version: both crates are pinned to one git revision
 # (checked on 2026-12-24); bumping it is a deliberate change with the screenshots as the check.
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["shell-layout", "extra-widgets"] }
-# Only its icons (download, open in browser, folder), which rune-kit does not have; from the same
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["extra-widgets"] }
+# Only its download icon, which rune-kit does not have; from the same
 # revision. Colours, type and controls are rune-kit's own.
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 

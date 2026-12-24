@@ -1,60 +1,69 @@
-//! Groups of rows in the manner of Rune's settings demo: a quiet title over a card, each row with
-//! its label on the left and one control or figure on the right.
+//! The pieces every screen is made of: cards, rows with a control on the right, and text.
 
-use rune::{Color, El, col, el, row, text};
-use rune_kit::Kit;
+use rune::{Color, El, TextStyle, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-/// A card of rows with a hairline between them.
-pub fn card(rows: impl IntoIterator<Item = El>, k: &Kit) -> El {
-    let mut card = col().w_full().radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_muted);
+/// A raised card with a hairline border.
+pub fn panel(k: &Kit) -> El {
+    k.elevate(col().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base), &k.elevation.raised)
+}
+
+/// Rows with a hairline between them, but none around the `filled` one.
+pub fn rows(rows: impl IntoIterator<Item = El>, filled: Option<usize>, k: &Kit) -> El {
+    let mut all = col().w_full();
     for (i, line) in rows.into_iter().enumerate() {
-        if i > 0 {
-            card = card.child(el().h(1.0).mx(16.0).fill(k.c.border_muted).a11y_hidden());
+        if i > 0 && filled != Some(i) && filled != Some(i - 1) {
+            all = all.child(el().h(1.0).mx(12.0).mb(-1.0).fill(k.c.border_muted).a11y_hidden());
         }
-        card = card.child(line);
+        all = all.child(line);
     }
-    card
+    all
 }
 
-pub fn group(title: &str, rows: impl IntoIterator<Item = El>, k: &Kit) -> El {
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted).truncate().ml(16.0))
-        .child(card(rows, k))
+/// The quiet title over a card.
+pub fn heading(words: &str, k: &Kit) -> El {
+    text(words).font(TextStyle::new(11.5, 600.0).lh(16.0)).color(k.c.text_muted).truncate().ml(12.0)
 }
 
-fn line(label: El, control: El) -> El {
-    row().w_full().min_h(48.0).px(16.0).py(8.0).gap(16.0).center_y().child(label.grow(1.0).shrink()).child(control)
+/// A row of 44 points: what it is, a muted second line, and a control.
+pub fn setting(words: &str, about: Option<&str>, control: El, k: &Kit) -> El {
+    let label = text(words).font(k.ty.ui).color(k.c.text_base).truncate().w_full();
+    let about = about.map(|about| quiet(about, k).wrap().w_full());
+    let names = col().grow(1.0).shrink().min_w(0.0).child(label).children(about);
+    row().w_full().min_h(44.0).px(12.0).py(4.0).gap(12.0).center_y().child(names).child(control)
 }
 
-fn label(words: &str, k: &Kit) -> El {
-    text(words).font(k.ty.ui).color(k.c.text_base).truncate()
-}
-
-pub fn setting(words: &str, control: El, k: &Kit) -> El {
-    line(label(words, k), control)
-}
-
-/// A row with a second, muted line under its label.
-pub fn setting_with(words: &str, about: &str, control: El, k: &Kit) -> El {
-    let about = text(about).font(k.ty.small.lh(14.0)).color(k.c.text_muted).truncate().w_full();
-    line(col().min_w(0.0).gap(2.0).child(label(words, k).w_full()).child(about), control)
-}
-
-/// A figure or a word on the right of a row.
-pub fn value(words: impl Into<String>, k: &Kit) -> El {
-    text(words.into()).font(k.ty.ui.features("'tnum' 1")).color(k.c.text_muted).nowrap()
+/// Digits that keep their width while they change.
+pub fn figures(font: TextStyle) -> TextStyle {
+    font.features("'tnum' 1")
 }
 
 /// A line of small muted text.
 pub fn quiet(words: impl Into<String>, k: &Kit) -> El {
-    text(words.into()).font(k.ty.small.lh(16.0).features("'tnum' 1")).color(k.c.text_muted)
+    text(words.into()).font(k.ty.small.lh(16.0)).color(k.c.text_muted)
+}
+
+/// A line of muted text at the normal size.
+pub fn muted(words: impl Into<String>, k: &Kit) -> El {
+    text(words.into()).font(k.ty.ui.lh(20.0)).color(k.c.text_muted)
+}
+
+/// A button at the size every ordinary one has. Its words are 12 points, as in the design.
+pub fn button(label: &str, variant: ButtonVariant) -> Button {
+    let words = label.to_string();
+    Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| text(words).font(TextStyle::new(12.0, 500.0).lh(font.line_height)).color(ink))
 }
 
 /// ember's own colour. It marks the running model and nothing else.
 pub fn ember(k: &Kit) -> Color {
     Color::srgb(if k.dark { 0x00e7_6624 } else { 0x00d9_5a1b })
+}
+
+pub fn dot(ink: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(ink)
 }
 
 /// Bytes for a person: GB with one decimal, whole MB below one GB.
