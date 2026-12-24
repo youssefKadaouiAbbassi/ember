@@ -1,17 +1,18 @@
 //! Everything the window knows and every decision it takes. Views read this and call its action
 //! functions; they never call the core. Work goes out as `Job`s and comes back as `Msg`s.
-#![cfg_attr(not(test), expect(dead_code, reason = "wired to the window with the views, in the next commit"))]
 
 use super::core::{ModelInfo, Reading, Snapshot};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
-use crate::memory::{self, Segment};
+use crate::hf::{self, Fit, Pending, Version};
+use crate::memory::{self, Part, Segment};
 use crate::paths::State;
 use crate::run::{Started, Stopped};
 use crate::server::{Live, SpeedMeter};
+use rune::TextEdit;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Where jobs go: the app runs each on a worker thread.
 pub type JobSink = Arc<dyn Fn(Job) + Send + Sync>;
@@ -62,6 +63,110 @@ pub enum Run {
 pub enum Dialog {
     Switch { from: String, to: String },
     CloseWhileRunning,
+    CloseWhileDownloading,
+    Remove { model: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Models,
+    Download,
+}
+
+/// What the Download page shows under the paste box.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Listing {
+    Empty,
+    Loading { repo: String, file: Option<String> },
+    Ready(Offer),
+    Failed(String),
+}
+
+/// The versions of one model, and what is chosen among them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub repo: String,
+    pub versions: Vec<Version>,
+    pub chosen: usize,
+    pub images: bool,
+    pub drafter: bool,
+}
+
+impl Offer {
+    pub fn version(&self) -> Option<&Version> {
+        self.versions.get(self.chosen)
+    }
+
+    /// The chosen version with only the ticked companions.
+    fn wanted(&self) -> Option<Pending> {
+        let v = self.version()?;
+        let version = Version {
+            label: v.label.clone(),
+            files: v.files.clone(),
+            images: v.images.clone().filter(|_| self.images),
+            drafter: v.drafter.clone().filter(|_| self.drafter),
+        };
+        Some(Pending { repo: self.repo.clone(), version })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Phase {
+    Active(Cancel),
+    /// Cancel was pressed and the download has not ended yet.
+    Cancelling,
+    /// Cancelled, interrupted or left over from the last time: it can go on from where it is.
+    Stopped {
+        error: Option<String>,
+    },
+    /// Registered under this name.
+    Done(String),
+}
+
+/// The one download, shown on both pages.
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub what: Pending,
+    pub phase: Phase,
+    pub done: u64,
+    pub total: u64,
+    /// Bytes per second over the last few seconds.
+    pub speed: Option<u64>,
+    /// When each recent progress report arrived, oldest first.
+    seen: Vec<(Instant, u64)>,
+}
+
+impl Transfer {
+    pub fn new(what: Pending, phase: Phase, done: u64) -> Transfer {
+        Transfer { total: what.total(), what, phase, done, speed: None, seen: Vec::new() }
+    }
+
+    fn progress(&mut self, done: u64, now: Instant) {
+        const WINDOW: Duration = Duration::from_secs(5);
+        self.done = done;
+        self.seen.retain(|(at, _)| now.saturating_duration_since(*at) <= WINDOW);
+        self.seen.push((now, done));
+        if let Some((at, before)) = self.seen.first() {
+            let millis = u64::try_from(now.saturating_duration_since(*at).as_millis()).unwrap_or(u64::MAX);
+            // too short a stretch gives a figure that jumps about
+            if millis >= 1000 {
+                self.speed = Some(done.saturating_sub(*before) * 1000 / millis);
+            }
+        }
+    }
+
+    pub fn seconds_left(&self) -> Option<u64> {
+        let speed = self.speed.filter(|s| *s > 0)?;
+        Some(self.total.saturating_sub(self.done).div_ceil(speed))
+    }
+
+    /// It is using the network now.
+    pub fn is_active(&self) -> bool {
+        match self.phase {
+            Phase::Active(_) | Phase::Cancelling => true,
+            Phase::Stopped { .. } | Phase::Done(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,7 +181,18 @@ pub enum Job {
         images: bool,
         drafter: bool,
     },
-    Remove(String),
+    Remove {
+        model: String,
+        delete_files: bool,
+    },
+    List {
+        repo: String,
+    },
+    Download {
+        what: Pending,
+        cancel: Cancel,
+    },
+    Discard(Pending),
     Start {
         model: String,
         without_draft: bool,
@@ -87,7 +203,7 @@ pub enum Job {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
-    Snapshot(Snapshot),
+    Snapshot(Box<Snapshot>),
     Reading(Reading),
     Event(Event),
     Started(Box<Started>),
@@ -95,6 +211,9 @@ pub enum Msg {
     Stopped(Stopped),
     Log(String),
     Added(Result<String, String>),
+    Listed { repo: String, found: Result<Vec<Version>, String> },
+    Transfer(Event),
+    Downloaded(Result<String, String>),
     Failed(String),
 }
 
@@ -106,7 +225,25 @@ pub enum Next {
     HideToTray,
 }
 
+/// The readings asked of the core every few seconds.
+#[derive(Default)]
+pub struct Ticks {
+    /// When the last one was asked for.
+    pub asked: Option<Instant>,
+    /// It has not come back yet.
+    pending: bool,
+}
+
 pub struct AppState {
+    pub page: Page,
+    /// The paste box.
+    pub link: TextEdit,
+    pub listing: Listing,
+    pub transfer: Option<Transfer>,
+    /// A model link found on the clipboard, offered under the paste box.
+    pub clipboard: Option<String>,
+    /// A model file is being dragged over the window.
+    pub drop_hover: bool,
     pub models: Vec<ModelInfo>,
     pub engine: Option<String>,
     pub gpu: Option<Gpu>,
@@ -121,9 +258,11 @@ pub struct AppState {
     pub in_tray: bool,
     /// The first snapshot has arrived.
     pub loaded: bool,
+    /// The wall clock when the last message arrived, for "up 12 min".
+    pub now_unix: u64,
+    pub ticks: Ticks,
     jobs: JobSink,
     meter: SpeedMeter,
-    tick_pending: bool,
 }
 
 /// MiB as GB with one decimal, the way every size is shown.
@@ -138,6 +277,12 @@ fn first_line(text: &str) -> String {
 impl AppState {
     pub fn new(jobs: JobSink) -> AppState {
         AppState {
+            page: Page::Models,
+            link: TextEdit::new(""),
+            listing: Listing::Empty,
+            transfer: None,
+            clipboard: None,
+            drop_hover: false,
             models: Vec::new(),
             engine: None,
             gpu: None,
@@ -148,9 +293,10 @@ impl AppState {
             menu: None,
             in_tray: false,
             loaded: false,
+            now_unix: 0,
+            ticks: Ticks::default(),
             jobs,
             meter: SpeedMeter::default(),
-            tick_pending: false,
         }
     }
 
@@ -190,6 +336,11 @@ impl AppState {
                 self.gpu = snap.gpu;
                 self.safety_mib = snap.safety_mib;
                 self.loaded = true;
+                if self.transfer.is_none()
+                    && let Some((what, arrived)) = snap.pending
+                {
+                    self.transfer = Some(Transfer::new(what, Phase::Stopped { error: None }, arrived));
+                }
                 if let Some(state) = snap.running
                     && matches!(self.run, Run::Idle | Run::Failed { .. })
                 {
@@ -242,6 +393,24 @@ impl AppState {
                 self.send(Job::Refresh);
             }
             Msg::Added(Err(text)) => self.notice = Some(text),
+            Msg::Listed { repo, found } => self.listed(&repo, found),
+            Msg::Transfer(Event::Progress { done, .. }) => {
+                if let Some(transfer) = &mut self.transfer {
+                    transfer.progress(done, now);
+                }
+            }
+            Msg::Transfer(Event::Step(_) | Event::File(_) | Event::Note(_)) => {}
+            Msg::Downloaded(result) => {
+                if let Some(transfer) = &mut self.transfer {
+                    transfer.speed = None;
+                    transfer.seen.clear();
+                    transfer.phase = match result {
+                        Ok(name) => Phase::Done(name),
+                        Err(_) if matches!(transfer.phase, Phase::Cancelling) => Phase::Stopped { error: None },
+                        Err(why) => Phase::Stopped { error: Some(first_line(&why)) },
+                    };
+                }
+            }
             Msg::Failed(text) => {
                 // a stop that failed leaves the slot unknown: the snapshot that follows settles it
                 if matches!(self.run, Run::Stopping { .. }) {
@@ -253,8 +422,163 @@ impl AppState {
         Next::Nothing
     }
 
+    /// What other programs hold on the card now, or 2 GB when it cannot be read.
+    pub fn others_mib(&self) -> u64 {
+        const UNKNOWN: u64 = 2048;
+        self.strip().map_or(UNKNOWN, |parts| parts.iter().filter(|s| s.part == Part::Other).map(|s| s.mib).sum())
+    }
+
+    /// The card's memory without what other programs hold: what a model can have.
+    pub fn card_free_mib(&self) -> Option<u64> {
+        let gpu = self.gpu.as_ref().filter(|g| g.total_mib > 0)?;
+        Some(gpu.total_mib.saturating_sub(self.others_mib()))
+    }
+
+    pub fn fit_of(&self, version: &Version) -> Option<Fit> {
+        Some(hf::fit(version, self.card_free_mib()?, self.safety_mib))
+    }
+
+    pub fn best_of(&self, versions: &[Version]) -> Option<usize> {
+        hf::best_fit(versions, self.card_free_mib()?, self.safety_mib)
+    }
+
+    pub fn show_page(&mut self, page: Page) {
+        self.menu = None;
+        self.page = page;
+    }
+
+    /// What the clipboard held when the Download page was opened.
+    pub fn clipboard_read(&mut self, text: &str) {
+        // a bare "owner/name" could be anything: only a real link is offered
+        let link = text.trim();
+        let offered = link.contains("://") && hf::parse_link(link).is_ok() && link != self.link.text;
+        self.clipboard = offered.then(|| link.to_string());
+    }
+
+    pub fn use_clipboard(&mut self) {
+        if let Some(link) = self.clipboard.take() {
+            self.link = TextEdit::new(link);
+            self.look_up();
+        }
+    }
+
+    /// Asks for the versions of what is in the paste box.
+    pub fn look_up(&mut self) {
+        self.clipboard = None;
+        match hf::parse_link(&self.link.text) {
+            Ok(link) => {
+                self.listing = Listing::Loading { repo: link.repo.clone(), file: link.file };
+                self.send(Job::List { repo: link.repo });
+            }
+            Err(why) => self.listing = Listing::Failed(why),
+        }
+    }
+
+    fn listed(&mut self, repo: &str, found: Result<Vec<Version>, String>) {
+        // an answer about a model that is no longer the one asked for
+        let Listing::Loading { repo: asked, file } = &self.listing else { return };
+        if asked != repo {
+            return;
+        }
+        self.listing = match found {
+            Ok(versions) => {
+                let linked = file
+                    .as_ref()
+                    .and_then(|f| versions.iter().position(|v| v.files.iter().any(|part| part.path == *f)));
+                // versions come largest first: with nothing that fits, the last one is closest to it
+                let chosen = linked.or_else(|| self.best_of(&versions)).unwrap_or(versions.len().saturating_sub(1));
+                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter: true })
+            }
+            Err(why) => Listing::Failed(why),
+        };
+    }
+
+    pub fn choose_version(&mut self, index: usize) {
+        if let Listing::Ready(offer) = &mut self.listing
+            && index < offer.versions.len()
+        {
+            offer.chosen = index;
+        }
+    }
+
+    pub fn toggle_images(&mut self) {
+        if let Listing::Ready(offer) = &mut self.listing {
+            offer.images = !offer.images;
+        }
+    }
+
+    pub fn toggle_drafter(&mut self) {
+        if let Listing::Ready(offer) = &mut self.listing {
+            offer.drafter = !offer.drafter;
+        }
+    }
+
+    /// The chosen version, unless a download is under way or it is the one the strip already shows.
+    pub fn downloadable(&self) -> Option<&Offer> {
+        let Listing::Ready(offer) = &self.listing else { return None };
+        let shown = self.transfer.as_ref().is_some_and(|t| t.is_active() || Some(&t.what) == offer.wanted().as_ref());
+        (!shown).then_some(offer)
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.transfer.as_ref().is_some_and(Transfer::is_active)
+    }
+
+    fn begin_download(&mut self, what: Pending, done: u64) {
+        let cancel = Cancel::default();
+        self.transfer = Some(Transfer::new(what.clone(), Phase::Active(cancel.clone()), done));
+        self.send(Job::Download { what, cancel });
+    }
+
+    /// Download on the chosen version. One download at a time.
+    pub fn press_download(&mut self) {
+        if self.is_downloading() {
+            return;
+        }
+        if let Listing::Ready(offer) = &self.listing
+            && let Some(what) = offer.wanted()
+        {
+            let done = self.transfer.as_ref().filter(|t| t.what == what).map_or(0, |t| t.done);
+            self.begin_download(what, done);
+        }
+    }
+
+    pub fn cancel_download(&mut self) {
+        if let Some(transfer) = &mut self.transfer
+            && let Phase::Active(cancel) = &transfer.phase
+        {
+            cancel.cancel();
+            transfer.phase = Phase::Cancelling;
+        }
+    }
+
+    pub fn resume_download(&mut self) {
+        if let Some(transfer) = &self.transfer
+            && matches!(transfer.phase, Phase::Stopped { .. })
+        {
+            self.begin_download(transfer.what.clone(), transfer.done);
+        }
+    }
+
+    /// Gives up a stopped download and its partial files.
+    pub fn discard_download(&mut self) {
+        if let Some(transfer) = self.transfer.take_if(|t| matches!(t.phase, Phase::Stopped { .. })) {
+            self.send(Job::Discard(transfer.what));
+        }
+    }
+
+    /// The finished download has been seen.
+    pub fn dismiss_download(&mut self) {
+        self.transfer.take_if(|t| matches!(t.phase, Phase::Done(_)));
+    }
+
+    pub fn show_downloaded(&mut self) {
+        self.dismiss_download();
+        self.show_page(Page::Models);
+    }
+
     fn read(&mut self, reading: Reading, now: Instant) {
-        self.tick_pending = false;
+        self.ticks.pending = false;
         self.gpu = reading.gpu;
         match (&mut self.run, reading.running) {
             (Run::Running { live, tps, overflow, .. }, Some(_)) => {
@@ -372,7 +696,13 @@ impl AppState {
     /// quits by itself once the engine has stopped.
     pub fn close_requested(&mut self) -> bool {
         match &mut self.run {
-            Run::Idle | Run::Failed { .. } => true,
+            Run::Idle | Run::Failed { .. } => {
+                let downloading = self.is_downloading();
+                if downloading {
+                    self.dialog = Some(Dialog::CloseWhileDownloading);
+                }
+                !downloading
+            }
             Run::Starting { .. } | Run::Running { .. } => {
                 self.dialog = Some(Dialog::CloseWhileRunning);
                 false
@@ -392,6 +722,13 @@ impl AppState {
             return Next::HideToTray;
         }
         if self.begin_stop(Then::Quit) { Next::Nothing } else { Next::Quit }
+    }
+
+    /// "Quit" to the question about the running download.
+    pub fn quit_download(&mut self) -> Next {
+        self.dialog = None;
+        self.cancel_download();
+        Next::Quit
     }
 
     /// "Stop the model and quit" from the tray icon.
@@ -417,16 +754,72 @@ impl AppState {
         self.send(Job::Add(path));
     }
 
+    /// Files dropped on the window: every model file among them is added.
+    pub fn drop_files(&mut self, files: &[PathBuf]) {
+        self.drop_hover = false;
+        for file in files {
+            if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+                self.add(file.clone());
+            }
+        }
+    }
+
+    /// Whole minutes the running model has been up.
+    pub fn up_minutes(&self) -> Option<u64> {
+        match &self.run {
+            Run::Running { state, .. } => Some(self.now_unix.saturating_sub(state.started_unix) / 60),
+            Run::Idle | Run::Starting { .. } | Run::Stopping { .. } | Run::Failed { .. } => None,
+        }
+    }
+
+    /// Remove on a row. For a file ember downloaded it first asks what becomes of the file.
     pub fn remove(&mut self, model: &str) {
         self.menu = None;
         if self.active_model() == Some(model) {
             self.notice = Some(format!("Stop {model} before removing it."));
-            return;
+        } else if self.models.iter().any(|m| m.name == model && m.downloaded && !m.missing) {
+            self.dialog = Some(Dialog::Remove { model: model.to_string() });
+        } else {
+            self.begin_remove(model.to_string(), false);
         }
-        self.send(Job::Remove(model.to_string()));
+    }
+
+    pub fn confirm_remove(&mut self, delete_files: bool) {
+        if let Some(Dialog::Remove { model }) = self.dialog.take() {
+            self.begin_remove(model, delete_files);
+        }
+    }
+
+    fn begin_remove(&mut self, model: String, delete_files: bool) {
+        // a removal that fails replaces this line with its reason
+        self.notice = Some(if delete_files {
+            format!("Removed {model} and deleted its files.")
+        } else {
+            "Removed. The file stays on disk.".into()
+        });
+        self.send(Job::Remove { model, delete_files });
+    }
+
+    /// What the file dialog came back with.
+    pub fn file_chosen(&mut self, result: Result<Option<PathBuf>, String>) {
+        match result {
+            Ok(Some(path)) => self.add(path),
+            Ok(None) => {}
+            Err(why) => self.notice = Some(format!("The file dialog could not open: {why}")),
+        }
+    }
+
+    /// One line for the person, from something the window itself tried.
+    pub fn say(&mut self, text: String) {
+        self.notice = Some(text);
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
     }
 
     pub fn set_companions(&mut self, model: &str, images: bool, drafter: bool) {
+        self.menu = None;
         self.send(Job::SetCompanions { model: model.to_string(), images, drafter });
     }
 
@@ -440,8 +833,8 @@ impl AppState {
 
     /// Asks for a fresh reading, unless the last one has not come back yet.
     pub fn tick(&mut self) {
-        if !self.tick_pending {
-            self.tick_pending = true;
+        if !self.ticks.pending {
+            self.ticks.pending = true;
             self.send(Job::Tick);
         }
     }

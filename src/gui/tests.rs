@@ -2,9 +2,10 @@
 
 use super::core::{Core, ModelInfo, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
-use super::state::{AppState, Dialog, Job, Msg, Next, Run};
+use super::state::{AppState, Dialog, Job, Listing, Msg, Next, Page, Phase, Run};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
+use crate::hf::{Fit, Pending, RepoFile, Version};
 use crate::memory::{MemoryReport, Part};
 use crate::paths::State;
 use crate::run::{Started, Stopped};
@@ -51,6 +52,7 @@ fn info(name: &str) -> ModelInfo {
         found_drafter: Some("dflash.gguf".into()),
         measured_tps: Some(40.0),
         missing: false,
+        downloaded: false,
     }
 }
 
@@ -83,6 +85,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         gpu: Some(card(if running.is_some() { 15146 } else { 1057 })),
         running: running.map(engine),
         safety_mib: 512,
+        pending: None,
     }
 }
 
@@ -112,13 +115,13 @@ fn app() -> (AppState, Jobs, Instant) {
     let jobs = Jobs::default();
     let mut s = AppState::new(jobs.sink());
     let now = Instant::now();
-    s.apply(Msg::Snapshot(snapshot(None)), now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(None))), now);
     jobs.take();
     (s, jobs, now)
 }
 
 fn running(s: &mut AppState, model: &str, now: Instant) {
-    s.apply(Msg::Snapshot(snapshot(Some(model))), now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(Some(model)))), now);
 }
 
 fn cancel_of(s: &AppState) -> Cancel {
@@ -236,7 +239,7 @@ fn a_failed_start_keeps_the_error_and_the_log_and_offers_no_drafter_retry_only_w
 #[test]
 fn an_engine_found_running_at_startup_is_shown_running_and_can_be_stopped() {
     let (mut s, jobs, now) = app();
-    s.apply(Msg::Snapshot(snapshot(Some("A"))), now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(Some("A")))), now);
     assert!(matches!(s.run, Run::Running { .. }));
     s.press_stop();
     assert!(matches!(jobs.take()[..], [Job::Stop]));
@@ -259,7 +262,7 @@ fn a_missing_file_cannot_be_started() {
     let (mut s, jobs, now) = app();
     let mut snap = snapshot(None);
     snap.models[0].missing = true;
-    s.apply(Msg::Snapshot(snap), now);
+    s.apply(Msg::Snapshot(Box::new(snap)), now);
     s.press_start("A", false);
     assert!(jobs.is_empty() && matches!(s.run, Run::Idle));
     assert!(s.notice.as_deref().is_some_and(|n| n.contains("missing")));
@@ -333,7 +336,7 @@ fn a_stop_that_fails_does_not_leave_the_row_stuck() {
     s.apply(Msg::Failed("cannot stop the engine".into()), now);
     assert!(matches!(s.run, Run::Idle) && s.notice.as_deref() == Some("cannot stop the engine"));
     // the snapshot the job sends next shows what is really there
-    s.apply(Msg::Snapshot(snapshot(Some("A"))), now);
+    s.apply(Msg::Snapshot(Box::new(snapshot(Some("A")))), now);
     assert!(matches!(s.run, Run::Running { .. }));
 }
 
@@ -356,7 +359,7 @@ fn no_gpu_reading_means_no_strip_and_start_still_works() {
     let (mut s, jobs, now) = app();
     let mut snap = snapshot(None);
     snap.gpu = None;
-    s.apply(Msg::Snapshot(snap), now);
+    s.apply(Msg::Snapshot(Box::new(snap)), now);
     assert!(s.strip().is_none());
     s.press_start("A", false);
     assert_eq!(jobs.starts(), ["A"]);
@@ -439,7 +442,7 @@ fn the_running_model_cannot_be_removed_and_a_missing_one_can() {
     s.remove("A");
     assert!(jobs.is_empty() && s.notice.is_some());
     s.remove("B");
-    assert!(matches!(&jobs.take()[..], [Job::Remove(m)] if m == "B"));
+    assert!(matches!(&jobs.take()[..], [Job::Remove { model, delete_files: false }] if model == "B"));
 }
 
 #[test]
@@ -512,8 +515,24 @@ impl Core for FakeCore {
         self.call(format!("companions {model} {images} {drafter}"));
         Ok(())
     }
-    fn remove(&self, model: &str) -> Result<()> {
-        self.call(format!("remove {model}"));
+    fn remove(&self, model: &str, delete_files: bool) -> Result<()> {
+        self.call(format!("remove {model} {delete_files}"));
+        Ok(())
+    }
+    fn versions(&self, repo: &str) -> Result<Vec<Version>> {
+        self.call(format!("versions {repo}"));
+        if repo == REPO { Ok(offered()) } else { Err(anyhow!("{repo} does not exist")) }
+    }
+    fn download(&self, what: &Pending, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+        self.call(format!("download {}", what.version.label));
+        let total = what.total();
+        for done in [total / 4, total / 2, total] {
+            on(Event::Progress { done, total });
+        }
+        if cancel.is_cancelled() { Err(anyhow!("cancelled")) } else { Ok("New".into()) }
+    }
+    fn discard(&self, what: &Pending) -> Result<()> {
+        self.call(format!("discard {}", what.version.label));
         Ok(())
     }
     fn start(&self, model: &str, without_draft: bool, _: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
@@ -572,12 +591,12 @@ fn every_other_job_ends_in_a_message() {
     assert!(matches!(run(&core, Job::Stop)[..], [Msg::Stopped(_)]));
     assert!(matches!(&run(&core, Job::Log)[..], [Msg::Log(l)] if l == "last lines"));
     assert!(matches!(&run(&core, Job::Add("/x.gguf".into()))[..], [Msg::Added(Err(e))] if e == "not a chat model"));
-    assert!(matches!(run(&core, Job::Remove("A".into()))[..], [Msg::Snapshot(_)]));
+    assert!(matches!(run(&core, Job::Remove { model: "A".into(), delete_files: true })[..], [Msg::Snapshot(_)]));
     let companions = Job::SetCompanions { model: "A".into(), images: false, drafter: true };
     assert!(matches!(run(&core, companions)[..], [Msg::Snapshot(_)]));
     assert_eq!(
         core.calls.lock().unwrap()[3..],
-        ["add /x.gguf", "remove A", "snapshot", "companions A false true", "snapshot"]
+        ["add /x.gguf", "remove A true", "snapshot", "companions A false true", "snapshot"]
     );
 }
 
@@ -628,9 +647,9 @@ fn snapshot_marks_a_deleted_file_missing_and_remove_still_works() {
     RealCore.add(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     assert!(RealCore.snapshot().unwrap().models[0].missing);
-    RealCore.remove("Gone").unwrap();
+    RealCore.remove("Gone", false).unwrap();
     assert_eq!(RealCore.snapshot().unwrap().models, []);
-    assert!(RealCore.remove("Gone").is_err());
+    assert!(RealCore.remove("Gone", false).is_err());
 }
 
 #[test]
@@ -664,4 +683,554 @@ fn a_file_that_is_not_a_model_is_refused_with_a_reason() {
     std::fs::write(&junk, b"not a model").unwrap();
     assert!(RealCore.add(&junk).is_err());
     assert_eq!(RealCore.snapshot().unwrap().models, []);
+}
+
+// ---- the views, drawn headless
+
+use super::{scenes, view};
+use rune::{Env, Runtime};
+
+const WINDOW: (f32, f32) = (900.0, 620.0);
+const SMALLEST: (f32, f32) = (720.0, 520.0);
+
+fn window_of(s: AppState, size: (f32, f32)) -> Runtime<AppState> {
+    let mut rt = Runtime::new(s, view::root, size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn window(s: AppState) -> Runtime<AppState> {
+    window_of(s, WINDOW)
+}
+
+/// A named screenshot state, with its job queue.
+fn scene(name: &str) -> (AppState, Jobs) {
+    let jobs = Jobs::default();
+    let mut s = AppState::new(jobs.sink());
+    let (_, set) = scenes::ALL.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no scene {name}"));
+    set(&mut s);
+    (s, jobs)
+}
+
+fn texts(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
+}
+
+#[track_caller]
+fn assert_shows(rt: &Runtime<AppState>, wanted: &str) {
+    let all = texts(rt);
+    assert!(all.iter().any(|t| t.contains(wanted)), "{wanted:?} is not among {all:#?}");
+}
+
+/// `[x, y, width, height]` of a keyed element.
+#[track_caller]
+fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+    rt.presented(key).unwrap_or_else(|| panic!("nothing is keyed {key}")).0
+}
+
+fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements().iter().any(|e| e.key.as_deref() == Some(key) && e.disabled)
+}
+
+#[test]
+fn the_empty_state_offers_add_and_find() {
+    let (s, _) = scene("empty");
+    let mut rt = window(s);
+    assert_shows(&rt, "Add a file you already have");
+    assert_shows(&rt, "Find one to download");
+    assert!(rt.find("add-file").is_some());
+    rt.click("find-model");
+    assert_eq!(rt.state.page, Page::Download);
+    rt.frame(1.0 / 60.0);
+    rt.click("browse:trending");
+    assert_eq!(rt.take_url_requests(), ["https://huggingface.co/models?library=gguf&sort=trending"]);
+}
+
+#[test]
+fn tapping_start_sends_one_start_job() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("start:A");
+    assert_eq!(jobs.starts(), ["A"]);
+}
+
+#[test]
+fn a_running_row_shows_speed_context_and_address() {
+    let (s, _) = scene("running");
+    let rt = window(s);
+    assert_shows(&rt, "RUNNING · up 12 min");
+    assert_shows(&rt, "40.3");
+    assert_shows(&rt, "3,120 of 65,536 used");
+    assert_shows(&rt, "http://127.0.0.1:9931/v1");
+}
+
+#[test]
+fn copy_puts_the_address_on_the_clipboard() {
+    let (s, _) = scene("running");
+    let mut rt = window(s);
+    rt.click("copy-url");
+    let copied = rt.take_copy_request().expect("something was copied");
+    assert_eq!(copied.content().text(), "http://127.0.0.1:9931/v1");
+}
+
+#[test]
+fn the_strip_blocks_are_as_wide_as_their_share() {
+    let (mut s, _, now) = app();
+    let mut snap = snapshot(Some("A"));
+    snap.gpu = Some(card(15146));
+    if let Some(state) = &mut snap.running {
+        state.report = None;
+    }
+    s.apply(Msg::Snapshot(Box::new(snap)), now);
+    // other 1057, model 14089, free 1234 of 16380
+    let rt = window(s);
+    let share = rect(&rt, "seg:model")[2] / rect(&rt, "strip")[2];
+    assert!((share - 14089.0 / 16380.0).abs() < 0.01, "{share}");
+    assert_shows(&rt, "of 16.0 GB");
+    for label in ["other 1.0", "model 13.8", "free 1.2"] {
+        assert_shows(&rt, label);
+    }
+}
+
+#[test]
+fn without_a_gpu_reading_the_strip_says_so_and_start_stays_enabled() {
+    let (mut s, jobs, _) = app();
+    s.gpu = None;
+    let mut rt = window(s);
+    assert_shows(&rt, "GPU memory cannot be read (nvidia-smi not found)");
+    assert!(!is_disabled(&rt, "start:A"));
+    rt.click("start:A");
+    assert_eq!(jobs.starts(), ["A"]);
+}
+
+#[test]
+fn a_missing_file_says_so_and_cannot_be_started() {
+    let (s, jobs) = scene("missing");
+    let missing = s.models.iter().find(|m| m.missing).expect("the scene has a missing file").name.clone();
+    let mut rt = window(s);
+    assert_shows(&rt, "file missing");
+    let start = format!("start:{missing}");
+    assert!(is_disabled(&rt, &start));
+    rt.click(&start);
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn a_dropped_gguf_becomes_an_add_job_and_other_files_do_not() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.drop_files(vec![PathBuf::from("/m/notes.txt")], Some((450.0, 300.0)));
+    rt.frame(1.0 / 60.0);
+    assert!(jobs.is_empty());
+    rt.drop_files(vec![PathBuf::from("/m/Zoé/My Models/x.GGUF")], Some((450.0, 300.0)));
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(&jobs.take()[..], [Job::Add(p)] if p == Path::new("/m/Zoé/My Models/x.GGUF")));
+}
+
+#[test]
+fn the_file_dialog_answer_becomes_an_add_job() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("add-file");
+    let (_, options) = rt.file_dialog().expect("the file dialog is open");
+    assert_eq!(options.filters, [("GGUF model".to_string(), vec!["gguf".to_string()])]);
+    rt.resolve_file_dialog(Some("/m/new.gguf".into())).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(&jobs.take()[..], [Job::Add(p)] if p == Path::new("/m/new.gguf")));
+}
+
+#[test]
+fn the_close_question_buttons_reach_the_state() {
+    let (s, _) = scene("close");
+    let mut rt = window(s);
+    assert_shows(&rt, "A model is running");
+    rt.click("dialog:close:keep");
+    assert!(rt.state.in_tray && rt.state.dialog.is_none());
+
+    let (s, jobs) = scene("close");
+    let mut rt = window(s);
+    rt.click("dialog:close:stop");
+    assert!(matches!(jobs.take()[..], [Job::Stop]));
+}
+
+#[test]
+fn the_switch_question_stops_the_running_model() {
+    let (s, jobs) = scene("switch");
+    let mut rt = window(s);
+    rt.click("dialog:switch:ok");
+    assert!(matches!(jobs.take()[..], [Job::Stop]) && rt.state.dialog.is_none());
+}
+
+#[test]
+fn a_failed_row_offers_both_ways_to_start_again() {
+    let (s, jobs) = scene("failed");
+    let mut rt = window(s);
+    assert_shows(&rt, "The engine stopped: ");
+    rt.click("retry-no-draft");
+    assert!(matches!(&jobs.take()[..], [Job::Start { without_draft: true, .. }]));
+    let (s, jobs) = scene("failed");
+    let mut rt = window(s);
+    rt.click("retry");
+    assert!(matches!(&jobs.take()[..], [Job::Start { without_draft: false, .. }]));
+}
+
+#[test]
+fn the_overflow_banner_stops_the_model() {
+    let (s, jobs) = scene("overflow");
+    let mut rt = window(s);
+    assert_shows(&rt, "The model overflowed into system RAM. It will be slow and the PC may stutter.");
+    rt.click("overflow:stop");
+    assert!(matches!(jobs.take()[..], [Job::Stop]));
+}
+
+#[test]
+fn removing_a_model_says_the_file_stays() {
+    let (mut s, jobs, _) = app();
+    s.remove("B");
+    assert!(matches!(&jobs.take()[..], [Job::Remove { model, delete_files: false }] if model == "B"));
+    assert_eq!(s.notice.as_deref(), Some("Removed. The file stays on disk."));
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+fn inside_the_smallest_window(r: [f32; 4]) -> bool {
+    r[0] >= -0.5 && r[1] >= -0.5 && r[0] + r[2] <= SMALLEST.0 + 0.5 && r[1] + r[3] <= SMALLEST.1 + 0.5
+}
+
+#[test]
+fn nothing_overlaps_at_the_smallest_window() {
+    let (s, _) = scene("running");
+    let rt = window_of(s, SMALLEST);
+    for e in rt.elements() {
+        let Some(key) = &e.key else { continue };
+        assert!(inside_the_smallest_window(e.rect), "{key} leaves the window: {:?}", e.rect);
+        assert!(!e.text_cut, "{key} is cut: {:?}", e.text);
+    }
+    assert!(!overlap(rect(&rt, "stop"), rect(&rt, "copy-url")));
+}
+
+#[test]
+fn the_download_page_keeps_its_controls_in_the_smallest_window() {
+    // the list scrolls and may be cut; what stays in place may not
+    let (s, _) = scene("downloading");
+    let rt = window_of(s, SMALLEST);
+    for key in ["top", "link", "look-up", "transfer", "transfer:cancel", "strip"] {
+        assert!(inside_the_smallest_window(rect(&rt, key)), "{key}");
+    }
+    assert!(!overlap(rect(&rt, "transfer"), rect(&rt, "strip")));
+}
+
+#[test]
+fn every_scene_draws_in_both_themes_and_sizes() {
+    for (name, _) in scenes::ALL {
+        for dark in [true, false] {
+            for size in [WINDOW, SMALLEST] {
+                let (s, _) = scene(name);
+                let mut rt = Runtime::new(s, view::root, size, Env::new(dark, 1.0));
+                rt.frame(0.0);
+                assert!(rt.find("strip").is_some() || rt.state.gpu.is_none(), "{name}");
+            }
+        }
+    }
+    assert_eq!(scenes::ALL.len(), 20);
+}
+
+#[test]
+fn a_tick_is_due_every_two_seconds_only() {
+    let last = Instant::now();
+    assert!(super::tick_due(None, last));
+    assert!(!super::tick_due(Some(last), last + Duration::from_millis(1900)));
+    assert!(super::tick_due(Some(last), last + Duration::from_secs(2)));
+}
+
+// ---- the Download page
+
+const REPO: &str = "owner/Muse-GGUF";
+
+fn file(path: &str, mib: u64) -> RepoFile {
+    RepoFile { path: path.into(), size: mib << 20, sha256: None }
+}
+
+/// Three versions for a 16 GB card: too big, fitting alone, fitting with the drafter.
+fn offered() -> Vec<Version> {
+    [("Q8_0", 24 * 1024), ("Q4_K_M", 13_824), ("IQ3_S", 11 * 1024)]
+        .map(|(label, mib)| Version {
+            label: label.into(),
+            files: vec![file(&format!("Muse-{label}.gguf"), mib)],
+            images: Some(file("mmproj-Muse.gguf", 1024)),
+            drafter: Some(file("dflash-Muse.gguf", 1536)),
+        })
+        .into()
+}
+
+/// A window whose Download page lists the versions of REPO.
+fn listed(link: &str) -> (AppState, Jobs, Instant) {
+    let (mut s, jobs, now) = app();
+    s.show_page(Page::Download);
+    s.link = rune::TextEdit::new(link);
+    s.look_up();
+    assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    (s, jobs, now)
+}
+
+fn chosen(s: &AppState) -> &str {
+    match &s.listing {
+        Listing::Ready(offer) => &offer.version().unwrap().label,
+        other => panic!("no versions: {other:?}"),
+    }
+}
+
+#[test]
+fn a_pasted_model_lists_its_versions_with_the_best_fit_chosen() {
+    let (s, _, _) = listed(REPO);
+    assert_eq!(chosen(&s), "IQ3_S");
+    let fits: Vec<_> = offered().iter().map(|v| s.fit_of(v).unwrap()).collect();
+    assert_eq!(fits, [Fit::TooBig, Fit::Fits, Fit::WithDrafter]);
+}
+
+#[test]
+fn a_link_to_one_file_chooses_its_version() {
+    let (s, _, _) = listed("https://huggingface.co/owner/Muse-GGUF/blob/main/Muse-Q8_0.gguf");
+    assert_eq!(chosen(&s), "Q8_0");
+}
+
+#[test]
+fn an_answer_about_an_earlier_question_is_ignored() {
+    let (mut s, _, now) = app();
+    s.link = rune::TextEdit::new("owner/second");
+    s.look_up();
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    assert!(matches!(&s.listing, Listing::Loading { repo, .. } if repo == "owner/second"));
+    s.apply(Msg::Listed { repo: "owner/second".into(), found: Err("it does not exist".into()) }, now);
+    assert_eq!(s.listing, Listing::Failed("it does not exist".into()));
+}
+
+#[test]
+fn text_that_is_no_model_is_refused_without_a_request() {
+    let (mut s, jobs, _) = app();
+    s.link = rune::TextEdit::new("https://example.com/a/b");
+    s.look_up();
+    assert!(matches!(s.listing, Listing::Failed(_)) && jobs.is_empty());
+}
+
+#[test]
+fn an_unreadable_card_counts_two_gigabytes_for_others_and_judges_nothing() {
+    let (mut s, _, _) = app();
+    s.gpu = None;
+    assert_eq!((s.others_mib(), s.card_free_mib(), s.best_of(&offered())), (2048, None, None));
+}
+
+#[test]
+fn only_a_model_link_on_the_clipboard_is_offered() {
+    let (mut s, jobs, _) = app();
+    for other in ["", "owner/name", "https://example.com/a/b", "a password"] {
+        s.clipboard_read(other);
+        assert_eq!(s.clipboard, None, "{other}");
+    }
+    s.clipboard_read(" https://huggingface.co/owner/Muse-GGUF\n");
+    s.use_clipboard();
+    assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
+}
+
+#[test]
+fn a_download_takes_the_ticked_companions_and_only_one_runs() {
+    let (mut s, jobs, _) = listed(REPO);
+    s.toggle_drafter();
+    s.press_download();
+    s.press_download();
+    let sent = jobs.take();
+    let [Job::Download { what, .. }] = &sent[..] else { panic!("{sent:?}") };
+    assert!(what.version.images.is_some() && what.version.drafter.is_none());
+    assert_eq!(what.version.label, "IQ3_S");
+}
+
+#[test]
+fn progress_gives_speed_and_time_left() {
+    let (mut s, _, now) = listed(REPO);
+    s.press_download();
+    let total = s.transfer.as_ref().unwrap().total;
+    let quarter = total / 4;
+    s.apply(Msg::Transfer(Event::Progress { done: 0, total }), now);
+    s.apply(Msg::Transfer(Event::Progress { done: quarter, total }), now + Duration::from_secs(4));
+    let t = s.transfer.as_ref().unwrap();
+    assert_eq!((t.done, t.speed, t.seconds_left()), (quarter, Some(quarter / 4), Some(12)));
+}
+
+#[test]
+fn a_cancelled_download_resumes_where_it_stopped() {
+    let (mut s, jobs, now) = listed(REPO);
+    s.press_download();
+    let sent = jobs.take();
+    let [Job::Download { what, cancel }] = &sent[..] else { panic!("{sent:?}") };
+    s.apply(Msg::Transfer(Event::Progress { done: 1000, total: what.total() }), now);
+    s.cancel_download();
+    assert!(cancel.is_cancelled() && s.is_downloading() && s.downloadable().is_none());
+    s.apply(Msg::Downloaded(Err("cancelled".into())), now);
+    assert!(matches!(s.transfer.as_ref().unwrap().phase, Phase::Stopped { error: None }));
+    assert!(s.downloadable().is_none(), "the strip's Resume is the one way on");
+    s.choose_version(0);
+    assert!(s.downloadable().is_some());
+    s.resume_download();
+    assert_eq!(s.transfer.as_ref().unwrap().done, 1000);
+    assert!(
+        matches!(&jobs.take()[..], [Job::Download { what: again, cancel }] if again == what && !cancel.is_cancelled())
+    );
+}
+
+#[test]
+fn a_download_that_breaks_says_why_and_can_be_discarded() {
+    let (mut s, jobs, now) = listed(REPO);
+    s.press_download();
+    jobs.take();
+    s.discard_download();
+    assert!(s.is_downloading() && jobs.is_empty(), "a running one is not thrown away");
+    s.apply(Msg::Downloaded(Err("the disk is full".into())), now);
+    assert!(
+        matches!(&s.transfer.as_ref().unwrap().phase, Phase::Stopped { error: Some(e) } if e == "the disk is full")
+    );
+    s.discard_download();
+    assert!(s.transfer.is_none() && matches!(&jobs.take()[..], [Job::Discard(_)]));
+}
+
+#[test]
+fn a_finished_download_leads_to_the_models_page() {
+    let (mut s, _, now) = listed(REPO);
+    s.press_download();
+    s.apply(Msg::Downloaded(Ok("Muse-IQ3_S".into())), now);
+    assert!(matches!(&s.transfer.as_ref().unwrap().phase, Phase::Done(n) if n == "Muse-IQ3_S"));
+    assert!(s.close_requested(), "nothing is downloading any more");
+    s.show_downloaded();
+    assert!(s.transfer.is_none() && s.page == Page::Models);
+}
+
+#[test]
+fn a_download_left_over_from_last_time_is_offered_again() {
+    let (mut s, jobs, now) = app();
+    let mut snap = snapshot(None);
+    snap.pending = Some((Pending { repo: REPO.into(), version: offered().remove(2) }, 77));
+    s.apply(Msg::Snapshot(Box::new(snap)), now);
+    assert!(matches!(s.transfer.as_ref().unwrap().phase, Phase::Stopped { error: None }));
+    s.resume_download();
+    assert!(matches!(&jobs.take()[..], [Job::Download { .. }]) && s.transfer.as_ref().unwrap().done == 77);
+}
+
+#[test]
+fn closing_during_a_download_asks_and_quit_cancels_it() {
+    let (mut s, jobs, _) = listed(REPO);
+    s.press_download();
+    let sent = jobs.take();
+    assert!(!s.close_requested());
+    assert_eq!(s.dialog, Some(Dialog::CloseWhileDownloading));
+    s.dismiss_dialog();
+    assert!(s.is_downloading());
+    assert!(matches!(s.quit_download(), Next::Quit));
+    assert!(matches!(&sent[..], [Job::Download { cancel, .. }] if cancel.is_cancelled()));
+}
+
+#[test]
+fn removing_a_downloaded_model_asks_about_its_files() {
+    for delete in [true, false] {
+        let (mut s, jobs, _) = app();
+        s.models[1].downloaded = true;
+        s.remove("B");
+        assert!(jobs.is_empty() && s.dialog == Some(Dialog::Remove { model: "B".into() }));
+        s.confirm_remove(delete);
+        assert!(
+            matches!(&jobs.take()[..], [Job::Remove { model, delete_files }] if model == "B" && *delete_files == delete)
+        );
+    }
+}
+
+#[test]
+fn download_jobs_report_progress_the_result_and_a_fresh_list() {
+    let core = FakeCore::default();
+    let what = Pending { repo: REPO.into(), version: offered().remove(2) };
+    let msgs = run(&core, Job::Download { what: what.clone(), cancel: Cancel::default() });
+    // the middle report came too soon after the first one
+    assert!(
+        matches!(&msgs[..], [
+        Msg::Transfer(Event::Progress { .. }),
+        Msg::Transfer(Event::Progress { done, total }),
+        Msg::Downloaded(Ok(name)),
+        Msg::Snapshot(_)
+    ] if done == total && name == "New"),
+        "{msgs:?}"
+    );
+    assert!(
+        matches!(&run(&core, Job::List { repo: REPO.into() })[..], [Msg::Listed { found: Ok(v), .. }] if v.len() == 3)
+    );
+    assert!(
+        matches!(&run(&core, Job::List { repo: "a/b".into() })[..], [Msg::Listed { found: Err(e), .. }] if e == "a/b does not exist")
+    );
+    assert!(matches!(run(&core, Job::Discard(what))[..], [Msg::Snapshot(_)]));
+}
+
+#[test]
+fn removing_with_its_files_keeps_what_another_model_uses_and_what_ember_did_not_download() {
+    let home = TempHome::new("delete");
+    let first = home.model("models/owner--Muse", "Muse-Q4.gguf");
+    let second = home.model("models/owner--Muse", "Muse-Q8.gguf");
+    let shared = home.model("models/owner--Muse", "mmproj-Muse-F16.gguf");
+    let own = home.model("elsewhere", "Mine.gguf");
+    for path in [&first, &second, &own] {
+        RealCore.add(path).unwrap();
+    }
+    crate::paths::Config::update(|c| c.models.iter_mut().for_each(|m| m.repo = Some(REPO.into()))).unwrap();
+    RealCore.remove("Muse-Q4", true).unwrap();
+    assert!(!first.exists() && second.exists() && shared.exists());
+    RealCore.remove("Muse-Q8", true).unwrap();
+    assert!(!second.exists() && !shared.exists() && !home.0.join("models/owner--Muse").exists());
+    RealCore.remove("Mine", true).unwrap();
+    assert!(own.exists());
+}
+
+#[test]
+fn the_download_page_lists_marks_ticks_and_downloads() {
+    let (s, jobs, _) = listed(REPO);
+    let mut rt = window(s);
+    for wanted in
+        ["owner/Muse-GGUF", "Estimates", "Best fit", "fits with drafter", "too big", "Download IQ3_S, 13.5 GB"]
+    {
+        assert_shows(&rt, wanted);
+    }
+    assert!(rect(&rt, "version:IQ3_S")[1] < rect(&rt, "version:Q8_0")[1], "the best fit comes first");
+    rt.click("with:images");
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Download IQ3_S, 12.5 GB");
+    rt.click("download-start");
+    assert!(matches!(&jobs.take()[..], [Job::Download { what, .. }] if what.version.images.is_none()));
+}
+
+#[test]
+fn pasting_a_name_and_return_asks_for_its_versions() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("page:download");
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    rt.paste("owner/Muse-GGUF");
+    rt.frame(3.0 / 60.0);
+    rt.key(rune::Key::Enter.into());
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.link.text, "owner/Muse-GGUF");
+    assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO), "{:?}", rt.state.listing);
+}
+
+#[test]
+fn the_download_strip_is_on_both_pages_and_cancels() {
+    let (mut s, _) = scene("downloading");
+    s.show_page(Page::Models);
+    let mut rt = window(s);
+    assert_shows(&rt, "5.2 GB of 16.7 GB · 48.3 MB/s · 5 min left");
+    rt.click("transfer:cancel");
+    assert!(matches!(rt.state.transfer.as_ref().unwrap().phase, Phase::Cancelling));
+}
+
+#[test]
+fn a_model_that_cannot_be_listed_says_why() {
+    let (s, _) = scene("download-error");
+    assert_shows(&window(s), "has no GGUF model files");
 }

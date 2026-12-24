@@ -1,40 +1,176 @@
-//! The window. Everything ember knows lives in the other modules; this tree only shows it.
+//! The window. With no arguments `ember.exe` opens it; everything it does goes through the core.
 
 pub mod console;
 mod core;
 mod jobs;
+mod scenes;
 mod state;
 #[cfg(test)]
 mod tests;
+mod tray;
+mod view;
 
+use self::core::RealCore;
 use anyhow::{Result, anyhow};
-use rune::tok::{self, type_};
-use rune::{App, AppSpec, Cx, El, col, text};
+use rune::{App, AppHandle, AppSpec, CloseResponse, Tx};
+use state::{AppState, JobSink, Msg, Next};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tray::TraySlot;
 
-/// The name under which a second launch finds the first one.
 const INSTANCE: &str = "dev.ember.app";
 const SIZE: (f32, f32) = (900.0, 620.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
+/// How often the card and the engine are read while the window shows them.
+const TICK: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
-struct State;
+/// The running app, for what happens outside a view: job results and the tray icon.
+static APP: OnceLock<AppHandle<AppState>> = OnceLock::new();
+static TRAY: TraySlot = TraySlot::new();
 
-fn view(_: &State, cx: &mut Cx<State>) -> El {
-    let t = tok::theme(cx.system_dark());
-    col().w_full().h_full().center().fill(t.bg).child(text("ember").font(type_::TITLE).color(t.text))
-}
-
-/// Rune's flags that render or inspect without opening a window.
+/// Rune's own flags that render or inspect without opening a window.
 fn headless(args: &[String]) -> bool {
     args.iter().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"))
 }
 
-/// Opens the window and returns when it is closed. `args` are the toolkit's own flags (`--snap` ...).
+/// A fresh reading is due `TICK` after the last one was asked for.
+pub fn tick_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= TICK)
+}
+
+/// Carries out what the state decided.
+pub fn act(s: &mut AppState, next: Next, tx: &mut Tx) {
+    match next {
+        Next::Nothing => {}
+        Next::Quit => {
+            TRAY.clear();
+            tx.quit();
+        }
+        Next::HideToTray => {
+            let Some(app) = APP.get() else {
+                // drawn headless: there is no tray to go to
+                tx.close_window();
+                return;
+            };
+            let model = s.active_model().unwrap_or_default().to_string();
+            match TRAY.put(app.clone(), &model) {
+                Ok(()) => tx.close_window(),
+                Err(why) => {
+                    s.shown();
+                    s.say(format!("The window stays open: no tray icon could be made ({why})."));
+                }
+            }
+        }
+    }
+}
+
+/// Brings the window back from the tray.
+pub fn show(app: &AppHandle<AppState>) {
+    app.open();
+    app.update(|s, _| {
+        s.shown();
+        s.refresh();
+        TRAY.clear();
+    });
+}
+
+fn deliver(app: &AppHandle<AppState>, msg: Msg) {
+    let back = app.clone();
+    app.update(move |s, tx| {
+        s.now_unix = crate::run::now_unix();
+        let next = s.apply(msg, Instant::now());
+        act(s, next, tx);
+        // the model went away while only the tray icon stood for it: say so in the window
+        if s.in_tray && s.active_model().is_none() && next == Next::Nothing {
+            s.shown();
+            TRAY.clear();
+            back.open();
+        }
+    });
+}
+
+/// Every job runs on a worker thread and reports back through `deliver`.
+fn sink(app: AppHandle<AppState>) -> JobSink {
+    Arc::new(move |job| {
+        let worker = app.clone();
+        let spawned = rune::task::spawn("ember-job", move || {
+            jobs::run_job(&RealCore, job, &|msg| deliver(&worker, msg));
+        });
+        if let Err(why) = spawned {
+            app.update(move |s, _| s.say(format!("ember could not start a background job: {why}")));
+        }
+    })
+}
+
+fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    if s.ticks.asked.is_none() {
+        s.ticks.asked = Some(now);
+        s.now_unix = crate::run::now_unix();
+        s.refresh();
+    } else if (tx.window_visible() || s.in_tray) && tick_due(s.ticks.asked, now) {
+        s.ticks.asked = Some(now);
+        s.tick();
+    }
+    tx.wake_after(TICK);
+    // what a job finds arrives through `deliver`, which redraws by itself
+    false
+}
+
+fn close_request(s: &mut AppState, _: &mut Tx) -> CloseResponse {
+    if s.close_requested() { CloseResponse::Close } else { CloseResponse::Defer }
+}
+
+/// The window is gone. Unless a tray icon stands for it, so is ember.
+fn closed(s: &mut AppState, tx: &mut Tx) {
+    if !s.in_tray {
+        TRAY.clear();
+        tx.quit();
+    }
+}
+
+/// ember was launched again while it runs: the window comes forward (Rune's default).
+fn reopened(s: &mut AppState, _: bool, _: &mut Tx) -> bool {
+    if s.in_tray {
+        s.shown();
+        s.refresh();
+        TRAY.clear();
+    }
+    false
+}
+
+/// The state behind screenshots and scripts: it draws, and its jobs go nowhere.
+fn idle_state() -> AppState {
+    AppState::new(Arc::new(|_| {}))
+}
+
 pub fn run(args: Vec<String>) -> Result<()> {
-    // a second launch hands over to the window that is already open
-    if !headless(&args) && !rune::single_instance(INSTANCE) {
+    let headless = headless(&args);
+    if !headless && !rune::single_instance(INSTANCE) {
         return Ok(());
     }
-    let spec = AppSpec::<State> { min_size: Some(MIN_SIZE), ..AppSpec::new("ember", SIZE, State::default, view) };
-    App::new(spec).args(args).try_run().map_err(|e| anyhow!("the window could not open: {e}"))
+    let spec = AppSpec::<AppState> {
+        min_size: Some(MIN_SIZE),
+        scenes: scenes::ALL,
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        poll: if headless { None } else { Some(poll) },
+        ..AppSpec::new("ember", SIZE, idle_state, view::root)
+    };
+    let mut app = App::new(spec).args(args);
+    if !headless {
+        let handle = app.handle();
+        app = app
+            .with_state(AppState::new(sink(handle.clone())))
+            .keep_running()
+            .release_gpu_when_closed()
+            .on_close_request(close_request)
+            .on_close(closed)
+            .on_reopen(reopened);
+        // only one window is ever made, so the slot is empty here
+        let _ = APP.set(handle);
+    }
+    let result = app.try_run().map_err(|e| anyhow!("the window could not open: {e}"));
+    TRAY.clear();
+    result
 }

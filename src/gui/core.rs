@@ -1,14 +1,14 @@
 //! The seam between the window and ember's core. The window only ever talks to `Core`, so its
 //! logic can be tested against a fake one, with no GPU and no network.
-#![cfg_attr(not(test), expect(dead_code, reason = "wired to the window with the views, in the next commit"))]
 
 use crate::events::{Cancel, Event};
 use crate::gpu::{self, Gpu};
+use crate::hf::{self, Pending, Version};
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live};
 use crate::{models, tune};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// One registered model, as a row shows it.
@@ -29,6 +29,8 @@ pub struct ModelInfo {
     pub measured_tps: Option<f64>,
     /// The file was moved or deleted.
     pub missing: bool,
+    /// ember downloaded it into its own folder, so it may delete it again.
+    pub downloaded: bool,
 }
 
 /// Everything the window shows that changes rarely.
@@ -39,6 +41,8 @@ pub struct Snapshot {
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
     pub safety_mib: u64,
+    /// A download that was started and never finished, with the bytes that already arrived.
+    pub pending: Option<(Pending, u64)>,
 }
 
 /// What is read every few seconds.
@@ -56,8 +60,13 @@ pub trait Core: Send + Sync {
     /// Registers a model file and returns the model's name.
     fn add(&self, path: &Path) -> Result<String>;
     fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()>;
-    /// Unregisters a model. Never deletes a file.
-    fn remove(&self, model: &str) -> Result<()>;
+    /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
+    fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
+    /// The versions of a model on Hugging Face, largest first.
+    fn versions(&self, repo: &str) -> Result<Vec<Version>>;
+    /// Downloads a version and registers it. Returns the model's name.
+    fn download(&self, what: &Pending, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String>;
+    fn discard(&self, what: &Pending) -> Result<()>;
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started>;
     fn stop(&self) -> Result<Stopped>;
     fn log_tail(&self, lines: usize) -> String;
@@ -85,7 +94,30 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         found_drafter: model.draft.clone().or(found_drafter).as_deref().map(file_name),
         measured_tps: best,
         missing: !model.path.is_file(),
+        downloaded: is_ours(model),
     }
+}
+
+/// ember only ever deletes what it downloaded: files under its own models folder.
+fn is_ours(model: &ModelEntry) -> bool {
+    model.repo.is_some() && model.path.starts_with(paths::models_dir())
+}
+
+/// Deletes a removed model's files, except those another model still uses.
+fn delete_files(model: &ModelEntry, others: &[ModelEntry]) -> Result<()> {
+    let used = |file: &Path| {
+        others.iter().any(|m| m.path == file || m.mmproj.as_deref() == Some(file) || m.draft.as_deref() == Some(file))
+    };
+    let parts = hf::parts_of(&model.path);
+    let files = parts.iter().chain(&model.mmproj).chain(&model.draft);
+    for file in files.filter(|f| f.starts_with(paths::models_dir()) && !used(f) && f.is_file()) {
+        std::fs::remove_file(file).with_context(|| format!("cannot delete {}", file.display()))?;
+    }
+    // gone only when nothing else is left in it
+    if let Some(dir) = model.path.parent() {
+        std::fs::remove_dir(dir).ok();
+    }
+    Ok(())
 }
 
 impl Core for RealCore {
@@ -96,6 +128,10 @@ impl Core for RealCore {
             gpu: gpu::query(cfg.gpu_index),
             running: server::running(),
             safety_mib: cfg.safety_mib,
+            pending: Pending::load().map(|p| {
+                let arrived = p.arrived();
+                (p, arrived)
+            }),
             engine: cfg.engine,
         })
     }
@@ -131,23 +167,36 @@ impl Core for RealCore {
         Ok(())
     }
 
-    fn remove(&self, model: &str) -> Result<()> {
+    fn remove(&self, model: &str, delete: bool) -> Result<()> {
         if server::running().is_some_and(|st| st.model == model) {
             bail!("{model} is running; stop it first");
         }
-        let mut known = false;
-        Config::update(|c| {
-            let before = c.models.len();
-            c.models.retain(|m| m.name != model);
-            known = c.models.len() < before;
+        let mut removed = None;
+        let cfg = Config::update(|c| {
+            if let Some(at) = c.models.iter().position(|m| m.name == model) {
+                removed = Some(c.models.remove(at));
+            }
             if c.default_model.as_deref() == Some(model) {
                 c.default_model = c.models.first().map(|m| m.name.clone());
             }
         })?;
-        if !known {
-            bail!("no model named {model}");
+        let Some(removed) = removed else { bail!("no model named {model}") };
+        if delete && is_ours(&removed) {
+            delete_files(&removed, &cfg.models)?;
         }
         Ok(())
+    }
+
+    fn versions(&self, repo: &str) -> Result<Vec<Version>> {
+        hf::list_versions(repo)
+    }
+
+    fn download(&self, what: &Pending, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+        Ok(what.run(cancel, on)?.name)
+    }
+
+    fn discard(&self, what: &Pending) -> Result<()> {
+        what.discard()
     }
 
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {

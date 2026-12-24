@@ -1,7 +1,5 @@
 //! Where the card's memory goes: what the engine says it took, and the blocks the window draws.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "the strip's blocks are first drawn by the window (gui::state)"))]
-
 use serde::{Deserialize, Serialize};
 
 /// What the engine reports having put on the card when it loaded. Every figure is in MiB.

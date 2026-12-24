@@ -29,7 +29,6 @@ pub enum Event {
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
-    #[cfg_attr(not(test), expect(dead_code, reason = "the window is the first caller; it arrives with gui::state"))]
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }

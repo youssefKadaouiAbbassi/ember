@@ -1,5 +1,4 @@
 //! Runs one job against the core, off the window's thread, and reports back in messages.
-#![cfg_attr(not(test), expect(dead_code, reason = "wired to the window with the views, in the next commit"))]
 
 use super::core::Core;
 use super::state::{Job, Msg};
@@ -10,10 +9,26 @@ use std::time::{Duration, Instant};
 /// Lines of the engine's log shown with a failure.
 const LOG_LINES: usize = 12;
 
+/// A download reports after every piece: this passes on five a second, and always the last one.
+fn paced(send: impl Fn(Event)) -> impl Fn(Event) {
+    let last = Cell::new(None::<Instant>);
+    move |event| {
+        if let Event::Progress { done, total } = event
+            && done < total
+        {
+            if last.get().is_some_and(|at| at.elapsed() < Duration::from_millis(200)) {
+                return;
+            }
+            last.set(Some(Instant::now()));
+        }
+        send(event);
+    }
+}
+
 /// Every job ends in at least one message, so the window never waits for nothing.
 pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
     let failed = |e: anyhow::Error| Msg::Failed(format!("{e:#}"));
-    let snapshot = || send(core.snapshot().map_or_else(failed, Msg::Snapshot));
+    let snapshot = || send(core.snapshot().map_or_else(failed, |s| Msg::Snapshot(Box::new(s))));
     match job {
         Job::Refresh => snapshot(),
         Job::Tick => send(Msg::Reading(core.reading())),
@@ -25,30 +40,34 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             }
             snapshot();
         }
-        Job::Remove(model) => {
-            if let Err(e) = core.remove(&model) {
+        Job::Remove { model, delete_files } => {
+            if let Err(e) = core.remove(&model, delete_files) {
                 send(failed(e));
             }
             snapshot();
         }
         Job::Start { model, without_draft, cancel } => {
-            // a download reports after every piece: pass on ten a second, and always the last one
-            let last = Cell::new(None::<Instant>);
-            let forward = |event: Event| {
-                if let Event::Progress { done, total } = event
-                    && done < total
-                {
-                    if last.get().is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
-                        return;
-                    }
-                    last.set(Some(Instant::now()));
-                }
-                send(Msg::Event(event));
-            };
+            let forward = paced(|event| send(Msg::Event(event)));
             match core.start(&model, without_draft, &cancel, &forward) {
                 Ok(started) => send(Msg::Started(Box::new(started))),
                 Err(e) => send(Msg::StartFailed { error: format!("{e:#}"), log: core.log_tail(LOG_LINES) }),
             }
+        }
+        Job::List { repo } => {
+            let found = core.versions(&repo).map_err(|e| format!("{e:#}"));
+            send(Msg::Listed { repo, found });
+        }
+        Job::Download { what, cancel } => {
+            let forward = paced(|event| send(Msg::Transfer(event)));
+            let done = core.download(&what, &cancel, &forward).map_err(|e| format!("{e:#}"));
+            send(Msg::Downloaded(done));
+            snapshot();
+        }
+        Job::Discard(what) => {
+            if let Err(e) = core.discard(&what) {
+                send(failed(e));
+            }
+            snapshot();
         }
         Job::Stop => match core.stop() {
             Ok(stopped) => send(Msg::Stopped(stopped)),

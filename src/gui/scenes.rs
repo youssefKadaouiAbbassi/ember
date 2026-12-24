@@ -1,0 +1,282 @@
+//! Fixed states of the window: what the screenshots show and what the view tests draw.
+
+use super::core::ModelInfo;
+use super::state::{AppState, Dialog, Listing, Offer, Page, Phase, Run, Transfer};
+use crate::events::{Cancel, Step};
+use crate::gpu::Gpu;
+use crate::hf::{self, Pending, RepoFile};
+use crate::memory::MemoryReport;
+use crate::paths::State;
+use crate::server::Live;
+use rune::TextEdit;
+
+/// A name, and what turns an empty window into that state.
+type Scene = (&'static str, fn(&mut AppState));
+
+pub const ALL: &[Scene] = &[
+    ("empty", empty),
+    ("idle", idle),
+    ("fetching", fetching),
+    ("loading", loading),
+    ("running", running),
+    ("failed", failed),
+    ("overflow", overflow),
+    ("switch", switch),
+    ("close", close),
+    ("missing", missing),
+    ("drop", drop_hover),
+    ("remove", remove),
+    ("download", download),
+    ("download-loading", download_loading),
+    ("download-versions", download_versions),
+    ("downloading", downloading),
+    ("download-stopped", download_stopped),
+    ("download-done", download_done),
+    ("download-error", download_error),
+    ("download-close", download_close),
+];
+
+const MUSE: &str = "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S";
+const GEMMA: &str = "gemma-3-4b-it-Q4_K_M";
+/// What other programs hold in every scene: 0.9 GB.
+const OTHER_MIB: u64 = 922;
+const ENGINE_MIB: u64 = 14089;
+const STARTED_UNIX: u64 = 1_798_000_000;
+
+fn card(used_mib: u64) -> Gpu {
+    Gpu { name: "NVIDIA GeForce RTX 4080 SUPER".into(), total_mib: 16380, used_mib, driver: "591.44".into() }
+}
+
+fn gigabytes(tenths: u64) -> u64 {
+    tenths * 1024 * 1024 * 1024 / 10
+}
+
+fn models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            name: MUSE.into(),
+            file: "C:\\Models\\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf".into(),
+            size_bytes: gigabytes(125),
+            images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
+            drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
+            found_images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
+            found_drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
+            measured_tps: Some(40.0),
+            missing: false,
+            downloaded: true,
+        },
+        ModelInfo {
+            name: GEMMA.into(),
+            file: "C:\\Models\\gemma-3-4b-it-Q4_K_M.gguf".into(),
+            size_bytes: gigabytes(25),
+            images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
+            drafter: None,
+            found_images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
+            found_drafter: None,
+            measured_tps: None,
+            missing: false,
+            downloaded: true,
+        },
+    ]
+}
+
+fn empty(s: &mut AppState) {
+    s.loaded = true;
+    s.gpu = Some(card(OTHER_MIB));
+    s.safety_mib = 512;
+    s.now_unix = STARTED_UNIX;
+}
+
+fn idle(s: &mut AppState) {
+    empty(s);
+    s.models = models();
+    s.engine = Some("b13681".into());
+}
+
+fn fetching(s: &mut AppState) {
+    idle(s);
+    s.engine = None;
+    s.run = Run::Starting {
+        model: MUSE.into(),
+        step: Step::FetchingEngine,
+        progress: Some((120 * 1024 * 1024, 300 * 1024 * 1024)),
+        cancel: Cancel::default(),
+        without_draft: false,
+    };
+}
+
+fn loading(s: &mut AppState) {
+    idle(s);
+    s.run = Run::Starting {
+        model: MUSE.into(),
+        step: Step::LoadingModel,
+        progress: None,
+        cancel: Cancel::default(),
+        without_draft: false,
+    };
+}
+
+fn engine() -> State {
+    State {
+        pid: 4242,
+        port: 9931,
+        model: MUSE.into(),
+        alias: MUSE.to_lowercase(),
+        engine: "b13681".into(),
+        ctx: 65536,
+        label: "ctx 65536 kv f16 +draft".into(),
+        vision: true,
+        args: Vec::new(),
+        started_unix: STARTED_UNIX,
+        log: "server.log".into(),
+        own_mib: Some(ENGINE_MIB),
+        report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
+    }
+}
+
+fn running(s: &mut AppState) {
+    idle(s);
+    s.gpu = Some(card(OTHER_MIB + ENGINE_MIB));
+    s.now_unix = STARTED_UNIX + 12 * 60 + 20;
+    s.run = Run::Running {
+        model: MUSE.into(),
+        state: Box::new(engine()),
+        live: Some(Live { ctx: 65536, used: 3120, decoded: 0, busy: false }),
+        tps: Some(40.3),
+        overflow: false,
+    };
+}
+
+fn failed(s: &mut AppState) {
+    idle(s);
+    s.run = Run::Failed {
+        model: MUSE.into(),
+        error: "the engine exited while loading the model".into(),
+        log: "\
+srv    load_model: loading draft model 'Muse-Glimmer-1.5-DFlash2-Q8_0.gguf'
+llama_model_load_from_file_impl: using device CUDA0 (NVIDIA GeForce RTX 4080 SUPER) - 1311 MiB free
+ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1990.05 MiB on device 0: cudaMalloc failed: out of memory
+llama_model_load: error loading model: unable to allocate CUDA0 buffer
+srv    load_model: failed to load draft model
+main: exiting due to model loading error"
+            .into(),
+        had_draft: true,
+    };
+}
+
+fn overflow(s: &mut AppState) {
+    running(s);
+    s.gpu = Some(card(16290));
+    if let Run::Running { overflow, .. } = &mut s.run {
+        *overflow = true;
+    }
+}
+
+fn switch(s: &mut AppState) {
+    running(s);
+    s.dialog = Some(Dialog::Switch { from: MUSE.into(), to: GEMMA.into() });
+}
+
+fn close(s: &mut AppState) {
+    running(s);
+    s.dialog = Some(Dialog::CloseWhileRunning);
+}
+
+fn missing(s: &mut AppState) {
+    idle(s);
+    if let Some(model) = s.models.iter_mut().find(|m| m.name == GEMMA) {
+        model.missing = true;
+    }
+}
+
+fn drop_hover(s: &mut AppState) {
+    idle(s);
+    s.drop_hover = true;
+}
+
+fn remove(s: &mut AppState) {
+    idle(s);
+    s.dialog = Some(Dialog::Remove { model: GEMMA.into() });
+}
+
+const REPO: &str = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF";
+
+fn download(s: &mut AppState) {
+    idle(s);
+    s.page = Page::Download;
+    s.clipboard = Some(format!("https://huggingface.co/{REPO}"));
+}
+
+fn download_loading(s: &mut AppState) {
+    download(s);
+    s.clipboard = None;
+    s.link = TextEdit::new(format!("https://huggingface.co/{REPO}"));
+    s.listing = Listing::Loading { repo: REPO.into(), file: None };
+}
+
+/// The test model's files as Hugging Face listed them on 2026-12-24.
+fn repo_files() -> Vec<RepoFile> {
+    [
+        ("Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf", 29_612_982_752),
+        ("Muse-Glimmer-1.5-30B-Uncensored-Q6_K.gguf", 22_867_239_904),
+        ("Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", 16_935_316_192),
+        ("Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", 15_218_454_464),
+        ("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M.gguf", 13_680_542_176),
+        ("Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf", 12_524_102_336),
+        ("Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf", 11_142_406_592),
+        ("Muse-Glimmer-1.5-30B-Uncensored-IQ2_M.gguf", 9_845_178_816),
+        ("mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf", 3_849_174_048),
+        ("dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", 1_573_620_736),
+    ]
+    .map(|(path, size)| RepoFile { path: path.into(), size, sha256: None })
+    .into()
+}
+
+fn download_versions(s: &mut AppState) {
+    download_loading(s);
+    let versions = hf::versions(&repo_files());
+    let chosen = s.best_of(&versions).unwrap_or(0);
+    s.listing = Listing::Ready(Offer { repo: REPO.into(), versions, chosen, images: true, drafter: true });
+}
+
+fn transfer(s: &mut AppState, phase: Phase) {
+    if let Listing::Ready(offer) = &s.listing
+        && let Some(version) = offer.version()
+    {
+        let what = Pending { repo: REPO.into(), version: version.clone() };
+        let done = if matches!(phase, Phase::Done(_)) { what.total() } else { gigabytes(52) };
+        s.transfer = Some(Transfer::new(what, phase, done));
+    }
+}
+
+fn downloading(s: &mut AppState) {
+    download_versions(s);
+    transfer(s, Phase::Active(Cancel::default()));
+    if let Some(transfer) = &mut s.transfer {
+        transfer.speed = Some(48_300_000);
+    }
+}
+
+fn download_stopped(s: &mut AppState) {
+    download_versions(s);
+    transfer(s, Phase::Stopped { error: None });
+}
+
+fn download_done(s: &mut AppState) {
+    download_versions(s);
+    transfer(s, Phase::Done(MUSE.into()));
+}
+
+fn download_error(s: &mut AppState) {
+    download_loading(s);
+    s.link = TextEdit::new("openai-community/gpt2");
+    s.listing = Listing::Failed(
+        "openai-community/gpt2 has no GGUF model files. Look for a repository of the same model with GGUF in its name."
+            .into(),
+    );
+}
+
+fn download_close(s: &mut AppState) {
+    downloading(s);
+    s.dialog = Some(Dialog::CloseWhileDownloading);
+}

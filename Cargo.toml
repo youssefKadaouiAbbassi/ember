@@ -20,6 +20,10 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 # The window. Rune is pre-release and has no crates.io version: both crates are pinned to one git revision
 # (checked on 2026-12-24); bumping it is a deliberate change with the screenshots as the check.
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["menu"] }
+# The type (Inter, IBM Plex Mono), icons and base tokens of the opencode desktop app, from the same
+# revision: ember puts its own colours on top. It saves drawing and maintaining an icon set here.
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"
