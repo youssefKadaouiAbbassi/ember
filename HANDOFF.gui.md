@@ -4,13 +4,13 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 CLI stays as the core; llama.cpp only. Design: `docs/superpowers/specs/2026-12-24-ember-gui-design.md`.
 
 Branch `gui`, committed, nothing pushed. The old six-task plan is dropped as the order of work.
-
 Done: Models page (cards, start, stop, retry, companions, remove), Download page (Hugging Face listings, paste a link
 or `owner/name`, versions with a fit estimate and best fit, image projector and drafter, progress, cancel, resume,
 clipboard offer), memory strip, tray, close questions, light and dark. Look: `src/gui/view/theme.rs`.
 
 Stop hung for 20 s because nobody collected the dead engine's exit status: `server::reap`. A window fully covered on
-Wayland gets no frames, so it catches up when uncovered: Rune's design, not a bug here.
+Wayland gets no frames, so it catches up when uncovered: Rune's design, not a bug here. `release_gpu_when_closed` stays
+off: at the pinned Rune it made ember crash in the tray.
 
 Decisions: sizes are GiB written "GB" (Hugging Face shows decimal GB, so 12.5 there is 11.7 here). Best fit is an
 estimate: file + 512 MiB, drafter + 512 MiB, safety margin; the image projector runs on the CPU and is not counted.

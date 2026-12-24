@@ -162,8 +162,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let handle = app.handle();
         app = app
             .with_state(AppState::new(sink(handle.clone())))
+            // not `release_gpu_when_closed`: at the pinned Rune it also frees the layout, and the
+            // first update that reaches the hidden window then panics, taking the tray icon along
             .keep_running()
-            .release_gpu_when_closed()
             .on_close_request(close_request)
             .on_close(closed)
             .on_reopen(reopened);
