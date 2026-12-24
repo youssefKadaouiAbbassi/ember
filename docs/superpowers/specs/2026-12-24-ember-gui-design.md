@@ -27,7 +27,7 @@ budget visible and make the measured trade-off (speed against context) a one-cli
 
 ## Non-goals (this version)
 
-- Chat of any kind, and starting other programs (opencode, a browser).
+- Chat of any kind. Searching Hugging Face inside the window. The terminal version of opencode.
 - Several models at once, remote access, multi-GPU.
 - An installer, auto-update of ember itself, code signing.
 
@@ -87,8 +87,9 @@ fit" file and why profiles show spare memory.
 ## What the owner sees
 
 Scope set by the owner on 2026-12-24: **the window downloads models and starts them. Nothing else.** He
-uses the running model from opencode or any other client himself. So there is no chat, no button that
-opens other programs, and measuring, engine updates and settings are kept out of the way.
+uses the running model from opencode or any other client himself. So there is no chat, and measuring,
+engine updates and settings are kept out of the way. Two things leave the window on purpose: a button
+that opens the opencode desktop app, and links that open Hugging Face listings in the browser.
 
 One window, about 900 x 620, dark or light following Windows. Two pages, Models and Download, and a
 memory strip that is always visible at the bottom. Example with the measured `IQ3_S` figures and 0.9 GB
@@ -127,7 +128,7 @@ The running model's row:
 ```
 | Muse-Glimmer 1.5 30B · IQ3_S     RUNNING · 40.3 tok/s · up 12 min      |
 |   context 3,120 of 65,536 used   http://127.0.0.1:9931/v1  [copy]      |
-|   [   Stop   ]     [ Set up opencode ]                                 |
+|   [   Stop   ]     [ Open opencode ]                                   |
 ```
 
 ### Models
@@ -149,8 +150,10 @@ The running model's row:
 - Start shows the load in steps (engine, model, ready). Stop is always one click and reports the memory
   given back. Only one model runs at a time: Start on another row offers "Stop X and start Y".
 - The running row shows speed of the last answer, context used, the local address with a copy button,
-  and **Set up opencode**: it writes the asking agent into opencode's config and says what it did. It
-  does not start opencode.
+  and **Open opencode**: it writes the asking agent into opencode's config, then opens the opencode
+  desktop app (the window, never the terminal version), through the link scheme its Windows setup
+  registers (`opencode://`). If the desktop app is not installed, the button says so and links to its
+  download page.
 - If the engine dies, the row says so with the last log lines and offers "Start again" and, when the
   drafter was on, "Start without the drafter".
 - "Add a file from disk" opens the Windows file dialog; dropping a `.gguf` on the window does the same.
@@ -159,15 +162,38 @@ The running model's row:
 
 ### Download
 
-- A search box, an "Uncensored only" switch, sort by trending or downloads. Results show repository,
-  downloads, last update, and whether it takes images.
-- Opening a repository lists its files with a fit bar per file, labelled as an estimate, and marks one
-  "Best fit for your card": the largest file expected to fit together with its drafter and the safety
-  margin, else the largest that fits alone. "Your card" means the card minus what other programs
-  typically hold: the median ember has seen at its own starts, or 2 GB before there is any history.
+The owner browses on Hugging Face itself and brings the model back by pasting it.
+
+```
+| Find a model on Hugging Face (opens your browser):                     |
+| [ Trending ] [ Trending uncensored ] [ Trending abliterated ]          |
+| [ Most downloaded uncensored ] [ Newest ]                              |
+|------------------------------------------------------------------------|
+| Paste a model:  [ https://huggingface.co/AtomicChat/Muse-Glimmer-1.5…] |
+|------------------------------------------------------------------------|
+| AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF        images · drafter|
+|   ( ) Q4_K_M   17.9 GB   too big           [################....]      |
+|   ( ) IQ4_XS   15.2 GB   tight             [###############.]          |
+|   ( ) Q3_K_M   13.7 GB   fits              [#############...]          |
+|   (*) IQ3_S    12.5 GB   fits with drafter [############....] BEST FIT |
+|   [x] image projector 3.9 GB     [x] drafter 1.6 GB                    |
+|   [   Download   ]                                                     |
+```
+
+- **Links to Hugging Face.** Buttons that open the browser on Hugging Face's own listing, already
+  filtered to GGUF files: Trending, Trending uncensored, Trending abliterated, Most downloaded
+  uncensored, Newest. ember does not show search results itself.
+- **Paste a model.** One box that takes a Hugging Face link (to the model, its file list or one file) or
+  a plain `owner/name`. ember then lists that model's versions with size and a fit bar, labelled as an
+  estimate, and marks one "Best fit for your card": the largest version expected to fit together with
+  its drafter and the safety margin, else the largest that fits alone. "Your card" means the card minus
+  what other programs typically hold: the median ember has seen at its own starts, or 2 GB before there
+  is any history. A link to a single file preselects that version.
+- When the Download page is opened and the clipboard holds a Hugging Face model link, the box offers it.
+- Projector and drafter are ticked by default when the model has them.
 - Download shows speed and time left in a strip that stays visible on both pages; it can be cancelled and
-  resumes where it stopped. Projector and drafter are ticked by default when the repository has them.
-- When it finishes the model is in Models, ready to Start.
+  resumes where it stopped. When it finishes the model is in Models, ready to Start.
+- A model that is not GGUF, is gated, or does not exist gets a plain message saying which.
 
 ### The memory strip
 
@@ -241,7 +267,7 @@ The running model's row:
   tray icon. It exercises everything that cannot be tested from Linux (window, file dialog, drop, tray,
   hidden helper programs, CPU drawing). The owner runs it and says what he sees before the rest is built.
 - Then: (2) measuring inside Start, the two choices and the locked gain; (3) Download; (4) engine
-  update button, gear dialog, Set up opencode. Screenshots rendered on Linux go to the owner with each exe.
+  update button, gear dialog, Open opencode. Screenshots rendered on Linux go to the owner with each exe.
 
 ## Reviewed
 
@@ -258,12 +284,17 @@ scope to download and start, which removed the sidebar, the separate Run, Engine
 ## Decisions the owner made
 
 - Framework: Rune (his proposal).
-- Scope: download and start only. No chat, in the window or planned. opencode is his to run; ember only
-  writes the setup on request.
+- Scope: download and start only. No chat, in the window or planned.
+- opencode: an "Open opencode" button that opens the desktop app, not the terminal version.
+- Finding models: links out to Hugging Face listings (trending, trending uncensored and so on) and a
+  paste box that lists a model's versions to choose from. No search inside ember.
 
 ## What cannot be checked from here
 
 - The window on real Windows 11 (the tray icon, the file dialog, drag and drop, the no-console start).
   Wine can show that it starts, not that it looks right. The first delivery exists to check this.
 - The list of programs holding GPU memory, which needs Windows' per-process GPU counters.
+- "Open opencode": that the desktop app's `opencode://` link opens it, and that the desktop app shows the
+  agent ember writes (opencode's docs say the config applies to the desktop app too; not run here). What
+  the link accepts beyond opening the app has to be read from opencode's source when this is built.
 - The overflow banner, which depends on a Windows performance counter that has never run on real Windows.
