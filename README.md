@@ -18,6 +18,45 @@ Windows, there is no background service, and no GPU memory is held while the mod
 Needs an NVIDIA driver (it brings `nvidia-smi`, which ember uses to read GPU memory). Nothing else to install:
 the engine and its CUDA libraries are downloaded by ember into its own folder.
 
+## The window (preview)
+
+Double-click `ember.exe` and a window opens. This is preview `0.2.0-alpha.1`: it was built and tested on Linux
+and has not yet run on a real Windows PC. Every command further down still works from a terminal.
+
+![ember ready to start a model](docs/img/window-ready.png)
+![ember with a model running](docs/img/window-running.png)
+![choosing a version to download](docs/img/window-versions.png)
+
+What the window does:
+
+- **Start and Stop.** Pick a model at the top and press Start. While it runs you see the speed of the last answer,
+  how full the context is, and the address to give to opencode or any other program, with a copy button.
+- **GPU memory, always visible.** The band at the bottom shows what other programs hold, what the model takes and
+  what stays free. Before Start, a striped block shows what the model will take.
+- **Add a model.** Copy a Hugging Face link (or type `owner/name`) and press "Add a model": ember lists the
+  versions, marks the best fit for your card, hides the ones that are too big, and downloads the one you choose.
+  A download can be cancelled and resumed. The same screen has buttons that open Hugging Face on trending,
+  uncensored and abliterated GGUF models, and "Add a file from disk" for a file you already have.
+  Dropping a `.gguf` file on the window adds it too.
+- **Closing.** Closing the window while a model runs asks whether to stop it or keep it running with an icon near
+  the clock.
+
+Not in the window yet: measuring the fastest settings (`ember tune` in a terminal does it), updating the engine,
+and an "Open opencode" button.
+
+What to check on Windows, since it has not been run there:
+
+1. Double-click: a window opens and no black console window appears or flashes, also while a model starts.
+2. The window looks like the pictures above.
+3. "Add a model", then "Add a file from disk", opens the normal Windows file window, and the chosen model appears.
+4. Dragging a `.gguf` file onto the window adds it too.
+5. Start: the speed appears and the band at the bottom fills. In Task Manager, Performance, GPU: "Dedicated GPU
+   memory" is close to what the band shows and "Shared GPU memory" stays near zero.
+6. Stop: the memory comes back within a few seconds.
+7. Closing while a model runs asks the question. "Keep it running" leaves an icon near the clock with Show and Stop.
+8. A second double-click brings the same window forward instead of opening another.
+9. After quitting, Task Manager shows no `ember.exe` and no `llama-server.exe`.
+
 ## First use, with a model file you already have
 
 ```
