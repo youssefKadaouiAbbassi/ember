@@ -185,6 +185,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         server::stop_all().ok();
         return Err(e);
     }
+    server::reap(child);
     let seconds = began.elapsed().as_secs_f64();
 
     let gpu_after = gpu::query(cfg.gpu_index);

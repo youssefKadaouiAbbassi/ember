@@ -231,7 +231,15 @@ pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration, c
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
+/// Collects the engine's exit status whenever it ends. While the window is open the engine is its
+/// child, and on Linux a dead child nobody waits for still counts as a process: Stop would wait
+/// for it until it gives up.
+pub fn reap(mut child: Child) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        child.wait().ok();
+    })
+}
+
 /// What the running engine says about its one conversation slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Live {
@@ -244,8 +252,6 @@ pub struct Live {
     /// An answer is being written.
     pub busy: bool,
 }
-
-#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
 /// Reads slot 0 of the engine's `/slots` answer.
 pub fn parse_slots(v: &Value) -> Option<Live> {
     let slot = v.as_array()?.first()?;
@@ -260,15 +266,11 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
         busy: slot["is_processing"].as_bool().unwrap_or(false),
     })
 }
-
-#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
 /// Ask the running engine. `None` when it does not answer in 2 s or says something else.
 pub fn live(port: u16) -> Option<Live> {
     let mut resp = crate::http::agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;
     parse_slots(&resp.body_mut().read_json::<Value>().ok()?)
 }
-
-#[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
 /// Turns successive `Live` samples into tokens per second.
 #[derive(Default)]
 pub struct SpeedMeter {
@@ -279,7 +281,6 @@ pub struct SpeedMeter {
 
 impl SpeedMeter {
     /// The speed of the current answer, or of the last one while the engine is idle.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first read by the window (gui::core)"))]
     pub fn feed(&mut self, at: Instant, live: &Live) -> Option<f64> {
         if !live.busy {
             self.last = None;
@@ -418,6 +419,18 @@ mod tests {
 
     fn args(caps: &Caps, s: &Settings) -> String {
         build_args(caps, &model(), s, 9931, "m", 512).unwrap().join(" ")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_reaped_child_leaves_the_process_list_once_it_is_killed() {
+        let child = crate::proc::command("sleep").arg("60").spawn().unwrap();
+        let pid = Pid::from_u32(child.id());
+        let listed = || system_with(Some(&[pid])).unwrap().process(pid).is_some();
+        let waiting = reap(child);
+        system_with(Some(&[pid])).unwrap().process(pid).unwrap().kill();
+        waiting.join().unwrap();
+        assert!(!listed());
     }
 
     #[test]
