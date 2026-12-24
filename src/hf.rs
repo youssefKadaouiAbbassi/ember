@@ -230,12 +230,8 @@ fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn F
 }
 
 fn fetch_with_meter(repo: &str, f: &RepoFile, dir: &Path) -> Result<PathBuf> {
-    let dest = dest_of(f, dir);
-    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
-        note!("  {} is already here", dest.display());
-        return Ok(dest);
-    }
-    let meter = std::cell::RefCell::new(http::Meter::new(dest.file_name().unwrap_or_default().to_string_lossy()));
+    let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+    let meter = std::cell::RefCell::new(http::Meter::new(name));
     fetch(repo, f, dir, &Cancel::default(), &|done, total| meter.borrow_mut().tick(done, total))
 }
 

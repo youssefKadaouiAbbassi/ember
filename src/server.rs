@@ -75,6 +75,14 @@ pub fn grow_context(args: &mut Vec<String>, caps: &Caps, model: &gguf::Meta) -> 
     true
 }
 
+/// A drafter guesses new text; repeats of what is already in the chat, as when code is edited, are
+/// guessed better, and for free, by looking them up. An engine that can does both. Muse `IQ3_S` on an
+/// RTX 4060 Ti: 350 tok/s instead of 185 on a file printed again with a change, 50 on new text.
+fn with_repeats(caps: &Caps, drafter: &str) -> String {
+    let both = caps.has("ngram-mod") && caps.contains("comma-separated list of types of speculative");
+    if both { format!("{drafter},ngram-mod") } else { drafter.into() }
+}
+
 pub fn build_args(
     caps: &Caps,
     model: &ModelEntry,
@@ -137,17 +145,17 @@ pub fn build_args(
             let file = draft.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             let head = [("eagle3", "draft-eagle3"), ("mtp-", "draft-mtp")];
             if let Some((_, ty)) = head.iter().find(|(part, ty)| file.contains(part) && caps.has(ty)) {
-                push(&["--spec-type", ty]);
+                push(&["--spec-type", &with_repeats(caps, ty)]);
             } else if file.contains("dflash") || file.contains("dspark") {
                 // `draft-dflash` runs every DFlash-family draft with the driver its head needs
                 let ty = ["draft-dflash", "draft-dflash2"].into_iter().find(|t| caps.has(t));
                 let ty = ty.ok_or_else(|| anyhow!("this engine cannot run DFlash draft models; update it"))?;
-                push(&["--spec-type", ty]);
+                push(&["--spec-type", &with_repeats(caps, ty)]);
                 if caps.has("--spec-draft-n-max") {
                     push(&["--spec-draft-n-max", "15"]);
                 }
             } else if caps.has("draft-simple") {
-                push(&["--spec-type", "draft-simple"]);
+                push(&["--spec-type", &with_repeats(caps, "draft-simple")]);
             }
             if s.spec == Spec::DraftCpu {
                 push(&[if caps.has("--spec-draft-ngl") { "--spec-draft-ngl" } else { "-ngld" }, "0"]);
@@ -468,6 +476,13 @@ mod tests {
         system_with(Some(&[pid])).unwrap().process(pid).unwrap().kill();
         waiting.join().unwrap();
         assert!(!listed());
+    }
+
+    #[test]
+    fn a_drafter_and_repeats_work_together_where_the_engine_can() {
+        let s = Settings { ctx: 32768, kv: "f16".into(), spec: Spec::Draft, vision: Vision::Off };
+        let caps = Caps::from_help(format!("{HELP}  comma-separated list of types of speculative decoding to use\n"));
+        assert!(args(&caps, &s).contains("--spec-type draft-dflash,ngram-mod "));
     }
 
     #[test]

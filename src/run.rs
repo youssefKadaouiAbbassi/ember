@@ -1,6 +1,7 @@
 //! Starting and stopping a model. Nothing here prints: progress goes out as events, so the
 //! command line and the window can each show it their own way.
 
+use crate::engine::Caps;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
 use crate::paths::{self, Config, ModelEntry, State};
@@ -118,6 +119,21 @@ pub fn pick_settings(
 }
 
 impl StartRequest {
+    /// Without a drafter, repeats are still guessed, unless something else was asked for: that costs
+    /// no memory and does not slow new text down, and edited code comes many times faster.
+    /// `drafter` is false when the one ember picked turned out not to fit.
+    fn guessing(&self, picked: Spec, drafter: bool, caps: &Caps) -> Spec {
+        if self.spec.is_some() {
+            return picked;
+        }
+        match picked {
+            Spec::Draft if drafter => Spec::Draft,
+            Spec::None | Spec::Draft if caps.has("ngram-mod") => Spec::Ngram,
+            Spec::Draft => Spec::None,
+            other => other,
+        }
+    }
+
     /// What was asked for, over what ember picked.
     fn change(&self, settings: &mut Settings, m: &ModelEntry) {
         if let Some(v) = self.ctx.or(m.ctx) {
@@ -172,10 +188,8 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let log = paths::logs_dir().join("server.log");
     let meta = gguf::read(&m.path)?;
     let load = |attempt: &Attempt| -> Result<Started> {
-        let mut settings = Settings { ctx: attempt.ctx, ..settings.clone() };
-        if !attempt.drafter {
-            settings.spec = Spec::None;
-        }
+        let spec = req.guessing(settings.spec, attempt.drafter, &caps);
+        let mut settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
         let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib)?;
         let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
         args.extend(req.extra.iter().cloned());
@@ -223,8 +237,10 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     // nobody chose a context and none was measured: it is as large as the card has room for now
     let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
-    let drafter = settings.spec == Spec::Draft && req.spec.is_none();
-    let mut attempt = Attempt { drafter, ..Attempt::first(settings.ctx, auto, cfg.safety_mib) };
+    let mut attempt = Attempt {
+        drafter: settings.spec == Spec::Draft && req.spec.is_none(),
+        ..Attempt::first(settings.ctx, auto, cfg.safety_mib)
+    };
     let model_mib = size_mib(&m.path);
     let started = loop {
         let started = load(&attempt)?;
@@ -444,6 +460,29 @@ mod tests {
         assert_eq!(first.next(16384, 0, 400, 512), None);
         // a context the user chose is left alone
         assert_eq!(Attempt::first(65536, false, 512).next(65536, 3000, 900, 512), None);
+    }
+
+    #[test]
+    fn repeats_are_guessed_unless_something_else_was_asked_for() {
+        let caps = Caps::from_help("--spec-type none,draft-dflash,ngram-mod");
+        let req = |spec| StartRequest {
+            model: None,
+            ctx: None,
+            kv: None,
+            spec,
+            vision: None,
+            port: None,
+            extra: Vec::new(),
+            without_draft: false,
+        };
+        let pick = |spec, drafter| req(None).guessing(spec, drafter, &caps);
+        assert_eq!([pick(Spec::None, false), pick(Spec::Draft, true)], [Spec::Ngram, Spec::Draft]);
+        assert_eq!(pick(Spec::Draft, false), Spec::Ngram, "its drafter did not fit");
+        assert_eq!(pick(Spec::DraftCpu, false), Spec::DraftCpu, "measured as the best");
+        assert_eq!(req(None).guessing(Spec::None, false, &Caps::default()), Spec::None);
+        for asked in [Spec::None, Spec::Draft] {
+            assert_eq!(req(Some(asked)).guessing(asked, false, &caps), asked);
+        }
     }
 
     #[test]

@@ -1,48 +1,45 @@
 # ember
 
-Start and stop local LLMs on one NVIDIA card, at the best speed the card allows.
+Run local AI models on your own GPU, at the best speed it allows. For Windows, Mac and Linux.
 
-ember is a single program. It downloads a current
-[llama.cpp](https://github.com/ggml-org/llama.cpp) build, starts its `llama-server` for one model when you ask,
-measures which settings are fastest on your GPU, and stops it completely when you are done. Nothing starts with
-Windows, there is no background service, and no GPU memory is held while the model is off.
+![ember with a model running](docs/img/window-running.png)
+
+ember is a small window: pick a model from Hugging Face, press Start, use it in opencode or any other program, press
+Stop. It downloads a current [llama.cpp](https://github.com/ggml-org/llama.cpp) build that fits your graphics card and
+runs it. Nothing starts with your computer, there is no background service, and no GPU memory is held while the model
+is off.
 
 ## Get it
 
-1. Download `ember.exe` (Windows x64) from the [latest release](../../releases/latest).
-2. Put it anywhere, for example `C:\Tools\ember\ember.exe`, and open a terminal in that folder
-   (or add the folder to `PATH`).
-3. The first run may show the Windows SmartScreen notice because the file is not signed:
-   "More info", then "Run anyway".
+Take the file for your computer from the [releases](https://github.com/youssefKadaouiAbbassi/ember/releases):
 
-Needs an NVIDIA driver (it brings `nvidia-smi`, which ember uses to read GPU memory). Nothing else to install:
-the engine and its CUDA libraries are downloaded by ember into its own folder.
+| Computer | File | Install |
+| --- | --- | --- |
+| Windows 11 x64 | `ember-setup.exe` | Double-click, press Install. No administrator needed. |
+| Mac with an Apple chip, macOS 13 or newer | `ember-macos.dmg` | Open it and drag ember to Applications. |
+| Linux x64 | `ember-linux.AppImage` | Make it executable (Properties, Permissions), then double-click. |
 
-## The window (preview)
+ember is not signed by a company, so the first time your computer asks if you trust it:
 
-Download `ember-setup.exe` from the [releases](https://github.com/youssefKadaouiAbbassi/ember/releases) and
-double-click it, then press Install. It installs ember for your user (no administrator), adds it to the Start menu and
-opens it. It is not signed, so Windows may warn first: "More info", then "Run anyway". Remove it in Settings, Installed
-apps: that stops the model and asks whether to delete the downloaded models too. `ember.exe` alone also works, without
-installing.
+- **Windows:** "More info", then "Run anyway".
+- **Mac:** open ember once, then System Settings, Privacy & Security, "Open Anyway".
 
-When the installed ember opens, it asks GitHub whether there is a newer version and shows an "Update to ..." button if
+It works with NVIDIA, AMD and Intel graphics and on Apple chips. The first Start downloads the engine for yours: about
+660 MB for NVIDIA, 30 MB for the others. Only the graphics driver has to be there already. Intel Macs are not
+supported: llama.cpp publishes no build for them.
+
+**Updates.** When ember opens it asks GitHub whether there is a newer version and shows an "Update to ..." button if
 so. It installs only when you press it (or run `ember update`), checks the download first, and keeps models and
 settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
-The "..." button beside a model has its options: images, drafter, and how much context it starts with. "Auto" takes as much as
-the GPU has room for at that moment, from 16K to 128K, and leaves 1 GB free. If a start still
-overflows into system RAM, it starts once more with half the context.
+**Remove it.** Windows: Settings, Installed apps; that stops the model and asks whether to delete the downloaded models
+too. Mac and Linux: press Stop, delete the app, and delete the folder under [Files and settings](#files-and-settings).
 
-llama.cpp is not inside the setup: the first Start downloads the build for NVIDIA cards (about 660 MB, once).
-Nothing else needs installing except the NVIDIA driver.
+This is preview `0.2.0-alpha.10`. Every command further down works from a terminal.
 
-This is preview `0.2.0-alpha.9`. It is built and tested on Linux; on a
-real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
-still works from a terminal.
+## The window
 
 ![ember ready to start a model](docs/img/window-ready.png)
-![ember with a model running](docs/img/window-running.png)
 ![choosing a version to download](docs/img/window-versions.png)
 
 What the window does:
@@ -57,24 +54,14 @@ What the window does:
   A download can be cancelled and resumed. The same screen has buttons that open Hugging Face on trending,
   uncensored and abliterated GGUF models, and "Add a file from disk" for a file you already have.
   Dropping a `.gguf` file on the window adds it too.
+- **Options.** The "..." button beside a model has images, drafter, and how much context it starts with. "Auto" takes
+  as much as the GPU has room for at that moment, from 16K to 128K, and leaves 1 GB free. If a start still overflows
+  into system RAM, it starts once more with half the context; if the model does not fit beside its drafter, without it.
 - **Closing.** Closing the window while a model runs asks whether to stop it or keep it running with an icon near
   the clock.
 
 Not in the window yet: measuring the fastest settings (`ember tune` in a terminal does it), updating the engine,
 and an "Open opencode" button.
-
-What to check on Windows, since most of it has not been seen there yet:
-
-1. Double-click: a window opens and no black console window appears or flashes, also while a model starts.
-2. The window looks like the pictures above.
-3. "Add a model", then "Add a file from disk", opens the normal Windows file window, and the chosen model appears.
-4. Dragging a `.gguf` file onto the window adds it too.
-5. Start: the speed appears and the band at the bottom fills. In Task Manager, Performance, GPU: "Dedicated GPU
-   memory" is close to what the band shows and "Shared GPU memory" stays near zero.
-6. Stop: the memory comes back within a few seconds.
-7. Closing while a model runs asks the question. "Keep it running" leaves an icon near the clock with Show and Stop.
-8. A second double-click brings the same window forward instead of opening another.
-9. After quitting, Task Manager shows no `ember.exe` and no `llama-server.exe`.
 
 ## First use, with a model file you already have
 
@@ -99,7 +86,7 @@ ember stop
 | Command | What it does |
 | --- | --- |
 | `ember start [model]` | Start a model. Options: `--ctx N`, `--kv f16\|q8_0`, `--spec none\|ngram\|draft\|draft-cpu`, `--vision off\|cpu\|gpu`, `--port N`, and `-- <llama-server args>` |
-| `ember stop` | Stop the model and free its memory (also cleans up engines left behind by a crash) |
+| `ember stop` | Stop the model and free its memory (also engines ember downloaded that a crash left behind) |
 | `ember status` | Is a model running, GPU memory in use, active engine, where ember keeps its files |
 | `ember tune [model]` | Measure settings on this GPU and keep the best. Options: `--min-ctx`, `--max-ctx`, `--kv a,b`, `--vision`, `--no-draft`, `--quick` |
 | `ember bench` | Measure the running model's speed |
@@ -161,6 +148,7 @@ ember engine install                 newest llama.cpp build (they appear several
 ember engine install --tag b13681    one exact build
 ember engine install --stable        the build behind the last versioned release
 ember engine install --cuda 12.4     a build for older NVIDIA drivers
+ember engine install --backend cpu   cuda, vulkan, metal or cpu instead of the one ember picks
 ember engine use <name>              switch back to a build you already have
 ember engine add <folder>            use a build you compiled or downloaded yourself
 ```
@@ -280,8 +268,8 @@ Not tested, because it needs the Windows PC and its GPU:
 
 ## Files and settings
 
-Everything lives in one folder: `%LOCALAPPDATA%\ember` on Windows, `~/.local/share/ember` on Linux
-(`EMBER_HOME` overrides it). Deleting that folder removes ember's engines, downloads and settings; model files
+Everything lives in one folder: `%LOCALAPPDATA%\ember` on Windows, `~/Library/Application Support/ember`
+on a Mac, `~/.local/share/ember` on Linux (`EMBER_HOME` overrides it). Deleting that folder removes ember's engines, downloads and settings; model files
 you registered from elsewhere are not touched.
 
 `config.json` in that folder:
@@ -298,9 +286,13 @@ you registered from elsewhere are not touched.
 
 ```
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test && cargo deny check
-cargo build --release                                              # Linux
-cargo xwin build --release --target x86_64-pc-windows-msvc         # Windows exe, built on Linux
+cargo build --release                 # the program
+scripts/bundle.sh                     # the package people download, into dist/
 ```
+
+GitHub does the same on a Mac, a Windows and a Linux machine for every pull request, and uses the result: it fetches the
+engine and a small model, starts it, asks it something and stops it (`scripts/smoke.sh`). A tag `v*` publishes the
+three packages with `docs/release-notes.md` as the text.
 
 ## Licence
 

@@ -4,7 +4,10 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Released: pre-release `v0.2.0-alpha.9` from `main`, with `ember.exe` and `ember-setup.exe` (`scripts/setup.sh`). The window is the "Launcher": one model in a
+Releasing: bump `Cargo.toml` and the README, rewrite `docs/release-notes.md`, merge, push a tag `v*`. GitHub
+(`.github/workflows/build.yml`) builds, uses and publishes `ember-setup.exe`, `ember-macos.dmg` and
+`ember-linux.AppImage` (`scripts/bundle.sh`, `scripts/smoke.sh`). Pushing a change to `.github/workflows` needs SSH:
+the `gh` token has no `workflow` scope. The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.
@@ -44,13 +47,19 @@ system RAM on purpose (`CUDA_Host`, 84 MiB at 16K, 196 at 128K), which Windows c
 leaves them out. Auto keeps 1 GB free and starts once more when layers or memory did not fit (`run::Attempt`). How much of
 the owner's warning was real is not known: `ember status` shows the raw figure.
 
-Open for the owner: signing. SignPath Foundation is free for open source, but the owner must apply.
+alpha.10: Mac (Apple chips) and Linux, and any graphics card: `gpu::backend` picks CUDA, Vulkan or Metal; without
+nvidia-smi the card is read with the engine's `--list-devices` (so the engine is fetched before versions are shown), on
+a Mac from the system's memory. Updates replace the `.app` or the AppImage in place (`install::elsewhere`). Two reviews
+of all the code: 28 findings, all dealt with.
+`ngram-mod` is on by default, with a drafter too (`server::with_repeats`, `StartRequest::guessing`): editing a file went
+from 185 to 350 tok/s with the drafter and 20 to 209 without, new text is unchanged.
+
+Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
 builds; a real run on Linux (start in 13 s, 39 tok/s, stop frees the GPU in 1 s, nothing left running); under Wine
 `ember.exe --version` and `status`. Not done: start and stop seen on real Windows, a second reader's review of the branch.
 
-Open: the owner tries the exe on Windows with the nine checks in the README section "The window (preview)".
 Next after that: measuring inside Start, engine update button, settings dialog, "Open opencode" button.
 Known: `src/proc.rs` has one `allow(unused_mut)` for non-Windows builds. With a 65,536 context on a card with
 1.1 GB taken, one of 53 layers runs on the CPU and the window says so.
