@@ -2,7 +2,7 @@
 
 use super::core::{Core, ModelInfo, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
-use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Page, Phase, Run};
+use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Page, Phase, Run, Update};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
@@ -10,6 +10,7 @@ use crate::memory::{MemoryReport, Part};
 use crate::paths::State;
 use crate::run::{Started, Stopped};
 use crate::server::{Live, Settings, Spec, Vision};
+use crate::update::Release;
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -540,6 +541,14 @@ impl FakeCore {
 }
 
 impl Core for FakeCore {
+    fn newer(&self) -> Result<Option<Release>> {
+        Ok(Some(Release::sample("9.0.0")))
+    }
+    fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {
+        self.call(format!("update {}", to.version));
+        on(Event::Progress { done: 1, total: 1 });
+        Err(anyhow!("the disk is full"))
+    }
     fn snapshot(&self) -> Result<Snapshot> {
         self.call("snapshot");
         Ok(snapshot(None))
@@ -771,6 +780,80 @@ fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
 
 fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
     rt.elements().iter().any(|e| e.key.as_deref() == Some(key) && e.disabled)
+}
+
+#[test]
+fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
+    let (s, jobs, now) = app();
+    let mut rt = window(s);
+    assert!(rt.find("update").is_none());
+    rt.state.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(jobs.is_empty());
+    rt.click("update");
+    rt.state.press_update();
+    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.0"));
+    rt.state.apply(Msg::Updating(Event::Progress { done: 43, total: 100 }), now);
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert_shows(&rt, "Updating, 43%");
+    assert_eq!(rt.state.apply(Msg::UpdateStarted(Ok(())), now), Next::Quit);
+}
+
+#[test]
+fn a_failed_update_says_why_and_can_be_tried_again() {
+    let (mut s, _, now) = app();
+    let core = FakeCore::default();
+    let sent = Mutex::new(Vec::new());
+    run_job(&core, Job::LookForUpdate, &|m| sent.lock().unwrap().push(m));
+    for msg in sent.lock().unwrap().drain(..) {
+        s.apply(msg, now);
+    }
+    s.press_update();
+    run_job(&core, Job::Update(Release::sample("9.0.0")), &|m| sent.lock().unwrap().push(m));
+    for msg in sent.into_inner().unwrap() {
+        assert_eq!(s.apply(msg, now), Next::Nothing);
+    }
+    assert_eq!(s.notice.as_deref(), Some("the disk is full"));
+    assert_eq!(s.update, Update::Ready(Release::sample("9.0.0")));
+}
+
+#[test]
+fn an_update_waits_for_a_download_to_end() {
+    let (mut s, jobs, now) = listed(REPO);
+    s.press_download();
+    jobs.take();
+    s.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    s.press_update();
+    assert!(jobs.is_empty() && !s.can_update());
+}
+
+#[test]
+fn the_setup_window_installs_once_and_shows_a_failure() {
+    use super::setup::{Phase, SCENES, Setup};
+    let mut rt = Runtime::new(
+        Setup::new(),
+        |s: &Setup, cx: &mut rune::Cx<Setup>| view::setup::root(s, &view::look::kit(cx.system_dark())),
+        (440.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.click("desktop");
+    assert!(rt.state.desktop && rt.find("install").is_some());
+    assert!(rt.state.begin() && !rt.state.begin());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("install").is_none(), "nothing to press while it installs");
+    for (name, set) in SCENES {
+        rt.state = Setup::new();
+        set(&mut rt.state);
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        let shown = rt.find("install").is_some();
+        assert_eq!(shown, rt.state.phase != Phase::Installing, "{name}");
+    }
+    assert!(rt.find("failed").is_some());
 }
 
 #[test]
@@ -1099,7 +1182,7 @@ fn file(path: &str, mib: u64) -> RepoFile {
 
 /// Three versions for a 16 GB card: too big, fitting alone, fitting with the drafter.
 fn offered() -> Vec<Version> {
-    [("Q8_0", 24 * 1024), ("Q4_K_M", 13_824), ("IQ3_S", 11 * 1024)]
+    [("Q8_0", 24 * 1024), ("Q4_K_M", 12_800), ("IQ3_S", 11 * 1024)]
         .map(|(label, mib)| Version {
             label: label.into(),
             files: vec![file(&format!("Muse-{label}.gguf"), mib)],
@@ -1416,6 +1499,21 @@ fn a_version_that_only_fits_alone_is_chosen_without_its_drafter() {
     rt.frame(3.0 / 60.0);
     let Listing::Ready(offer) = &rt.state.listing else { panic!("versions are listed") };
     assert!(offer.drafter, "back on where it fits");
+}
+
+/// The owner's PC, later the same day: a little less room, and `Q2_K` was called the best fit.
+#[test]
+fn the_best_fit_is_not_a_much_smaller_version_for_the_sake_of_the_drafter() {
+    let mut s = versions_beside_busy_programs();
+    let mut offered = match &s.listing {
+        Listing::Ready(offer) => offer.versions.clone(),
+        other => panic!("no versions: {other:?}"),
+    };
+    offered[4].files[0].size = 10_240 << 20;
+    s.gpu.as_mut().unwrap().used_mib = 2830;
+    let best = s.best_of(&offered).unwrap();
+    assert_eq!((offered[best].label.as_str(), s.takes_drafter(&offered[best])), ("IQ3_S", false));
+    assert!(s.takes_drafter(&offered[4]), "a smaller one has room for it");
 }
 
 #[test]

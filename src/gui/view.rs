@@ -7,12 +7,13 @@ mod add;
 mod dialogs;
 mod group;
 mod home;
-mod look;
+pub mod look;
 mod memory;
 mod picker;
+pub mod setup;
 mod transfer;
 
-use super::state::{AppState, Listing, Over, Page, Phase, Transfer};
+use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update};
 use crate::hf;
 use group::button;
 use rune::{Cx, El, FileDialogOptions, TextStyle, Transition, Tx, col, el, icon, row, text};
@@ -56,7 +57,8 @@ fn title_bar(s: &AppState, k: &Kit) -> El {
         Page::Home => {
             let engine = s.engine.as_ref().map_or_else(|| "Engine not fetched yet".into(), |e| format!("Engine {e}"));
             let add = button("Add a model", ButtonVariant::Neutral).on_press(open_add).build(k).key("page:add");
-            (pill(engine, k).key("engine"), Some(add))
+            let left = row().gap(8.0).center_y().child(pill(engine, k).key("engine")).children(update(s, k));
+            (left, Some(add))
         }
         Page::Add => {
             let back = button("Back", ButtonVariant::Neutral)
@@ -76,6 +78,21 @@ fn title_bar(s: &AppState, k: &Kit) -> El {
         .child(row().grow(1.0).child(left))
         .child(name)
         .child(row().grow(1.0).justify_end().children(right))
+}
+
+/// A newer ember: a button, then how far its download is.
+fn update(s: &AppState, k: &Kit) -> Option<El> {
+    match &s.update {
+        Update::None => None,
+        Update::Ready(newer) => Some(
+            button(&format!("Update to {}", newer.version), ButtonVariant::Submit)
+                .disabled(!s.can_update())
+                .on_press(AppState::press_update)
+                .build(k)
+                .key("update"),
+        ),
+        Update::Fetching { percent, .. } => Some(pill(format!("Updating, {percent}%"), k).key("updating")),
+    }
 }
 
 fn pill(words: String, k: &Kit) -> El {

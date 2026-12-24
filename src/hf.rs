@@ -503,14 +503,18 @@ pub fn fit(version: &Version, free_mib: u64, safety_mib: u64) -> Fit {
     }
 }
 
-/// The largest version that fits together with its drafter, else the largest that fits alone.
+/// The largest version that fits safely. A smaller one that has room for its drafter, and so
+/// answers faster, is better only while it is at most an eighth smaller: speed is not worth more
+/// quality than that.
 pub fn best_fit(versions: &[Version], free_mib: u64, safety_mib: u64) -> Option<usize> {
-    let largest = |wanted: Fit| {
+    let largest = |wanted: &[Fit]| {
         (0..versions.len())
-            .filter(|&i| fit(&versions[i], free_mib, safety_mib) == wanted)
+            .filter(|&i| wanted.contains(&fit(&versions[i], free_mib, safety_mib)))
             .max_by_key(|&i| versions[i].size())
     };
-    largest(Fit::WithDrafter).or_else(|| largest(Fit::Fits))
+    let safe = largest(&[Fit::WithDrafter, Fit::Fits])?;
+    let close = |i: &usize| versions[*i].size() >= versions[safe].size() / 8 * 7;
+    largest(&[Fit::WithDrafter]).filter(close).or(Some(safe))
 }
 
 /// What Hugging Face says about a model that ember cannot download.
@@ -729,8 +733,10 @@ mod tests {
         );
         let best = |free| best_fit(&all, free, 512).map(|i| all[i].label.as_str());
         assert_eq!(best(free), Some("IQ3_S"));
-        // less room: a smaller one with its drafter; then the largest alone; then nothing
-        assert_eq!(best(16380 - 2048), Some("IQ3_XXS"));
+        // less room: the largest alone, not a much smaller one with its drafter; then nothing
+        assert_eq!(best(16380 - 2048), Some("Q3_K_M"));
+        assert_eq!(best(16380 - 2600), Some("IQ3_XXS"));
+        assert_eq!(best(16380 - 2830), Some("IQ3_S"));
         assert_eq!(best(11700), Some("IQ3_XXS"));
         assert_eq!(best(6000), None);
         // no drafter in the repository: the largest that fits alone

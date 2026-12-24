@@ -9,6 +9,7 @@ use crate::memory::{self, Part, Segment};
 use crate::paths::State;
 use crate::run::{Started, Stopped};
 use crate::server::{Live, SpeedMeter};
+use crate::update::Release;
 use rune::TextEdit;
 use rune_kit::CopyButtonState;
 use rune_kit::headless::SelectState;
@@ -223,22 +224,42 @@ pub enum Job {
         cancel: Cancel,
     },
     Stop,
+    LookForUpdate,
+    Update(Release),
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Newer(Release),
+    Updating(Event),
+    /// The setup of the newer ember runs, or why it does not.
+    UpdateStarted(Result<(), String>),
     Snapshot(Box<Snapshot>),
     Reading(Reading),
     Event(Event),
     Started(Box<Started>),
-    StartFailed { error: String, log: String },
+    StartFailed {
+        error: String,
+        log: String,
+    },
     Stopped(Stopped),
     Log(String),
     Added(Result<String, String>),
-    Listed { repo: String, found: Result<Vec<Version>, String> },
+    Listed {
+        repo: String,
+        found: Result<Vec<Version>, String>,
+    },
     Transfer(Event),
     Downloaded(Result<String, String>),
     Failed(String),
+}
+
+/// A newer version of ember itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    None,
+    Ready(Release),
+    Fetching { to: Release, percent: u64 },
 }
 
 /// What the app must do after a message or a choice.
@@ -288,6 +309,7 @@ pub struct AppState {
     /// The wall clock when the last message arrived, for "up 12 min".
     pub now_unix: u64,
     pub ticks: Ticks,
+    pub update: Update,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
@@ -331,6 +353,7 @@ impl AppState {
             loaded: false,
             now_unix: 0,
             ticks: Ticks::default(),
+            update: Update::None,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -365,6 +388,26 @@ impl AppState {
 
     pub fn toggle_options(&mut self) {
         self.point_at(Over::Options, self.over != Over::Options);
+    }
+
+    pub fn look_for_update(&self) {
+        self.send(Job::LookForUpdate);
+    }
+
+    /// The setup closes ember, so nothing may be under way that this would cut off. A running
+    /// model is not: it goes on, and the new ember finds it.
+    pub fn can_update(&self) -> bool {
+        !self.is_downloading() && !matches!(self.run, Run::Starting { .. } | Run::Stopping { .. })
+    }
+
+    pub fn press_update(&mut self) {
+        if let Update::Ready(to) = &self.update
+            && self.can_update()
+        {
+            let to = to.clone();
+            self.send(Job::Update(to.clone()));
+            self.update = Update::Fetching { to, percent: 0 };
+        }
     }
 
     fn send(&self, job: Job) {
@@ -477,6 +520,19 @@ impl AppState {
                 }
             }
             Msg::Stopped(stopped) => return self.stopped(stopped),
+            Msg::Newer(newer) => self.update = Update::Ready(newer),
+            Msg::Updating(event) => {
+                if let (Update::Fetching { percent, .. }, Event::Progress { done, total }) = (&mut self.update, event) {
+                    *percent = (done * 100).checked_div(total).unwrap_or(0);
+                }
+            }
+            Msg::UpdateStarted(Ok(())) => return Next::Quit,
+            Msg::UpdateStarted(Err(why)) => {
+                self.notice = Some(first_line(&why));
+                if let Update::Fetching { to, .. } = &self.update {
+                    self.update = Update::Ready(to.clone());
+                }
+            }
             Msg::Log(text) => {
                 if let Run::Failed { log, .. } = &mut self.run {
                     *log = text;

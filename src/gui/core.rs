@@ -7,7 +7,8 @@ use crate::hf::{self, Pending, Version};
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
-use crate::{models, tune};
+use crate::update::{self, Release};
+use crate::{install, models, tune};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
@@ -76,6 +77,10 @@ pub trait Core: Send + Sync {
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started>;
     fn stop(&self) -> Result<Stopped>;
     fn log_tail(&self, lines: usize) -> String;
+    /// A newer ember that this one can install over itself.
+    fn newer(&self) -> Result<Option<Release>>;
+    /// Downloads the newer ember and starts its setup. This ember has to end then.
+    fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()>;
 }
 
 /// ember itself.
@@ -228,5 +233,13 @@ impl Core for RealCore {
 
     fn log_tail(&self, lines: usize) -> String {
         server::log_tail(&paths::logs_dir().join("server.log"), lines)
+    }
+
+    fn newer(&self) -> Result<Option<Release>> {
+        if install::runs_installed() { update::check() } else { Ok(None) }
+    }
+
+    fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {
+        update::apply(to, &Cancel::default(), on)
     }
 }

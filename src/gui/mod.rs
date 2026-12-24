@@ -6,6 +6,7 @@ mod core;
 mod icon;
 mod jobs;
 mod scenes;
+pub mod setup;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,7 @@ fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
         s.ticks.asked = Some(now);
         s.now_unix = crate::run::now_unix();
         s.refresh();
+        s.look_for_update();
     } else if (tx.window_visible() || s.in_tray) && tick_due(s.ticks.asked, now) {
         s.ticks.asked = Some(now);
         s.tick();

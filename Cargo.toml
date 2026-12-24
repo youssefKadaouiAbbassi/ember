@@ -1,6 +1,6 @@
 [package]
 name = "ember"
-version = "0.2.0-alpha.3"
+version = "0.2.0-alpha.4"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -25,6 +25,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d6
 # Only its download icon, which rune-kit does not have; from the same
 # revision. Colours, type and controls are rune-kit's own.
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+semver = "1.0.28"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"

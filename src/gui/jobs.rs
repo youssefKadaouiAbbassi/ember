@@ -25,7 +25,7 @@ fn paced(send: impl Fn(Event)) -> impl Fn(Event) {
     }
 }
 
-/// Every job ends in at least one message, so the window never waits for nothing.
+/// Every job the window waits for ends in at least one message.
 pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
     let failed = |e: anyhow::Error| Msg::Failed(format!("{e:#}"));
     let snapshot = || send(core.snapshot().map_or_else(failed, |s| Msg::Snapshot(Box::new(s))));
@@ -68,6 +68,16 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
                 send(failed(e));
             }
             snapshot();
+        }
+        // offline, or GitHub is busy: the next opening asks again
+        Job::LookForUpdate => {
+            if let Ok(Some(newer)) = core.newer() {
+                send(Msg::Newer(newer));
+            }
+        }
+        Job::Update(to) => {
+            let forward = paced(|event| send(Msg::Updating(event)));
+            send(Msg::UpdateStarted(core.update(&to, &forward).map_err(|e| format!("{e:#}"))));
         }
         Job::Stop => match core.stop() {
             Ok(stopped) => send(Msg::Stopped(stopped)),

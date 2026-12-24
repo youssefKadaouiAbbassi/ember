@@ -1,0 +1,100 @@
+//! Newer versions of ember itself: found on GitHub, checked against GitHub's own checksum and
+//! handed to the setup. Nothing is looked up or installed unless ember is open and asks.
+
+use crate::events::{Cancel, Event};
+use crate::{http, install, paths};
+use anyhow::{Context, Result, bail};
+use semver::Version;
+use serde_json::Value;
+
+const SETUP: &str = "ember-setup.exe";
+
+/// A published version that is newer than this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    url: String,
+    sha256: String,
+}
+
+#[cfg(test)]
+impl Release {
+    pub fn sample(version: &str) -> Release {
+        Release { version: version.into(), url: String::new(), sha256: String::new() }
+    }
+}
+
+/// The highest published version above `current` that has a setup with a checksum.
+fn newest(releases: &Value, current: &str) -> Option<Release> {
+    let current = Version::parse(current).ok()?;
+    let read = |release: &Value| {
+        let version = Version::parse(release["tag_name"].as_str()?.trim_start_matches('v')).ok()?;
+        let setup = release["assets"].as_array()?.iter().find(|a| a["name"] == SETUP)?;
+        let sha256 = setup["digest"].as_str()?.strip_prefix("sha256:")?.to_string();
+        let url = setup["browser_download_url"].as_str()?.to_string();
+        (release["draft"] != true && version > current).then_some((version, url, sha256))
+    };
+    let (version, url, sha256) = releases.as_array()?.iter().filter_map(read).max_by(|a, b| a.0.cmp(&b.0))?;
+    Some(Release { version: version.to_string(), url, sha256 })
+}
+
+fn folder() -> std::path::PathBuf {
+    paths::home().join("update")
+}
+
+/// Deletes the setup of the last update: it is of no use, and must not be continued as another.
+fn clear() {
+    std::fs::remove_dir_all(folder()).ok();
+}
+
+/// Asks GitHub for a version newer than this one.
+pub fn check() -> Result<Option<Release>> {
+    clear();
+    let api = env!("CARGO_PKG_REPOSITORY").replace("https://github.com/", "https://api.github.com/repos/");
+    Ok(newest(&http::get_json(&format!("{api}/releases?per_page=20"), None)?, env!("CARGO_PKG_VERSION")))
+}
+
+/// Downloads the setup of `release` and starts it. It replaces ember and opens the new one, so
+/// this ember has to end right after.
+pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<()> {
+    clear();
+    let setup = folder().join(SETUP);
+    let sha256 = http::download(&release.url, &setup, None, cancel, &|done, total| {
+        on(Event::Progress { done, total });
+    })?;
+    if sha256 != release.sha256 {
+        std::fs::remove_file(&setup).ok();
+        bail!("the downloaded update is damaged, so it was not installed");
+    }
+    install::replace_with(&setup).context("the update could not be started")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn release(tag: &str, draft: bool, digest: Option<&str>) -> Value {
+        json!({ "tag_name": tag, "draft": draft, "assets": [
+            { "name": "ember.exe", "digest": "sha256:no", "browser_download_url": "no" },
+            { "name": SETUP, "digest": digest, "browser_download_url": format!("https://x/{tag}") },
+        ]})
+    }
+
+    #[test]
+    fn the_highest_newer_version_with_a_checked_setup_is_offered() {
+        let all = json!([
+            release("v0.2.0-alpha.9", false, Some("sha256:nine")),
+            release("v0.2.0-alpha.10", false, Some("sha256:ten")),
+            release("v0.3.0", true, Some("sha256:draft")),
+            release("v0.4.0", false, None),
+            { "tag_name": "nightly", "assets": [] },
+        ]);
+        let found = newest(&all, "0.2.0-alpha.3").unwrap();
+        assert_eq!((found.version.as_str(), found.sha256.as_str()), ("0.2.0-alpha.10", "ten"));
+        assert_eq!(found.url, "https://x/v0.2.0-alpha.10");
+        assert_eq!(newest(&all, "0.2.0-alpha.10"), None);
+        assert_eq!(newest(&all, "0.2.0"), None, "a preview is older than its final version");
+        assert_eq!(newest(&json!({ "message": "rate limited" }), "0.1.0"), None);
+    }
+}

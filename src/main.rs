@@ -37,6 +37,7 @@ mod proc;
 mod run;
 mod server;
 mod tune;
+mod update;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -65,6 +66,15 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Open the window of the Windows setup, to look at it
+    #[command(hide = true)]
+    SetupWindow {
+        /// Install at once, as an update does
+        #[arg(long)]
+        install: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Start a model (uses the settings `ember tune` measured, when there are any)
     Start {
         /// Model name, part of it, or a path to a .gguf file (default: the default model)
@@ -89,6 +99,8 @@ enum Cmd {
     },
     /// Stop the model and free all its memory
     Stop,
+    /// Install the newest ember, when there is a newer one
+    Update,
     /// Show whether a model is running, and GPU memory
     Status,
     /// Measure settings on this GPU and keep the fastest stable one
@@ -251,8 +263,8 @@ fn main() {
     }
     install::run_if_asked();
     let result = match Cli::parse().cmd {
+        None if install::is_setup() => gui::setup::run(false, Vec::new()),
         None => gui::run(Vec::new()),
-        Some(Cmd::Gui { args }) => gui::run(args),
         Some(cmd) => run(cmd),
     };
     if let Err(e) = result {
@@ -261,12 +273,32 @@ fn main() {
     }
 }
 
+fn update_cmd() -> Result<()> {
+    let Some(newer) = update::check()? else {
+        out!("ember {} is the newest version.", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    };
+    if !install::runs_installed() {
+        out!("ember {} is out: {}/releases", newer.version, env!("CARGO_PKG_REPOSITORY"));
+        return Ok(());
+    }
+    let meter = RefCell::new(http::Meter::new(format!("ember {}", newer.version)));
+    update::apply(&newer, &Cancel::default(), &|event| {
+        if let Event::Progress { done, total } = event {
+            meter.borrow_mut().tick(done, total);
+        }
+    })?;
+    out!("ember {} opens when it is installed.", newer.version);
+    Ok(())
+}
+
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Start { model, ctx, kv, spec, vision, port, extra } => {
             start(&StartRequest { model, ctx, kv, spec, vision, port, extra, without_draft: false }).map(|_| ())
         }
         Cmd::Stop => stop(),
+        Cmd::Update => update_cmd(),
         Cmd::Status => status(),
         Cmd::Tune { model, min_ctx, max_ctx, kv, vision, no_draft, quick } => {
             tune_cmd(model.as_deref(), min_ctx, max_ctx, kv, vision, no_draft, quick)
@@ -307,6 +339,7 @@ fn run(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Gui { args } => gui::run(args),
+        Cmd::SetupWindow { install, args } => gui::setup::run(install, args),
         Cmd::Engine { cmd } => engine_cmd(cmd),
         Cmd::Logs { lines } => {
             let log = State::load()?.map_or_else(|| paths::logs_dir().join("server.log"), |s| s.log);

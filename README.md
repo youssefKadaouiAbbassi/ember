@@ -2,7 +2,7 @@
 
 Start and stop local LLMs on one NVIDIA card, at the best speed the card allows.
 
-ember is a single program with no installer. It downloads a current
+ember is a single program. It downloads a current
 [llama.cpp](https://github.com/ggml-org/llama.cpp) build, starts its `llama-server` for one model when you ask,
 measures which settings are fastest on your GPU, and stops it completely when you are done. Nothing starts with
 Windows, there is no background service, and no GPU memory is held while the model is off.
@@ -21,14 +21,19 @@ the engine and its CUDA libraries are downloaded by ember into its own folder.
 ## The window (preview)
 
 Download `ember-setup.exe` from the [releases](https://github.com/youssefKadaouiAbbassi/ember/releases) and
-double-click it. It installs ember for your user (no administrator), adds it to the Start menu and opens it. It is not
-signed, so Windows may warn: "More info", then "Run anyway". Remove it in Settings, Installed apps: that stops the
-model and asks whether to delete the downloaded models too. `ember.exe` alone also works, without installing.
+double-click it, then press Install. It installs ember for your user (no administrator), adds it to the Start menu and
+opens it. It is not signed, so Windows may warn first: "More info", then "Run anyway". Remove it in Settings, Installed
+apps: that stops the model and asks whether to delete the downloaded models too. `ember.exe` alone also works, without
+installing.
+
+When the installed ember opens, it asks GitHub whether there is a newer version and shows an "Update to ..." button if
+so. It installs only when you press it (or run `ember update`), checks the download first, and keeps models and
+settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
 llama.cpp is not inside the setup: the first Start downloads the build for NVIDIA cards (about 660 MB, once).
 Nothing else needs installing except the NVIDIA driver.
 
-This is preview `0.2.0-alpha.3`. It is built and tested on Linux; on a
+This is preview `0.2.0-alpha.4`. It is built and tested on Linux; on a
 real Windows PC only opening it and listing a model's versions has been seen to work. Every command further down
 still works from a terminal.
 
@@ -43,7 +48,7 @@ What the window does:
 - **GPU memory, always visible.** The band at the bottom shows what other programs hold, what the model takes and
   what stays free. Before Start, a striped block shows what the model will take.
 - **Add a model.** Copy a Hugging Face link (or type `owner/name`) and press "Add a model": ember lists the
-  versions, marks the best fit for your card (the largest that fits with its drafter, for speed), says which ones
+  versions, marks the best fit for your card (the largest that fits safely; one with its drafter, for speed, when it is at most an eighth smaller), says which ones
   fit only without the drafter, hides the ones that are too big, and downloads the one you choose.
   A download can be cancelled and resumed. The same screen has buttons that open Hugging Face on trending,
   uncensored and abliterated GGUF models, and "Add a file from disk" for a file you already have.
@@ -101,6 +106,7 @@ ember stop
 | `ember search [words] [-u]` | Search Hugging Face for GGUF models; `-u` shows only uncensored ones |
 | `ember files <owner/repo>` | List a repository's files with their size and whether they fit your GPU |
 | `ember pull <owner/repo> <quant>` | Download a model (resumes, verifies the checksum); `--vision` and `--draft` add the projector and draft model |
+| `ember update` | Install the newest ember, when there is a newer one |
 | `ember engine install` | Download the newest llama.cpp build and switch to it |
 | `ember engine list \| use \| add \| remove` | Manage installed builds |
 | `ember logs` | Last lines of the engine log |
