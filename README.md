@@ -228,3 +228,7 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings &&
 cargo build --release                                              # Linux
 cargo xwin build --release --target x86_64-pc-windows-msvc         # Windows exe, built on Linux
 ```
+
+## Licence
+
+MIT, see `LICENSE`.

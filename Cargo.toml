@@ -2,6 +2,7 @@
 name = "ember"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "Start, stop, tune and download local LLMs on one NVIDIA card (drives llama.cpp's llama-server)"
 

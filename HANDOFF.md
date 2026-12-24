@@ -20,7 +20,7 @@ Open:
 - Nothing ran on the target PC (Windows 11, RTX 4080 SUPER); see README "What was tested, and what was not".
 - The Windows overflow counter (`src/gpu.rs`, performance counters) compiles but never ran on real Windows;
   it fails soft to a "card nearly full" check.
-- No licence chosen (the GitHub repo is public); `cargo-mutants` and `proptest` from the Rust rules not set up.
+- `cargo-mutants` and `proptest` from the Rust rules are not set up.
 - Not built: thread tuning for partial CPU offload, comparing two engines in one tune, ExLlamaV3 as a second
   engine (needs Python and EXL3 files).
 
