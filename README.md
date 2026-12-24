@@ -71,8 +71,10 @@ the GPU, and whether anything went wrong.
 2. **Cache precision.** Where full-precision (`f16`) context stops fitting, it continues with a quantized
    (`q8_0`) cache, which holds twice the context in the same memory.
 3. **Speculative decoding.** On the best result it tries `ngram` (no extra memory) and, when the model has a
-   draft model, the draft on the GPU and on the CPU. Draft runs get extra long generations, because that is where
-   an unstable draft crashes. A run that crashes, errors or spills is never kept.
+   draft model, the draft on the GPU and on the CPU. A GPU draft needs memory of its own, so it is measured at
+   the smallest context first and then at the largest context where model and draft still fit together.
+   Draft runs get extra long generations and two requests that use a tool, because that is where an unstable
+   draft crashes or garbles output. A run that crashes, errors or spills is never kept.
 
 The rule for "best": the fastest result wins; results within 10% of it compete on context size; speculative
 decoding must be at least 5% faster than plain decoding to be chosen.
@@ -152,6 +154,57 @@ ember pull AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_S --vision --draf
 `files` marks each file as fitting the GPU, tight, or too big. Downloads resume if interrupted and are checked
 against the repository's SHA-256. Set `HF_TOKEN` for gated repositories.
 
+## Notes for Muse Glimmer 1.5 30B
+
+- The draft model is the biggest gain measured: 28 tokens/s with it against 19 without, same card, same file
+  (RTX 4060 Ti 16 GB, see the table below). It takes about 1.9 GB of GPU memory beside the model. With
+  `Q3_K_M` (13.1 GB loaded) that leaves room only when other programs use less than about 1 GB.
+- Without the draft, context is nearly free for this model: 131072 tokens cost 1.6 GB more than 16384 and no
+  speed. `ember start --spec none --ctx 131072` trades the draft's speed for that context.
+- The repository's `IQ3_S` file is 1.2 GB smaller than `Q3_K_M` and scores slightly better on the model card's
+  own quality table. It is the file most likely to hold the draft on a 16 GB card with other programs open:
+  `ember pull AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_S --vision --draft`, then `ember tune`.
+  Not measured here.
+- Images are read at up to 1024 tokens by default; the model supports 4096 (finer detail, more memory):
+  `ember start -- --image-max-tokens 4096`, or put it in `models[].extra_args`.
+- The model thinks before it answers (its template defaults to the highest reasoning effort), so short
+  questions still cost a few hundred tokens.
+
+## What was tested, and what was not
+
+Run on Linux with an RTX 4060 Ti 16 GB, engine b13681 (24 Dec 2026), the real `Q3_K_M` file, projector and
+draft model:
+
+| settings | tokens/s | GPU MiB |
+| --- | --- | --- |
+| ctx 16384, f16 | 19.1 | 13081 |
+| ctx 32768, f16 | 19.5 | 13298 |
+| ctx 65536, f16 | 19.5 | 13756 |
+| ctx 131072, f16 | 19.5 | 14652 |
+| ctx 131072, f16, ngram | 19.7 | 14652 |
+| ctx 16384, f16, draft on GPU | 28.5 | 15032 |
+| ctx 131072, f16, draft on CPU | 9.1 | 14936 |
+
+Also run there: engine install, search, files, pull (resume not exercised), add, start, stop (GPU memory back
+to its idle level, no process left), image questions with the projector in system RAM, and opencode 1.19.6
+and 2.6.7 answering through the `ember` agent, including a file read through a tool call with the draft active.
+
+The Windows `ember.exe` was run under Wine only: status, search, engine install (CPU and CUDA builds), add of
+an existing file, and start, status, ask and stop with a CPU engine (no engine process left after stop).
+
+Not tested, because it needs the Windows PC and its GPU:
+
+- Any speed or memory figure on the RTX 4080 SUPER. The table above is from a slower card; the ratios should
+  carry over, the absolute numbers will be higher.
+- The CUDA engine on Windows, and whether the draft model is stable there. llama.cpp has open reports of
+  crashes with this model's draft on Windows (issues 35476 and 35402). `ember tune` rejects a draft that
+  crashes during its test; if it crashes later in real use, `ember tune --no-draft`.
+- The overflow counter (Windows performance counters) and the "Prefer No Sysmem Fallback" setting, which comes
+  from NVIDIA user guides, not from a test here.
+- `ember opencode --launch` starting the opencode window on Windows.
+- Reading `ember start`'s output from another program on Windows (a pipe). The engine is kept from inheriting
+  ember's output so that such a reader is not left waiting; Wine cannot show whether that works.
+
 ## Files and settings
 
 Everything lives in one folder: `%LOCALAPPDATA%\ember` on Windows, `~/.local/share/ember` on Linux
@@ -171,7 +224,7 @@ you registered from elsewhere are not touched.
 ## Build from source
 
 ```
-cargo test
+cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test && cargo deny check
 cargo build --release                                              # Linux
 cargo xwin build --release --target x86_64-pc-windows-msvc         # Windows exe, built on Linux
 ```

@@ -30,7 +30,7 @@ impl Meta {
     }
     fn int(&self, key: &str) -> Option<u64> {
         match self.kv.get(key) {
-            Some(Value::Int(i)) if *i >= 0 => Some(*i as u64),
+            Some(Value::Int(i)) => u64::try_from(*i).ok(),
             _ => None,
         }
     }
@@ -92,19 +92,19 @@ impl<R: Read + Seek> Reader<R> {
             self.skip(len)?;
             return Ok(None);
         }
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; usize::try_from(len).context("GGUF string is too long")?];
         self.r.read_exact(&mut buf).context("file ends inside the GGUF header")?;
         Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
     }
     fn value(&mut self, ty: u32) -> Result<Value> {
         Ok(match ty {
-            0 => Value::Int(self.bytes::<1>()?[0] as i64),
-            1 => Value::Int(self.bytes::<1>()?[0] as i8 as i64),
-            2 => Value::Int(u16::from_le_bytes(self.bytes()?) as i64),
-            3 => Value::Int(i16::from_le_bytes(self.bytes()?) as i64),
-            4 => Value::Int(self.u32()? as i64),
-            5 => Value::Int(i32::from_le_bytes(self.bytes()?) as i64),
-            6 => Value::Float(f32::from_le_bytes(self.bytes()?) as f64),
+            0 => Value::Int(i64::from(self.bytes::<1>()?[0])),
+            1 => Value::Int(i64::from(self.bytes::<1>()?[0].cast_signed())),
+            2 => Value::Int(i64::from(u16::from_le_bytes(self.bytes()?))),
+            3 => Value::Int(i64::from(i16::from_le_bytes(self.bytes()?))),
+            4 => Value::Int(i64::from(self.u32()?)),
+            5 => Value::Int(i64::from(i32::from_le_bytes(self.bytes()?))),
+            6 => Value::Float(f64::from(f32::from_le_bytes(self.bytes()?))),
             7 => Value::Bool(self.bytes::<1>()?[0] != 0),
             8 => self.string()?.map_or(Value::LongStr, Value::Str),
             9 => {
@@ -125,7 +125,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 Value::Array(count)
             }
-            10 => Value::Int(self.u64()? as i64),
+            10 => Value::Int(self.u64()?.cast_signed()),
             11 => Value::Int(i64::from_le_bytes(self.bytes()?)),
             12 => Value::Float(f64::from_le_bytes(self.bytes()?)),
             other => bail!("GGUF header uses value type {other}, which ember cannot read"),

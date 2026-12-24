@@ -38,7 +38,7 @@ pub enum Vision {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Settings {
     pub ctx: u32,
-    /// KV cache type: f16 (full precision), q8_0, q4_0 ...
+    /// KV cache type: f16 (full precision), `q8_0`, `q4_0` ...
     pub kv: String,
     pub spec: Spec,
     pub vision: Vision,
@@ -65,7 +65,7 @@ pub fn build_args(
     safety_mib: u64,
 ) -> Result<Vec<String>> {
     let mut a: Vec<String> = Vec::new();
-    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    let mut push = |items: &[&str]| a.extend(items.iter().map(std::string::ToString::to_string));
     let path = |p: &Path| p.to_string_lossy().into_owned();
 
     push(&["-m", &path(&model.path), "--host", "127.0.0.1", "--port", &port.to_string()]);
@@ -154,6 +154,7 @@ pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        keep_own_output_private();
     }
     #[cfg(unix)]
     {
@@ -167,6 +168,24 @@ pub fn spawn(server: &Path, args: &[String], log: &Path) -> Result<Child> {
         cmd.env("LD_LIBRARY_PATH", libs);
     }
     cmd.spawn().with_context(|| format!("cannot start {}", server.display()))
+}
+
+/// Windows hands a new process every inheritable handle of its parent, ember's own terminal or
+/// pipe included. The engine outlives ember, so a program reading ember's output would wait for
+/// the engine to exit. Taking the inherit flag off ember's own three handles prevents that; the
+/// engine still gets the log file, which `Command` passes on its own.
+#[cfg(windows)]
+fn keep_own_output_private() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let own = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
+    for handle in own {
+        // SAFETY: the handles belong to this process and stay open; a null or invalid one makes
+        // the call fail, which changes nothing.
+        unsafe {
+            SetHandleInformation(handle.cast(), HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 pub fn log_tail(log: &Path, lines: usize) -> String {
@@ -292,9 +311,9 @@ pub fn stop_all() -> Result<Vec<u32>> {
             break;
         }
         if start.elapsed() > Duration::from_secs(5) {
-            left.iter().for_each(|p| {
+            for p in &left {
                 p.kill();
-            });
+            }
         }
         if start.elapsed() > Duration::from_secs(20) {
             break;

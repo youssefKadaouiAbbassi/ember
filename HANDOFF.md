@@ -8,7 +8,8 @@ opencode (1.x and 2.x; `--default`, `--launch`, `--remove`).
 Verify:
 
     export PATH="$HOME/.cargo/bin:$PATH"
-    cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+    cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test && cargo deny check
+    cargo xwin clippy --target x86_64-pc-windows-msvc --all-features -- -D warnings
     cargo xwin build --release --target x86_64-pc-windows-msvc   # target/x86_64-pc-windows-msvc/release/ember.exe
 
 Real runs here (Linux, RTX 4060 Ti 16 GB): `EMBER_HOME=/home/izno/.cache/ember-smoke ./target/debug/ember tune`.
@@ -19,6 +20,7 @@ Open:
 - Nothing ran on the target PC (Windows 11, RTX 4080 SUPER); see README "What was tested, and what was not".
 - The Windows overflow counter (`src/gpu.rs`, performance counters) compiles but never ran on real Windows;
   it fails soft to a "card nearly full" check.
+- No licence chosen (the GitHub repo is public); `cargo-mutants` and `proptest` from the Rust rules not set up.
 - Not built: thread tuning for partial CPU offload, comparing two engines in one tune, ExLlamaV3 as a second
   engine (needs Python and EXL3 files).
 

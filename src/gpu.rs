@@ -46,25 +46,34 @@ pub fn query(index: u32) -> Option<Gpu> {
 /// well above zero means the model no longer fits on the card and everything slows down.
 #[cfg(windows)]
 pub fn shared_mib(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::System::Performance::*;
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
+        PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    };
     let path: Vec<u16> = "\\GPU Process Memory(*)\\Shared Usage\0".encode_utf16().collect();
     let prefix: Vec<u16> = format!("pid_{pid}_").encode_utf16().collect();
     // SAFETY: plain PDH calls on handles owned by this function; the item buffer is sized and
     // aligned as PDH asks, and item names are NUL-terminated strings inside that buffer.
     unsafe {
         let mut query: PDH_HQUERY = std::ptr::null_mut();
-        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+        if PdhOpenQueryW(std::ptr::null(), 0, &raw mut query) != 0 {
             return None;
         }
         let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
         let mut result = None;
-        if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0 && PdhCollectQueryData(query) == 0 {
+        if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &raw mut counter) == 0 && PdhCollectQueryData(query) == 0 {
             let (mut size, mut count) = (0u32, 0u32);
-            let rc = PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, std::ptr::null_mut());
+            let rc = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_LARGE,
+                &raw mut size,
+                &raw mut count,
+                std::ptr::null_mut(),
+            );
             if rc == PDH_MORE_DATA && size > 0 {
                 let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, items) == 0 {
+                let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+                if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &raw mut size, &raw mut count, items) == 0 {
                     let mut bytes = 0u64;
                     for i in 0..count as usize {
                         let item = &*items.add(i);
@@ -74,7 +83,7 @@ pub fn shared_mib(pid: u32) -> Option<u64> {
                         }
                         let name = std::slice::from_raw_parts(item.szName, len);
                         if name.starts_with(&prefix) && item.FmtValue.CStatus == 0 {
-                            bytes += item.FmtValue.Anonymous.largeValue.max(0) as u64;
+                            bytes += u64::try_from(item.FmtValue.Anonymous.largeValue).unwrap_or(0);
                         }
                     }
                     result = Some(bytes >> 20);

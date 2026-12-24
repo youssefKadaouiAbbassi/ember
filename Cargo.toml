@@ -2,6 +2,7 @@
 name = "ember"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Start, stop, tune and download local LLMs on one NVIDIA card (drives llama.cpp's llama-server)"
 
 [dependencies]
@@ -28,3 +29,15 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+pedantic = { level = "warn", priority = -1 }
+# sizes and speeds are shown rounded: byte counts go through f64 for display only
+cast_precision_loss = "allow"

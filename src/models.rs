@@ -92,7 +92,7 @@ pub fn add(
         bail!("{} is an image projector or a draft model, not a chat model; add the main model file", path.display());
     }
     if !meta.has_chat_template() {
-        eprintln!("note: this file carries no chat template; chat may need `--chat-template-file` in its extra_args");
+        note!("note: this file carries no chat template; chat may need `--chat-template-file` in its extra_args");
     }
     for extra in [&mmproj, &draft].into_iter().flatten() {
         gguf::read(extra)?;

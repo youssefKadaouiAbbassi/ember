@@ -8,6 +8,7 @@ use crate::server::{self, Settings, Spec, Vision};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -62,7 +63,7 @@ pub struct TuneFile {
 impl TuneFile {
     pub fn load(model: &ModelEntry) -> Option<TuneFile> {
         let t: TuneFile = paths::load_json(&paths::tune_file(&model.name)).ok()??;
-        let size = std::fs::metadata(&model.path).map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::metadata(&model.path).map_or(0, |m| m.len());
         // results for another file under the same name are worthless
         (t.model_path == model.path && t.model_size == size).then_some(t)
     }
@@ -168,8 +169,9 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
         // A GPU draft needs memory of its own. Measure it at the smallest context, then try the
         // largest context where the model and the draft still fit together.
         let small = run(&at(plan.min_ctx));
-        let plain = |r: &&RunResult| r.settings.spec == Spec::None && r.settings.kv == base.settings.kv && r.usable();
-        let alone = results.iter().filter(plain).find(|r| r.settings.ctx == plan.min_ctx).and_then(|r| r.own_vram_mib);
+        let unaided = |r: &&RunResult| r.settings.spec == Spec::None && r.settings.kv == base.settings.kv && r.usable();
+        let alone =
+            results.iter().filter(unaided).find(|r| r.settings.ctx == plan.min_ctx).and_then(|r| r.own_vram_mib);
         let extra = small.own_vram_mib.zip(alone).map(|(with, without)| with.saturating_sub(without));
         let beside = |r: &&RunResult| match (plan.avail_mib, r.own_vram_mib, extra) {
             (Some(avail), Some(own), Some(extra)) => own + extra <= avail,
@@ -179,7 +181,7 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
         let paid_off = small.usable() && small.full_gpu() != Some(false) && small.gen_tps > base.gen_tps;
         let larger = results
             .iter()
-            .filter(plain)
+            .filter(unaided)
             .filter(|r| r.settings.ctx > plan.min_ctx && r.settings.ctx <= base.settings.ctx)
             .filter(beside)
             .map(|r| r.settings.ctx)
@@ -196,12 +198,13 @@ fn long_prompt() -> String {
     let mut s =
         String::from("Here is a Python module. Explain in detail what it does and suggest three improvements.\n\n");
     for i in 0..60 {
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "def handler_{i}(request, retries={}):\n    \"\"\"Process batch {i} of the ingest queue.\"\"\"\n    return dispatch(request, shard={}, timeout={})\n\n",
             i % 7,
             i * 37 % 101,
             i % 13 + 1
-        ));
+        );
     }
     s
 }
@@ -258,11 +261,11 @@ fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32) ->
     });
     let start = Instant::now();
     let resp = server::chat(port, &body, 900)?;
-    let speed = speed_of(&resp, start.elapsed());
-    if speed.gen_tokens < 1.0 {
+    let measured = speed_of(&resp, start.elapsed());
+    if measured.gen_tokens < 1.0 {
         return Err(anyhow!("the model returned no tokens"));
     }
-    Ok(speed)
+    Ok(measured)
 }
 
 /// One request that offers a tool. It must come back without an error, and a tool call in it
@@ -344,12 +347,12 @@ impl Runner<'_> {
             offload: None,
             load_secs: 0.0,
         };
-        eprint!("  {:<34}", s.label());
+        note_part!("  {:<34}", s.label());
         let alias = paths::slug(&self.model.name);
         let args = match server::build_args(self.caps, self.model, s, self.port, &alias, self.safety_mib) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("skipped: {e}");
+                note!("skipped: {e}");
                 r.error = Some(e.to_string());
                 return r;
             }
@@ -360,7 +363,7 @@ impl Runner<'_> {
         let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
             let mut child = server::spawn(self.server, &args, &log)?;
             let sampler = gpu::Sampler::start(self.gpu_index, child.id());
-            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_secs(900)).and_then(|()| {
+            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15)).and_then(|()| {
                 r.load_secs = start.elapsed().as_secs_f64();
                 let speed = bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu));
                 match child.try_wait() {
@@ -391,11 +394,11 @@ impl Runner<'_> {
                 let vram = r.own_vram_mib.map_or("? MiB".into(), |m| format!("{m} MiB"));
                 let layers = r.offload.map_or(String::new(), |(a, b)| format!("  {a}/{b} layers on GPU"));
                 let spill = if r.spilled { "  SPILLED into system RAM" } else { "" };
-                eprintln!("{:>6.1} tok/s  prompt {:>5.0} tok/s  {vram}{layers}{spill}", r.gen_tps, r.prompt_tps);
+                note!("{:>6.1} tok/s  prompt {:>5.0} tok/s  {vram}{layers}{spill}", r.gen_tps, r.prompt_tps);
             }
             Err(e) => {
                 let msg = e.to_string();
-                eprintln!("failed: {}", msg.lines().next().unwrap_or(""));
+                note!("failed: {}", msg.lines().next().unwrap_or(""));
                 r.error = Some(msg);
             }
         }
@@ -416,7 +419,7 @@ impl Runner<'_> {
 }
 
 pub fn print_table(results: &[RunResult], chosen: Option<usize>, avail_mib: Option<u64>) {
-    eprintln!("\n  {:<34}{:>10}{:>12}{:>12}  note", "settings", "tok/s", "prompt t/s", "GPU MiB");
+    note!("\n  {:<34}{:>10}{:>12}{:>12}  note", "settings", "tok/s", "prompt t/s", "GPU MiB");
     for (i, r) in results.iter().enumerate() {
         let note = if Some(i) == chosen {
             "<- kept"
@@ -432,7 +435,7 @@ pub fn print_table(results: &[RunResult], chosen: Option<usize>, avail_mib: Opti
             ""
         };
         let vram = r.own_vram_mib.map_or("?".into(), |m| m.to_string());
-        eprintln!("  {:<34}{:>10.1}{:>12.0}{:>12}  {note}", r.settings.label(), r.gen_tps, r.prompt_tps, vram);
+        note!("  {:<34}{:>10.1}{:>12.0}{:>12}  {note}", r.settings.label(), r.gen_tps, r.prompt_tps, vram);
     }
 }
 
@@ -497,12 +500,12 @@ mod tests {
         assert_eq!(choose(&r, Some(13500), 16384), Some(0));
     }
 
-    /// A pretend GPU: 14000 MiB for the model, memory grows with context, f16 costs twice q8_0,
+    /// A pretend GPU: 14000 MiB for the model, memory grows with context, f16 costs twice `q8_0`,
     /// and whatever does not fit is moved to the CPU and runs slowly.
     fn fake(s: &Settings) -> RunResult {
         let per_k = if s.kv == "f16" { 20 } else { 10 };
         let draft = if s.spec == Spec::Draft { 1600 } else { 0 };
-        let need = 12800 + (s.ctx as u64 / 1024) * per_k + draft;
+        let need = 12800 + (u64::from(s.ctx) / 1024) * per_k + draft;
         let fits = need <= 14000;
         let mut tps = if fits { 50.0 } else { 18.0 };
         tps *= match s.spec {
@@ -520,7 +523,7 @@ mod tests {
     fn search_climbs_context_then_switches_kv_type_then_tries_drafts() {
         let plan = Plan {
             min_ctx: 16384,
-            max_ctx: 262144,
+            max_ctx: 262_144,
             kvs: vec!["f16".into(), "q8_0".into()],
             vision: Vision::Off,
             specs: vec![Spec::Ngram, Spec::Draft, Spec::DraftCpu],
@@ -554,8 +557,8 @@ mod tests {
     #[test]
     fn search_stops_at_once_when_the_smallest_context_already_needs_the_cpu() {
         let plan = Plan {
-            min_ctx: 131072,
-            max_ctx: 262144,
+            min_ctx: 131_072,
+            max_ctx: 262_144,
             kvs: vec!["f16".into()],
             vision: Vision::Off,
             specs: vec![],
@@ -575,7 +578,7 @@ mod tests {
         // everything stays on the GPU up to 65536, but only 13200 MiB may be taken
         let plan = Plan {
             min_ctx: 16384,
-            max_ctx: 131072,
+            max_ctx: 131_072,
             kvs: vec!["f16".into()],
             vision: Vision::Off,
             specs: vec![],
@@ -594,14 +597,14 @@ mod tests {
         let roomy = |s: &Settings| {
             let mut r = fake(s);
             let draft = if s.spec == Spec::Draft { 1600 } else { 0 };
-            r.own_vram_mib = Some(12800 + (s.ctx as u64 / 1024) * 20 + draft);
+            r.own_vram_mib = Some(12800 + (u64::from(s.ctx) / 1024) * 20 + draft);
             r.gen_tps = if s.spec == Spec::Draft { 75.0 } else { 50.0 };
             r.offload = Some((53, 53));
             r
         };
         let plan = Plan {
             min_ctx: 16384,
-            max_ctx: 131072,
+            max_ctx: 131_072,
             kvs: vec!["f16".into()],
             vision: Vision::Off,
             specs: vec![Spec::Draft],
@@ -610,7 +613,7 @@ mod tests {
         };
         let results = search(&plan, roomy);
         let labels: Vec<String> = results.iter().map(|r| r.settings.label()).collect();
-        // 131072 alone takes 15360; with the draft only 32768 (13440 + 1600) still fits
+        // 131_072 alone takes 15360; with the draft only 32768 (13440 + 1600) still fits
         assert_eq!(
             labels,
             [
@@ -640,6 +643,6 @@ mod tests {
         let s = speed_of(&with, Duration::from_secs(9));
         assert_eq!((s.gen_tps(), s.prompt_tps()), (50.0, 500.0));
         let without = json!({"usage": {"completion_tokens": 30}});
-        assert_eq!(speed_of(&without, Duration::from_secs(3)).gen_tps(), 10.0);
+        assert!((speed_of(&without, Duration::from_secs(3)).gen_tps() - 10.0).abs() < 1e-9);
     }
 }

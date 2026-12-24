@@ -211,7 +211,7 @@ pub fn fit_hint(size: u64, total_mib: Option<u64>) -> &'static str {
 fn fetch(repo: &str, f: &RepoFile, dir: &std::path::Path) -> Result<PathBuf> {
     let dest = dir.join(f.path.rsplit('/').next().unwrap_or(&f.path));
     if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
-        eprintln!("  {} is already here", dest.display());
+        note!("  {} is already here", dest.display());
         return Ok(dest);
     }
     let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", f.path);
@@ -244,7 +244,7 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     let by_name = |n: &Option<String>| n.as_ref().and_then(|n| all.iter().find(|f| &f.path == n));
 
     let total: u64 = main.iter().map(|f| f.size).sum();
-    eprintln!("Downloading {} ({}) to {}", stem(&main[0].path), http::human_size(total), dir.display());
+    note!("Downloading {} ({}) to {}", stem(&main[0].path), http::human_size(total), dir.display());
     let mut first = None;
     for f in &main {
         let p = fetch(o.repo, f, &dir)?;
@@ -254,15 +254,11 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
         match (want, f) {
             (true, Some(f)) => Ok(Some(fetch(o.repo, f, &dir)?)),
             (true, None) => {
-                eprintln!("This repository has no {what}.");
+                note!("This repository has no {what}.");
                 Ok(None)
             }
             (false, Some(f)) => {
-                eprintln!(
-                    "Also available: {what} {} ({}); add {flag} to download it.",
-                    f.path,
-                    http::human_size(f.size)
-                );
+                note!("Also available: {what} {} ({}); add {flag} to download it.", f.path, http::human_size(f.size));
                 Ok(None)
             }
             (false, None) => Ok(None),
@@ -270,7 +266,8 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     };
     let proj_path = got(o.vision, by_name(&proj), "image projector", "--vision")?;
     let draft_path = got(o.draft, by_name(&draft), "draft model", "--draft")?;
-    models::add(cfg, &first.unwrap(), None, proj_path, draft_path, Some(o.repo.to_string()))
+    let first = first.context("nothing was downloaded")?;
+    models::add(cfg, &first, None, proj_path, draft_path, Some(o.repo.to_string()))
 }
 
 #[cfg(test)]

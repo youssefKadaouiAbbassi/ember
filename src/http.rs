@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::fmt::Write as _;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -64,7 +65,7 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
     let mut part = dest.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
-    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut have = std::fs::metadata(&part).map_or(0, |m| m.len());
 
     let mut req = download_agent().get(url);
     if let Some(t) = bearer {
@@ -103,7 +104,6 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
             }
             hasher.update(&buf[..n]);
         }
-        use std::io::Seek;
         file.seek(std::io::SeekFrom::End(0))?;
     } else {
         file.set_len(0)?;
@@ -126,25 +126,30 @@ pub fn download(url: &str, dest: &Path, bearer: Option<&str>) -> Result<String> 
         if last.elapsed() > Duration::from_millis(500) {
             last = Instant::now();
             let speed = (done - have) as f64 / 1e6 / start.elapsed().as_secs_f64().max(0.001);
-            match total {
-                Some(t) => eprint!(
+            if let Some(t) = total {
+                note_part!(
                     "\r  {name}: {:>5.1}%  {} / {}  {speed:.0} MB/s   ",
                     done as f64 * 100.0 / t as f64,
                     human_size(done),
                     human_size(t)
-                ),
-                None => eprint!("\r  {name}: {}  {speed:.0} MB/s   ", human_size(done)),
+                );
+            } else {
+                note_part!("\r  {name}: {}  {speed:.0} MB/s   ", human_size(done));
             }
         }
     }
     file.flush()?;
     drop(file);
-    eprintln!("\r  {name}: done, {}{}", human_size(done), " ".repeat(40));
+    note!("\r  {name}: done, {}{}", human_size(done), " ".repeat(40));
     if let Some(t) = total
         && done != t
     {
         bail!("download of {name} stopped at {done} of {t} bytes; run the same command again to resume");
     }
     std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let mut hex = String::new();
+    for byte in hasher.finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }

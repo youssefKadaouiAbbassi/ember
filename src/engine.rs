@@ -52,7 +52,7 @@ pub fn pick_assets(names: &[String], os: Os, backend: &str, cuda: Option<&str>) 
     let base_ok = |n: &str| {
         os_ok(n)
             && n.contains("x64")
-            && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
+            && (n.to_ascii_lowercase().ends_with(".zip") || n.to_ascii_lowercase().ends_with(".tar.gz"))
             && !["arm64", "s390x", "android", "snapdragon", "xcframework"].iter().any(|t| n.contains(t))
     };
     let other_backends = ["cuda", "vulkan", "sycl", "openvino", "rocm", "opencl", "zdnn", "hip", "metal"];
@@ -268,7 +268,10 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
             opts.backend
         )
     })?;
-    let url_of = |name: &str| assets.iter().find(|a| a.0 == name).map(|a| a.1.clone()).unwrap();
+    let url_of = |name: &str| {
+        let found = assets.iter().find(|a| a.0 == name).map(|a| a.1.clone());
+        found.with_context(|| format!("release {tag} lists no download for {name}"))
+    };
 
     let owner = opts.repo.split('/').next().unwrap_or("");
     let prefix = if opts.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
@@ -276,19 +279,19 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts) -> Result<String> {
     let dir = paths::engines_dir().join(&name);
 
     if find_file(&dir, server_file_name()).is_none() {
-        eprintln!("Downloading engine {name} from {}", opts.repo);
+        note!("Downloading engine {name} from {}", opts.repo);
         let tmp = paths::engines_dir().join("_download");
         let main_archive = tmp.join(&picked.main);
-        http::download(&url_of(&picked.main), &main_archive, None)?;
+        http::download(&url_of(&picked.main)?, &main_archive, None)?;
         extract(&main_archive, &dir).with_context(|| format!("cannot unpack {}", picked.main))?;
         let server = find_file(&dir, server_file_name())
             .ok_or_else(|| anyhow!("{} has no {}", picked.main, server_file_name()))?;
         if let Some(rt) = &picked.runtime {
             let rt_archive = tmp.join(rt);
-            http::download(&url_of(rt), &rt_archive, None)?;
+            http::download(&url_of(rt)?, &rt_archive, None)?;
             let rt_dir = dir.join("_runtime");
             extract(&rt_archive, &rt_dir).with_context(|| format!("cannot unpack {rt}"))?;
-            flatten_into(&rt_dir, server.parent().unwrap())?;
+            flatten_into(&rt_dir, server.parent().unwrap_or(&dir))?;
         }
         std::fs::remove_dir_all(&tmp).ok();
     }
@@ -343,7 +346,7 @@ pub fn active(cfg: &mut Config) -> Result<(String, EngineEntry)> {
         }
         return Ok((name.clone(), e.clone()));
     }
-    eprintln!("No engine installed yet.");
+    note!("No engine installed yet.");
     let name = install(cfg, &InstallOpts::default())?;
     Ok((name.clone(), cfg.engines[&name].clone()))
 }
@@ -376,7 +379,7 @@ mod tests {
             "llama-b13681-ui.tar.gz",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
     }
 

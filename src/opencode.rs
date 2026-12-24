@@ -95,10 +95,9 @@ const AGENT_NOTE: &str = "Local model started by ember. Asks before running comm
 
 /// Add (or refresh) ember's provider and agent in an opencode config, leaving the rest alone.
 pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
-    if !root.is_object() {
+    let Some(obj) = root.as_object_mut() else {
         bail!("the opencode config is not a JSON object");
-    }
-    let obj = root.as_object_mut().unwrap();
+    };
     obj.entry("$schema").or_insert(json!("https://opencode.ai/config.json"));
     let input: Vec<&str> = if link.vision { vec!["text", "image"] } else { vec!["text"] };
     let limit = json!({ "context": link.ctx, "output": (link.ctx / 4).clamp(1024, 16384) });
@@ -251,14 +250,12 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
     let path = config_path(&dir.unwrap_or_else(config_dir));
     let (root, lost_comments) = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
-            let (value, lost) = match serde_json::from_str::<Value>(&text) {
-                Ok(v) => (v, false),
-                Err(_) => {
-                    let v = serde_json::from_str(&strip_jsonc(&text)).with_context(|| {
-                        format!("{} is not valid JSON; fix it or move it away first", path.display())
-                    })?;
-                    (v, text.contains("//") || text.contains("/*"))
-                }
+            let (value, lost) = if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                (v, false)
+            } else {
+                let v = serde_json::from_str(&strip_jsonc(&text))
+                    .with_context(|| format!("{} is not valid JSON; fix it or move it away first", path.display()))?;
+                (v, text.contains("//") || text.contains("/*"))
             };
             let mut backup = path.clone().into_os_string();
             backup.push(".before-ember");

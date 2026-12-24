@@ -1,6 +1,26 @@
 //! ember: start, stop, tune and download local LLMs on one NVIDIA card.
 //! It drives llama.cpp's `llama-server` and keeps nothing running when the model is off.
 
+// What ember prints is its interface. These write to the terminal and ignore a closed pipe.
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! note {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+macro_rules! note_part {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod engine;
 mod gguf;
 mod gpu;
@@ -36,7 +56,7 @@ enum Cmd {
         /// Context size in tokens
         #[arg(long)]
         ctx: Option<u32>,
-        /// KV cache type: f16, q8_0, q4_0 ...
+        /// KV cache type: f16, `q8_0`, `q4_0` ...
         #[arg(long)]
         kv: Option<String>,
         /// Speculative decoding
@@ -64,7 +84,7 @@ enum Cmd {
         /// Largest context to try (default: 131072 or the model's limit)
         #[arg(long)]
         max_ctx: Option<u32>,
-        /// KV cache types to compare, comma separated (default: f16,q8_0)
+        /// KV cache types to compare, comma separated (default: `f16,q8_0`)
         #[arg(long, value_delimiter = ',')]
         kv: Vec<String>,
         /// Image input while measuring (default: cpu when the model has a projector)
@@ -141,7 +161,7 @@ enum Cmd {
     Pull {
         /// owner/repository
         repo: String,
-        /// Quantization to take, e.g. Q4_K_M
+        /// Quantization to take, e.g. `Q4_K_M`
         quant: Option<String>,
         /// Exact file name instead of a quantization
         #[arg(long)]
@@ -210,7 +230,7 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     if let Err(e) = run(Cli::parse().cmd) {
-        eprintln!("error: {e:#}");
+        note!("error: {e:#}");
         std::process::exit(1);
     }
 }
@@ -218,12 +238,12 @@ fn main() {
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Start { model, ctx, kv, spec, vision, port, extra } => {
-            start(model, ctx, kv, spec, vision, port, extra).map(|_| ())
+            start(model.as_deref(), ctx, kv, spec, vision, port, extra).map(|_| ())
         }
         Cmd::Stop => stop(),
         Cmd::Status => status(),
         Cmd::Tune { model, min_ctx, max_ctx, kv, vision, no_draft, quick } => {
-            tune_cmd(model, min_ctx, max_ctx, kv, vision, no_draft, quick)
+            tune_cmd(model.as_deref(), min_ctx, max_ctx, kv, vision, no_draft, quick)
         }
         Cmd::Bench => bench(),
         Cmd::Ask { prompt, image, max_tokens } => ask(&prompt, &image, max_tokens),
@@ -243,7 +263,7 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Models => {
             let cfg = Config::load()?;
             if cfg.models.is_empty() {
-                println!("No models yet: `ember add <file.gguf>` or `ember pull <repo> <quant>`.");
+                out!("No models yet: `ember add <file.gguf>` or `ember pull <repo> <quant>`.");
             }
             for m in &cfg.models {
                 print_model(m, cfg.default_model.as_deref() == Some(&m.name));
@@ -257,32 +277,32 @@ fn run(cmd: Cmd) -> Result<()> {
             let o = hf::PullOpts { repo: &repo, quant: quant.as_deref(), file: file.as_deref(), vision, draft, dir };
             let m = hf::pull(&mut cfg, &o)?;
             print_model(&m, cfg.default_model.as_deref() == Some(&m.name));
-            println!("Next: `ember tune {0}` to measure it, or `ember start {0}`.", m.name);
+            out!("Next: `ember tune {0}` to measure it, or `ember start {0}`.", m.name);
             Ok(())
         }
         Cmd::Engine { cmd } => engine_cmd(cmd),
         Cmd::Logs { lines } => {
-            let log = State::load()?.map(|s| s.log).unwrap_or_else(|| paths::logs_dir().join("server.log"));
-            println!("{}", server::log_tail(&log, lines));
+            let log = State::load()?.map_or_else(|| paths::logs_dir().join("server.log"), |s| s.log);
+            out!("{}", server::log_tail(&log, lines));
             Ok(())
         }
     }
 }
 
 fn print_model(m: &paths::ModelEntry, default: bool) {
-    let size = std::fs::metadata(&m.path).map(|md| http::human_size(md.len())).unwrap_or_else(|_| "missing!".into());
-    println!("{}{}  ({size})", m.name, if default { "  [default]" } else { "" });
-    println!("    file:   {}", m.path.display());
+    let size = std::fs::metadata(&m.path).map_or_else(|_| "missing!".into(), |md| http::human_size(md.len()));
+    out!("{}{}  ({size})", m.name, if default { "  [default]" } else { "" });
+    out!("    file:   {}", m.path.display());
     if let Some(p) = &m.mmproj {
-        println!("    images: {}", p.display());
+        out!("    images: {}", p.display());
     }
     if let Some(d) = &m.draft {
-        println!("    draft:  {}", d.display());
+        out!("    draft:  {}", d.display());
     }
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn default_vision(m: &paths::ModelEntry) -> Vision {
@@ -294,7 +314,7 @@ const GPU_UNUSED: &str = "the engine did not put the model on the GPU. The usual
 
 /// True when the model took far less GPU memory than its file size: it is running on the CPU.
 fn gpu_unused(own_mib: u64, model: &std::path::Path) -> bool {
-    let size_mib = std::fs::metadata(model).map(|m| m.len() >> 20).unwrap_or(0);
+    let size_mib = std::fs::metadata(model).map_or(0, |m| m.len() >> 20);
     size_mib > 1024 && own_mib < size_mib / 4
 }
 
@@ -303,8 +323,33 @@ fn port_busy(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
 }
 
+/// The settings to start with: the best measured result that fits right now, else safe defaults.
+fn base_settings(
+    cfg: &Config,
+    m: &paths::ModelEntry,
+    avail: Option<u64>,
+) -> Result<(Settings, Option<tune::RunResult>)> {
+    let Some(t) = tune::TuneFile::load(m) else {
+        note!("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
+        let train = gguf::read(&m.path)?.ctx_train().unwrap_or(u64::MAX);
+        let ctx = u32::try_from(u64::from(cfg.min_ctx).min(train)).unwrap_or(cfg.min_ctx);
+        return Ok((Settings { ctx, kv: "f16".into(), spec: Spec::None, vision: default_vision(m) }, None));
+    };
+    let pick = tune::choose(&t.results, avail, cfg.min_ctx).or_else(|| {
+        note!("warning: other programs hold more GPU memory than when this model was tuned;");
+        note!("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
+        (0..t.results.len())
+            .filter(|&i| t.results[i].usable())
+            .min_by_key(|&i| t.results[i].own_vram_mib.unwrap_or(u64::MAX))
+    });
+    let Some(i) = pick else {
+        bail!("the last `ember tune` found no working settings for {}; run it again", m.name);
+    };
+    Ok((t.results[i].settings.clone(), Some(t.results[i].clone())))
+}
+
 fn start(
-    model: Option<String>,
+    model: Option<&str>,
     ctx: Option<u32>,
     kv: Option<String>,
     spec: Option<Spec>,
@@ -314,13 +359,13 @@ fn start(
 ) -> Result<State> {
     let mut cfg = Config::load()?;
     if let Some(st) = server::running() {
-        if model.as_deref().is_none_or(|q| st.model.to_lowercase().contains(&q.to_lowercase())) {
-            println!("{} is already running at http://127.0.0.1:{}/v1", st.model, st.port);
+        if model.is_none_or(|q| st.model.to_lowercase().contains(&q.to_lowercase())) {
+            out!("{} is already running at http://127.0.0.1:{}/v1", st.model, st.port);
             return Ok(st);
         }
         bail!("{} is running; `ember stop` first", st.model);
     }
-    let m = models::resolve(&mut cfg, model.as_deref())?;
+    let m = models::resolve(&mut cfg, model)?;
     if !m.path.is_file() {
         bail!("model file is missing: {}", m.path.display());
     }
@@ -333,41 +378,8 @@ fn start(
 
     let gpu = gpu::query(cfg.gpu_index);
     let avail = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
-    let tuned = tune::TuneFile::load(&m);
     let overridden = ctx.is_some() || kv.is_some() || spec.is_some() || vision.is_some();
-    let mut measured = None;
-    let mut settings = match &tuned {
-        Some(t) => {
-            let pick = tune::choose(&t.results, avail, cfg.min_ctx).or_else(|| {
-                eprintln!("warning: other programs hold more GPU memory than when this model was tuned;");
-                eprintln!(
-                    "         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again."
-                );
-                (0..t.results.len())
-                    .filter(|&i| t.results[i].usable())
-                    .min_by_key(|&i| t.results[i].own_vram_mib.unwrap_or(u64::MAX))
-            });
-            match pick {
-                Some(i) => {
-                    measured = Some(t.results[i].clone());
-                    t.results[i].settings.clone()
-                }
-                None => bail!("the last `ember tune` found no working settings for {}; run it again", m.name),
-            }
-        }
-        None => {
-            eprintln!(
-                "Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings."
-            );
-            let train = gguf::read(&m.path)?.ctx_train().unwrap_or(u64::MAX);
-            Settings {
-                ctx: (cfg.min_ctx as u64).min(train) as u32,
-                kv: "f16".into(),
-                spec: Spec::None,
-                vision: default_vision(&m),
-            }
-        }
-    };
+    let (mut settings, measured) = base_settings(&cfg, &m, avail)?;
     if let Some(v) = ctx {
         settings.ctx = v;
     }
@@ -385,7 +397,7 @@ fn start(
     let mut args = server::build_args(&caps, &m, &settings, port, &alias, cfg.safety_mib)?;
     args.extend(extra);
     let log = paths::logs_dir().join("server.log");
-    eprintln!("Starting {} ({}) on engine {engine_name} ...", m.name, settings.label());
+    note!("Starting {} ({}) on engine {engine_name} ...", m.name, settings.label());
     let began = Instant::now();
     let mut child = server::spawn(&eng.server, &args, &log)?;
     let state = State {
@@ -403,37 +415,37 @@ fn start(
     };
     // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
     state.save()?;
-    if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_secs(900)) {
+    if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15)) {
         server::stop_all().ok();
         return Err(e);
     }
 
-    println!("Running {} in {:.0} s", m.name, began.elapsed().as_secs_f64());
-    println!("  settings: {}{}", settings.label(), if state.vision { ", image input on" } else { "" });
+    out!("Running {} in {:.0} s", m.name, began.elapsed().as_secs_f64());
+    out!("  settings: {}{}", settings.label(), if state.vision { ", image input on" } else { "" });
     if let (Some(r), false) = (&measured, overridden) {
-        println!("  measured: {:.1} tokens/s", r.gen_tps);
+        out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
-    println!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
+    out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
     let log_text = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     if let Some((on_gpu, all)) = server::parse_offload(&log_text)
         && on_gpu < all
     {
-        println!("  warning:  only {on_gpu} of {all} layers fit on the GPU; the rest runs on the CPU and is slower");
+        out!("  warning:  only {on_gpu} of {all} layers fit on the GPU; the rest runs on the CPU and is slower");
     }
     if let Some(g) = gpu::query(cfg.gpu_index) {
-        println!("  GPU:      {} of {} MiB in use", g.used_mib, g.total_mib);
+        out!("  GPU:      {} of {} MiB in use", g.used_mib, g.total_mib);
         let own = g.used_mib.saturating_sub(gpu.as_ref().map_or(0, |b| b.used_mib));
         if gpu_unused(own, &m.path) {
-            println!("  warning:  {GPU_UNUSED}");
+            out!("  warning:  {GPU_UNUSED}");
         }
     }
     if gpu::shared_mib(state.pid).is_some_and(|mib| mib > 300) {
-        println!(
+        out!(
             "  warning:  the model overflowed into system RAM (shared GPU memory). It will be slow and the PC may stutter."
         );
-        println!("            `ember stop`, close GPU-heavy programs, then `ember tune` again.");
+        out!("            `ember stop`, close GPU-heavy programs, then `ember tune` again.");
     }
-    println!("  stop:     ember stop");
+    out!("  stop:     ember stop");
     Ok(state)
 }
 
@@ -442,7 +454,7 @@ fn stop() -> Result<()> {
     let before = gpu::query(cfg.gpu_index);
     let killed = server::stop_all()?;
     if killed.is_empty() {
-        println!("Nothing is running.");
+        out!("Nothing is running.");
         return Ok(());
     }
     // the driver returns the memory a moment after the process is gone
@@ -454,45 +466,44 @@ fn stop() -> Result<()> {
         std::thread::sleep(Duration::from_millis(300));
         after = gpu::query(cfg.gpu_index);
     }
-    println!("Stopped ({} process{}).", killed.len(), if killed.len() == 1 { "" } else { "es" });
+    out!("Stopped ({} process{}).", killed.len(), if killed.len() == 1 { "" } else { "es" });
     if let (Some(b), Some(a)) = (before, after) {
-        println!("GPU memory in use: {} -> {} MiB of {}", b.used_mib, a.used_mib, a.total_mib);
+        out!("GPU memory in use: {} -> {} MiB of {}", b.used_mib, a.used_mib, a.total_mib);
     }
     Ok(())
 }
 
 fn status() -> Result<()> {
     let cfg = Config::load()?;
-    match server::running() {
-        Some(st) => {
-            let up = now_unix().saturating_sub(st.started_unix);
-            let health = if server::healthy(st.port) { "ready" } else { "loading or not answering" };
-            println!("Running: {} ({health})", st.model);
-            println!("  settings: {}{}", st.label, if st.vision { ", image input on" } else { "" });
-            println!("  API:      http://127.0.0.1:{}/v1", st.port);
-            println!("  engine:   {}   pid {}   up {} min", st.engine, st.pid, up / 60);
-            if let Some(mib) = gpu::shared_mib(st.pid) {
-                println!(
-                    "  overflow into system RAM: {mib} MiB{}",
-                    if mib > 300 { "  <- too much: expect slowness" } else { "" }
-                );
-            }
+    if let Some(st) = server::running() {
+        let up = now_unix().saturating_sub(st.started_unix);
+        let health = if server::healthy(st.port) { "ready" } else { "loading or not answering" };
+        out!("Running: {} ({health})", st.model);
+        out!("  settings: {}{}", st.label, if st.vision { ", image input on" } else { "" });
+        out!("  API:      http://127.0.0.1:{}/v1", st.port);
+        out!("  engine:   {}   pid {}   up {} min", st.engine, st.pid, up / 60);
+        if let Some(mib) = gpu::shared_mib(st.pid) {
+            out!(
+                "  overflow into system RAM: {mib} MiB{}",
+                if mib > 300 { "  <- too much: expect slowness" } else { "" }
+            );
         }
-        None => println!("Nothing is running."),
+    } else {
+        out!("Nothing is running.");
     }
     match gpu::query(cfg.gpu_index) {
-        Some(g) => println!("GPU: {} - {} of {} MiB in use (driver {})", g.name, g.used_mib, g.total_mib, g.driver),
+        Some(g) => out!("GPU: {} - {} of {} MiB in use (driver {})", g.name, g.used_mib, g.total_mib, g.driver),
         None => {
-            println!("GPU: nvidia-smi not found or no NVIDIA card; ember cannot measure GPU memory")
+            out!("GPU: nvidia-smi not found or no NVIDIA card; ember cannot measure GPU memory");
         }
     }
-    println!("Engine: {}", cfg.engine.as_deref().unwrap_or("none installed"));
-    println!("Files:  {}", paths::home().display());
+    out!("Engine: {}", cfg.engine.as_deref().unwrap_or("none installed"));
+    out!("Files:  {}", paths::home().display());
     Ok(())
 }
 
 fn tune_cmd(
-    model: Option<String>,
+    model: Option<&str>,
     min_ctx: Option<u32>,
     max_ctx: Option<u32>,
     kv: Vec<String>,
@@ -504,16 +515,16 @@ fn tune_cmd(
     if let Some(st) = server::running() {
         bail!("{} is running; `ember stop` first (tuning needs the GPU to itself)", st.model);
     }
-    let m = models::resolve(&mut cfg, model.as_deref())?;
+    let m = models::resolve(&mut cfg, model)?;
     let (engine_name, eng) = engine::active(&mut cfg)?;
     let caps = engine::caps(&eng)?;
     if port_busy(cfg.port) {
         bail!("port {} is in use by another program; change \"port\" in ember's config", cfg.port);
     }
     let meta = gguf::read(&m.path)?;
-    let train = meta.ctx_train().unwrap_or(131072).min(u32::MAX as u64) as u32;
+    let train = u32::try_from(meta.ctx_train().unwrap_or(131_072)).unwrap_or(u32::MAX);
     let min_ctx = min_ctx.unwrap_or(cfg.min_ctx).min(train);
-    let max_ctx = max_ctx.unwrap_or(131072).min(train).max(min_ctx);
+    let max_ctx = max_ctx.unwrap_or(131_072).min(train).max(min_ctx);
     let kvs = if kv.is_empty() {
         let mut v = vec!["f16".to_string()];
         if caps.has("q8_0") {
@@ -535,15 +546,19 @@ fn tune_cmd(
     let vision = vision.unwrap_or_else(|| default_vision(&m));
     let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
 
-    eprintln!("Tuning {} on engine {engine_name}", m.name);
-    match &gpu {
-        Some(g) => eprintln!(
+    note!("Tuning {} on engine {engine_name}", m.name);
+    if let Some(g) = &gpu {
+        note!(
             "  GPU: {} - {} MiB, {} MiB used by other programs right now, {} MiB kept free",
-            g.name, g.total_mib, g.used_mib, cfg.safety_mib
-        ),
-        None => eprintln!("  GPU memory cannot be measured (no nvidia-smi): only speed and stability are compared"),
+            g.name,
+            g.total_mib,
+            g.used_mib,
+            cfg.safety_mib
+        );
+    } else {
+        note!("  GPU memory cannot be measured (no nvidia-smi): only speed and stability are compared");
     }
-    eprintln!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
+    note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
     let runner = tune::Runner {
         server: &eng.server,
@@ -568,17 +583,18 @@ fn tune_cmd(
     paths::save_json(&paths::tune_file(&m.name), &file)?;
     tune::print_table(&file.results, chosen, avail_mib);
     if file.results.first().is_some_and(|r| r.own_vram_mib.is_some_and(|own| gpu_unused(own, &m.path))) {
-        println!("\nwarning: {GPU_UNUSED}");
+        out!("\nwarning: {GPU_UNUSED}");
     }
     match chosen {
         Some(i) => {
             let r = &file.results[i];
-            println!("\nKept: {} at {:.1} tokens/s. `ember start` now uses it.", r.settings.label(), r.gen_tps);
-            if r.full_gpu() == Some(false) {
-                println!(
+            out!("\nKept: {} at {:.1} tokens/s. `ember start` now uses it.", r.settings.label(), r.gen_tps);
+            // only when even the plain run at the smallest context needed the CPU
+            if file.results.first().is_some_and(|first| first.full_gpu() == Some(false)) {
+                out!(
                     "Note: this model does not fit the GPU next to your other programs, so part of it runs on the CPU."
                 );
-                println!("      A smaller file of the same model (see `ember files <repo>`) will be much faster.");
+                out!("      A smaller file of the same model (see `ember files <repo>`) will be much faster.");
             }
             Ok(())
         }
@@ -592,9 +608,9 @@ fn need_running() -> Result<State> {
 
 fn bench() -> Result<()> {
     let st = need_running()?;
-    eprintln!("Measuring {} ...", st.model);
+    note!("Measuring {} ...", st.model);
     let s = tune::bench(st.port, &st.alias, false)?;
-    println!("{:.1} tokens/s generation, {:.0} tokens/s prompt reading  ({})", s.gen_tps(), s.prompt_tps(), st.label);
+    out!("{:.1} tokens/s generation, {:.0} tokens/s prompt reading  ({})", s.gen_tps(), s.prompt_tps(), st.label);
     Ok(())
 }
 
@@ -603,8 +619,9 @@ fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let n =
-            (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        let n = u32::from(chunk[0]) << 16
+            | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
+            | u32::from(*chunk.get(2).unwrap_or(&0));
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
         out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
@@ -640,20 +657,19 @@ fn ask(prompt: &str, images: &[PathBuf], max_tokens: u32) -> Result<()> {
     let text = msg["content"].as_str().unwrap_or("");
     if text.trim().is_empty() {
         // a reasoning model that ran out of tokens before answering
-        match msg["reasoning_content"].as_str() {
-            Some(thinking) => {
-                eprintln!(
-                    "(no answer yet: the model spent all {max_tokens} tokens thinking; raise --max-tokens. Its thinking:)"
-                );
-                println!("{thinking}");
-            }
-            None => println!("(empty answer)"),
+        if let Some(thinking) = msg["reasoning_content"].as_str() {
+            note!(
+                "(no answer yet: the model spent all {max_tokens} tokens thinking; raise --max-tokens. Its thinking:)"
+            );
+            out!("{thinking}");
+        } else {
+            out!("(empty answer)");
         }
     } else {
-        println!("{text}");
+        out!("{text}");
     }
     let s = tune::speed_of(&resp, began.elapsed());
-    eprintln!("\n[{:.0} tokens at {:.1} tokens/s; prompt {:.0} tokens]", s.gen_tokens, s.gen_tps(), s.prompt_tokens);
+    note!("\n[{:.0} tokens at {:.1} tokens/s; prompt {:.0} tokens]", s.gen_tokens, s.gen_tps(), s.prompt_tokens);
     Ok(())
 }
 
@@ -666,7 +682,7 @@ fn opencode_cmd(
 ) -> Result<()> {
     if remove {
         let (path, _) = opencode::write(&opencode::Change::Remove, config_dir)?;
-        println!("Removed ember from {}", path.display());
+        out!("Removed ember from {}", path.display());
         return Ok(());
     }
     let format = format.or_else(opencode::detect_format).ok_or_else(|| {
@@ -678,22 +694,22 @@ fn opencode_cmd(
     };
     let link = opencode::Link { alias: &st.alias, display: &st.model, port: st.port, ctx: st.ctx, vision: st.vision };
     let (path, lost_comments) = opencode::write(&opencode::Change::Link { link: &link, format, default }, config_dir)?;
-    println!("opencode is set up: {}", path.display());
+    out!("opencode is set up: {}", path.display());
     if lost_comments {
-        println!("  (comments in that file were dropped; the original is next to it as *.before-ember)");
+        out!("  (comments in that file were dropped; the original is next to it as *.before-ember)");
     }
-    println!("  agent \"ember\" uses model ember/{} and asks before running commands or editing files.", st.alias);
+    out!("  agent \"ember\" uses model ember/{} and asks before running commands or editing files.", st.alias);
     // opencode 1.x can be told which agent to open; 2.x opens its default agent
     let agent_flag = format == opencode::Format::V1;
     if default {
-        println!("  \"ember\" is now the agent opencode opens with (undo: `ember opencode --remove`).");
+        out!("  \"ember\" is now the agent opencode opens with (undo: `ember opencode --remove`).");
     } else if agent_flag {
-        println!(
+        out!(
             "  Use it with `opencode --agent ember`, or `ember opencode --launch`. Other agents keep their own rules."
         );
     } else {
-        println!("  In opencode, switch to the \"ember\" agent; other agents keep their own rules.");
-        println!("  To have opencode open on it directly: `ember opencode --default`.");
+        out!("  In opencode, switch to the \"ember\" agent; other agents keep their own rules.");
+        out!("  To have opencode open on it directly: `ember opencode --default`.");
     }
     if launch {
         let args: &[&str] = if agent_flag { &["--agent", "ember"] } else { &[] };
@@ -715,21 +731,14 @@ fn opencode_cmd(
 fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<()> {
     let hits = hf::search(query, uncensored, sort, limit)?;
     if hits.is_empty() {
-        println!("Nothing found.");
+        out!("Nothing found.");
         return Ok(());
     }
-    println!("{:<62}{:>11}{:>7}  {:<10}  images", "repository", "downloads", "likes", "updated");
+    out!("{:<62}{:>11}{:>7}  {:<10}  images", "repository", "downloads", "likes", "updated");
     for h in &hits {
-        println!(
-            "{:<62}{:>11}{:>7}  {:<10}  {}",
-            h.id,
-            h.downloads,
-            h.likes,
-            h.updated,
-            if h.images { "yes" } else { "" }
-        );
+        out!("{:<62}{:>11}{:>7}  {:<10}  {}", h.id, h.downloads, h.likes, h.updated, if h.images { "yes" } else { "" });
     }
-    println!("\nNext: `ember files <repository>` to see its files, `ember pull <repository> <quant>` to download.");
+    out!("\nNext: `ember files <repository>` to see its files, `ember pull <repository> <quant>` to download.");
     Ok(())
 }
 
@@ -744,7 +753,7 @@ fn files(repo: &str) -> Result<()> {
             models::Kind::Projector => "image projector (--vision)",
             models::Kind::Draft => "draft model (--draft)",
         };
-        println!("{:>10}  {:<72}  {kind}", http::human_size(f.size), f.path);
+        out!("{:>10}  {:<72}  {kind}", http::human_size(f.size), f.path);
     }
     Ok(())
 }
@@ -754,19 +763,19 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
     match cmd {
         EngineCmd::Install { tag, stable, backend, cuda, repo } => {
             let name = engine::install(&mut cfg, &engine::InstallOpts { repo, tag, stable, backend, cuda })?;
-            println!("Engine {name} is installed and active.");
+            out!("Engine {name} is installed and active.");
             if server::running().is_some() {
-                println!("The running model still uses the previous engine until you `ember stop` and `ember start`.");
+                out!("The running model still uses the previous engine until you `ember stop` and `ember start`.");
             }
-            println!("Settings measured on another engine may no longer be the best: run `ember tune` again.");
+            out!("Settings measured on another engine may no longer be the best: run `ember tune` again.");
         }
         EngineCmd::List => {
             if cfg.engines.is_empty() {
-                println!("No engine installed: `ember engine install`.");
+                out!("No engine installed: `ember engine install`.");
             }
             for (name, e) in &cfg.engines {
                 let active = if cfg.engine.as_deref() == Some(name) { "*" } else { " " };
-                println!("{active} {name:<28} {}  ({})", e.server.display(), e.source);
+                out!("{active} {name:<28} {}  ({})", e.server.display(), e.source);
             }
         }
         EngineCmd::Use { name } => {
@@ -775,15 +784,15 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
             }
             cfg.engine = Some(name.clone());
             cfg.save()?;
-            println!("Active engine: {name}");
+            out!("Active engine: {name}");
         }
         EngineCmd::Add { path, name } => {
             let name = engine::add(&mut cfg, &path, name)?;
-            println!("Engine {name} is registered and active.");
+            out!("Engine {name} is registered and active.");
         }
         EngineCmd::Remove { name } => {
             engine::remove(&mut cfg, &name)?;
-            println!("Removed {name}.");
+            out!("Removed {name}.");
         }
     }
     Ok(())
