@@ -29,8 +29,9 @@ case $target in
     ;;
 *apple*)
     # "-" signs without a certificate: an Apple chip runs nothing that is not signed at all
+    # 13.3 is what the llama.cpp builds for Mac need
     bundle --format app --bin-path "$built/ember" --icon assets/logo.icns --sign-identity - \
-        --category public.app-category.developer-tools
+        --min-macos 13.3 --category public.app-category.developer-tools
     disk=$out/disk
     mkdir "$disk"
     mv "$out/ember.app" "$disk/"

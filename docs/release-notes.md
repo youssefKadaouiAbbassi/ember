@@ -3,7 +3,7 @@ Run local AI models on your own GPU. **Now for Windows, Mac and Linux.** Downloa
 | Computer | File |
 |---|---|
 | Windows 11 (NVIDIA, AMD or Intel graphics) | `ember-setup.exe` |
-| Mac with an Apple chip (M1 or newer) | `ember-macos.dmg` |
+| Mac with an Apple chip (M1 or newer), macOS 13.3 or newer | `ember-macos.dmg` |
 | Linux x64 (NVIDIA, AMD or Intel graphics) | `ember-linux.AppImage` |
 
 ember is not signed by a company yet, so the first time:

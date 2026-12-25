@@ -16,7 +16,7 @@ Take the file for your computer from the [releases](https://github.com/youssefKa
 | Computer | File | Install |
 | --- | --- | --- |
 | Windows 11 x64 | `ember-setup.exe` | Double-click, press Install. No administrator needed. |
-| Mac with an Apple chip, macOS 13 or newer | `ember-macos.dmg` | Open it and drag ember to Applications. |
+| Mac with an Apple chip, macOS 13.3 or newer | `ember-macos.dmg` | Open it and drag ember to Applications. |
 | Linux x64 | `ember-linux.AppImage` | Make it executable (Properties, Permissions), then double-click. |
 
 ember is not signed by a company, so the first time your computer asks if you trust it:
