@@ -1,0 +1,54 @@
+# Install, update, remove
+
+[Back to the README](../README.md)
+
+## Opening it the first time
+
+ember is not signed with a paid certificate yet, so your system asks whether you trust it.
+
+- **Windows:** in the blue "Windows protected your PC" window, press "More info", then "Run anyway".
+- **macOS:** drag ember to Applications and open it once. Then open System Settings, Privacy & Security, and press
+  "Open Anyway".
+- **Linux:** make the AppImage executable (Properties, Permissions, or `chmod +x ember-linux.AppImage`).
+
+Every release lists the SHA-256 of its files on GitHub, if you want to compare.
+
+## The engine
+
+ember runs models with [llama.cpp](https://github.com/ggml-org/llama.cpp). The first Start downloads the build for your
+hardware and checks it: CUDA for NVIDIA (about 660 MB), Vulkan for AMD and Intel (about 30 MB), Metal for Apple chips
+(about 20 MB). Only your normal graphics driver has to be there. [How to change or update it](cli.md#updating-the-engine).
+
+## Updates
+
+When ember opens it asks GitHub whether there is a newer version and shows an "Update to ..." button if so. It installs
+only when you press it (or run `ember update`), checks the download first, and keeps models and settings. A model that is
+running goes on running. Nothing looks for updates while ember is closed.
+
+## Remove it
+
+- **Windows:** Settings, Installed apps. That stops the model and asks whether to delete the downloaded models too.
+- **macOS and Linux:** press Stop, delete the app, then delete its folder below.
+
+## Files and settings
+
+Everything lives in one folder. Deleting that folder removes ember's engines, downloads and settings;
+model files you registered from elsewhere are not touched.
+
+| System | Folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\ember` |
+| macOS | `~/Library/Application Support/ember` |
+| Linux | `~/.local/share/ember` |
+
+The environment variable `EMBER_HOME` puts it somewhere else.
+
+`config.json` in that folder:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | 9931 | Port of the local API |
+| `safety_mib` | 512 | GPU memory that must stay free after the model is loaded |
+| `min_ctx` | 16384 | Smallest context ember will pick |
+| `gpu_index` | 0 | Which NVIDIA card (as numbered by `nvidia-smi`) |
+| `models[].extra_args` | `[]` | Extra `llama-server` arguments always used for that model |
