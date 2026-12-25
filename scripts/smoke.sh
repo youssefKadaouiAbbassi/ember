@@ -17,8 +17,8 @@ trap '"$ember" stop >/dev/null 2>&1 || true' EXIT
 "$ember" ask --max-tokens 40 "Say hello in one short sentence."
 "$ember" stop
 [[ $("$ember" status) == *"Nothing is running"* ]]
-if [[ $(uname) == MINGW* ]]; then left=$(tasklist | grep -ci llama-server || true); else left=$(pgrep -fc "$EMBER_HOME.*llama-server" || true); fi
-[[ $left == 0 ]] || { echo "an engine is still running"; exit 1; }
+if [[ $(uname) == MINGW* ]]; then left=$(tasklist | grep -i llama-server || true); else left=$(pgrep -f "$EMBER_HOME.*llama-server" || true); fi
+[[ -z $left ]] || { echo "an engine is still running"; exit 1; }
 
 if [[ -n $shot ]]; then
     "$ember" &
