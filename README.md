@@ -108,7 +108,10 @@ scripts/bundle.sh         # the package for your system, in dist/
 Before a pull request:
 
 ```bash
-cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test && cargo deny check
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo deny check
 ```
 
 ## Built with
