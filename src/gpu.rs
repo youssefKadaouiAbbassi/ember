@@ -3,10 +3,10 @@
 //! the "shared" memory a process spilled into when the card ran out.
 
 use crate::paths::Config;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gpu {
@@ -34,12 +34,21 @@ pub fn parse_smi(line: &str) -> Option<Gpu> {
 
 /// The GPU models run on. `index` counts NVIDIA cards. None when nothing can tell.
 pub fn query(index: u32) -> Option<Gpu> {
+    query_since(index, Duration::ZERO)
+}
+
+/// For a display that asks all the time: where only the engine can tell, its answer may be 10 s old.
+pub fn glance(index: u32) -> Option<Gpu> {
+    query_since(index, Duration::from_secs(10))
+}
+
+fn query_since(index: u32, age: Duration) -> Option<Gpu> {
     if cfg!(target_os = "macos") {
         return mac();
     }
     nvidia(index).or_else(|| {
         let cfg = Config::load().ok()?;
-        ask_engine(&cfg.engines.get(cfg.engine.as_ref()?)?.server)
+        ask_engine(&cfg.engines.get(cfg.engine.as_ref()?)?.server, age)
     })
 }
 
@@ -81,15 +90,24 @@ fn shared_with_gpu(total_mib: u64, available_mib: u64) -> Gpu {
     Gpu { name: "Apple GPU".into(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
 }
 
-/// What the engine says about the card it would use: an AMD or Intel one, through Vulkan.
-fn ask_engine(server: &Path) -> Option<Gpu> {
-    let out = crate::proc::command(server).arg("--list-devices").output().ok()?;
-    let mut gpu = parse_devices(&String::from_utf8_lossy(&out.stdout))?;
-    // on Windows the engine is told what it may use, not what other programs hold
-    if let Some(used) = adapters_used_mib() {
-        gpu.used_mib = used.min(gpu.total_mib);
-    }
-    Some(gpu)
+/// What the engine says about the card it would use: an AMD or Intel one, through Vulkan. It has
+/// to load its whole GPU part for that, so an answer up to `age` old is used again.
+fn ask_engine(server: &Path, age: Duration) -> Option<Gpu> {
+    static LAST: Mutex<Option<(PathBuf, Instant, Option<Gpu>)>> = Mutex::new(None);
+    // on Windows the engine is told what it may use, not what other programs hold: only the card
+    // itself is taken from it, and that does not change
+    let used = adapters_used_mib();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = last.as_ref().filter(|(of, at, _)| of == server && (used.is_some() || at.elapsed() < age));
+    let gpu = if let Some((_, _, gpu)) = known {
+        gpu.clone()
+    } else {
+        let out = crate::proc::command(server).arg("--list-devices").output().ok()?;
+        let gpu = parse_devices(&String::from_utf8_lossy(&out.stdout));
+        *last = Some((server.into(), Instant::now(), gpu.clone()));
+        gpu
+    };
+    gpu.map(|gpu| Gpu { used_mib: used.map_or(gpu.used_mib, |used| used.min(gpu.total_mib)), ..gpu })
 }
 
 /// The first line like `  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 15006 MiB free)`.
@@ -245,6 +263,25 @@ mod tests {
         let g = parse_devices(list).unwrap();
         assert_eq!((g.name.as_str(), g.total_mib, g.used_mib), ("AMD Radeon RX 7800 XT (RADV NAVI32)", 16368, 1362));
         assert_eq!(parse_devices("Available devices:\n  (none)\n"), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_display_does_not_start_the_engine_for_every_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ember-ask-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (server, asked) = (dir.join("llama-server"), dir.join("asked"));
+        let script = "#!/bin/sh\necho x >> \"${0%/*}/asked\"\necho '  Vulkan0: Card (100 MiB, 60 MiB free)'\n";
+        std::fs::write(&server, script).unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ask = |age| ask_engine(&server, Duration::from_secs(age)).unwrap().used_mib;
+        let times = || std::fs::read_to_string(&asked).unwrap().lines().count();
+        assert_eq!([ask(10), ask(10), ask(10)], [40; 3]);
+        assert_eq!(times(), 1);
+        ask(0);
+        assert_eq!(times(), 2, "Start and Stop need the memory of right now");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -354,11 +354,11 @@ pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String
 }
 
 pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
-    if !cfg.engines.contains_key(name) {
-        bail!("no engine named {name}");
-    }
+    let Some(engine) = cfg.engines.get(name) else { bail!("no engine named {name}") };
     let dir = paths::engines_dir().join(name);
-    if dir.starts_with(paths::engines_dir()) && dir.is_dir() {
+    // only the folder of one engine: a name like "" or ".." would reach all of them
+    let one = dir.parent() == Some(&paths::engines_dir()) && dir.file_name().is_some_and(|n| n == name);
+    if one && engine.server.starts_with(&dir) && dir.is_dir() {
         std::fs::remove_dir_all(&dir).with_context(|| format!("cannot delete {}", dir.display()))?;
     }
     *cfg = Config::update(|c| {
@@ -389,6 +389,29 @@ pub fn active(cfg: &mut Config, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_engine_deletes_only_its_own_folder() {
+        let home = std::env::temp_dir().join(format!("ember-remove-engine-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        let entry = |server| EngineEntry { server, tag: "t".into(), source: "s".into() };
+        let own = paths::engines_dir().join("b1-cuda");
+        std::fs::create_dir_all(&own).unwrap();
+        let mut cfg = Config::update(|c| {
+            for name in ["", "..", ".", "b1-cuda"] {
+                c.engines.insert(name.into(), entry(own.join("llama-server")));
+            }
+        })
+        .unwrap();
+        for name in ["", "..", "."] {
+            remove(&mut cfg, name).unwrap();
+            assert!(own.is_dir(), "{name:?} deleted another engine");
+        }
+        remove(&mut cfg, "b1-cuda").unwrap();
+        assert!(!own.exists() && paths::engines_dir().is_dir());
+        std::fs::remove_dir_all(home).unwrap();
+        paths::test_home::set(None);
+    }
 
     fn names() -> Vec<String> {
         [

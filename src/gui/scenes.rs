@@ -140,6 +140,7 @@ fn loading(s: &mut AppState) {
 
 fn engine() -> State {
     State {
+        born: None,
         pid: 4242,
         port: 9931,
         model: MUSE.into(),
@@ -148,7 +149,6 @@ fn engine() -> State {
         ctx: 65536,
         label: "ctx 65536 kv f16 +draft".into(),
         vision: true,
-        args: Vec::new(),
         started_unix: STARTED_UNIX,
         log: "server.log".into(),
         own_mib: Some(ENGINE_MIB),

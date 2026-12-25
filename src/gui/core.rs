@@ -118,7 +118,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         max_ctx,
         name: model.name.clone(),
         file: model.path.display().to_string(),
-        size_bytes: std::fs::metadata(&model.path).map_or(0, |m| m.len()),
+        size_bytes: hf::size_of(&model.path),
         images: model.mmproj.as_deref().map(file_name),
         drafter: model.draft.as_deref().map(file_name),
         found_images: model.mmproj.clone().or(found_images).as_deref().map(file_name),
@@ -173,7 +173,7 @@ impl Core for RealCore {
         let gpu_index = Config::load().map_or(0, |c| c.gpu_index);
         let running = server::running();
         Reading {
-            gpu: gpu::query(gpu_index),
+            gpu: gpu::glance(gpu_index),
             live: running.as_ref().and_then(|st| server::live(st.port)),
             answered_tps: running.as_ref().and_then(|st| server::last_speed(&st.log)),
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),
@@ -254,16 +254,7 @@ impl Core for RealCore {
     }
 
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
-        let req = StartRequest {
-            model: Some(model.to_string()),
-            ctx: None,
-            kv: None,
-            spec: None,
-            vision: None,
-            port: None,
-            extra: Vec::new(),
-            without_draft,
-        };
+        let req = StartRequest { model: Some(model.to_string()), without_draft, ..Default::default() };
         run::start(&req, cancel, on)
     }
 

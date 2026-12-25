@@ -1,4 +1,4 @@
-Run local AI models on your own GPU. **Now for Windows, Mac and Linux.** Download the file for your computer:
+Run local AI models on your own GPU. For Windows, Mac and Linux. Download the file for your computer:
 
 | Computer | File |
 |---|---|
@@ -12,15 +12,17 @@ ember is not signed by a company yet, so the first time:
 - **Mac:** drag ember to Applications and open it. When macOS refuses, open System Settings, Privacy & Security, and press "Open Anyway".
 - **Linux:** make the file executable (Properties, Permissions), then open it.
 
-Already have ember on Windows? Open it and press "Update to ...".
+Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- AMD and Intel graphics cards, and Macs. ember fetches the right engine for your card by itself.
-- Editing code is much faster: text that repeats what is already in the chat is now guessed for free. Rewriting a file went from 185 to 350 tokens per second with a drafter, and from 20 to 209 without one (Muse Glimmer 30B on an RTX 4060 Ti). New text runs at the same speed as before.
-- Updates with one click on Mac and Linux too.
-- An engine download that was cancelled halfway no longer counts as installed, and every engine download is checked before it is used.
-- Stop, then Start again quickly no longer shows a false failure.
-- A model that does not fit beside its drafter starts without the drafter instead of running slowly.
-- Stopping no longer touches a llama-server you started yourself.
-- With the window closed to the tray, ember does far less in the background.
+- About 50% more context with a drafter, at the same speed: 52K instead of 35K tokens for Muse Glimmer 30B on a 16 GB card.
+- On AMD and Intel cards, ember no longer starts the engine every two seconds to read the memory.
+- Works behind a proxy. Before, a start waited 15 minutes and failed.
+- A model that was tuned starts again after its images are switched on or off.
+- An opencode config that cannot be read is left alone, and the first backup of it is never overwritten.
+- Stop also stops an engine you added yourself, whatever its file is called.
+- On Linux, updating never touches another AppImage that ember was started from.
+- Two embers can no longer damage one download, and a resumed download shows its progress at once.
+- With several NVIDIA cards, `gpu_index` in the settings now also chooses the card the model runs on.
+- Models and engines with names in other alphabets, and models that come in several files, are handled correctly.

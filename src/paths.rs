@@ -3,6 +3,7 @@
 use crate::memory::MemoryReport;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,7 @@ fn state_file() -> PathBuf {
 }
 
 /// Lowercase letters, digits and dashes only: safe as a file name, an API alias and a config key.
+/// Letters of other alphabets become a short code, so that two such names stay two names.
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -81,7 +83,12 @@ pub fn slug(s: &str) -> String {
             out.push('-');
         }
     }
-    out.trim_matches('-').to_string()
+    let out = out.trim_matches('-');
+    if out.is_empty() || s.chars().any(|c| !c.is_ascii() && c.is_alphanumeric()) {
+        let code = Sha256::digest(s).iter().take(4).fold(0u32, |n, byte| n << 8 | u32::from(*byte));
+        return format!("{out}-{code:08x}").trim_start_matches('-').to_string();
+    }
+    out.to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -140,6 +147,9 @@ impl Default for Config {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct State {
     pub pid: u32,
+    /// When that process started. None: written by an ember up to 0.2.0-alpha.10.
+    #[serde(default)]
+    pub born: Option<u64>,
     pub port: u16,
     pub model: String,
     pub alias: String,
@@ -147,7 +157,6 @@ pub struct State {
     pub ctx: u32,
     pub label: String,
     pub vision: bool,
-    pub args: Vec<String>,
     pub started_unix: u64,
     pub log: PathBuf,
     /// GPU memory the engine took when it loaded (MiB), other programs excluded.
@@ -234,6 +243,9 @@ mod tests {
     fn slug_is_safe_for_files_and_aliases() {
         assert_eq!(slug("Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M"), "muse-glimmer-1.5-30b-uncensored-q3-k-m");
         assert_eq!(slug("  a//b  "), "a-b");
+        let (one, other) = (slug("модель-Q4"), slug("другая-Q4"));
+        assert!(one.starts_with("q4-") && one != other, "{one} {other}");
+        assert!(!slug("模型").is_empty() && !slug("..//").contains('/'));
     }
 
     #[test]

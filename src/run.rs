@@ -57,8 +57,14 @@ pub fn default_vision(m: &ModelEntry) -> Vision {
     if m.mmproj.is_some() { Vision::Cpu } else { Vision::Off }
 }
 
+/// Images may have been switched on or off since the model was measured.
+fn vision_now(measured: Vision, m: &ModelEntry) -> Vision {
+    if (measured == Vision::Off) == m.mmproj.is_none() { measured } else { default_vision(m) }
+}
+
+/// All parts of a model that comes in several files.
 fn size_mib(model: &Path) -> u64 {
-    std::fs::metadata(model).map_or(0, |m| m.len() >> 20)
+    crate::hf::size_of(model) >> 20
 }
 
 /// True when the model took far less GPU memory than its file size: it is running on the CPU.
@@ -111,11 +117,12 @@ pub fn pick_settings(
             ctx: best.settings.ctx,
             kv: best.settings.kv.clone(),
             spec: Spec::None,
-            vision: best.settings.vision,
+            vision: vision_now(best.settings.vision, model),
         };
         return Ok((plain, None));
     }
-    Ok((best.settings.clone(), Some(best.clone())))
+    let settings = Settings { vision: vision_now(best.settings.vision, model), ..best.settings.clone() };
+    Ok((settings, Some(best.clone())))
 }
 
 impl StartRequest {
@@ -200,9 +207,10 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         note(&format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label()));
         on(Event::Step(Step::LoadingModel));
         let began = Instant::now();
-        let mut child = server::spawn(&eng.server, &args, &log, true)?;
+        let mut child = server::spawn(&eng.server, &args, &log, cfg.gpu_index, true)?;
         let mut state = State {
             pid: child.id(),
+            born: server::born(child.id()),
             port,
             model: m.name.clone(),
             alias: alias.clone(),
@@ -210,7 +218,6 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
             ctx: settings.ctx,
             label: settings.label(),
             vision: settings.vision != Vision::Off,
-            args,
             started_unix: now_unix(),
             log: log.clone(),
             own_mib: None,
@@ -348,6 +355,7 @@ impl Attempt {
 pub fn stop() -> Result<Stopped> {
     let cfg = Config::load()?;
     let before = gpu::query(cfg.gpu_index);
+    let held = State::load().ok().flatten().and_then(|s| s.own_mib).unwrap_or(1000);
     let killed = server::stop_all()?;
     if killed.is_empty() {
         return Ok(Stopped { killed, before: before.clone(), after: before });
@@ -355,8 +363,10 @@ pub fn stop() -> Result<Stopped> {
     // the driver returns the memory a moment after the process is gone
     let mut after = gpu::query(cfg.gpu_index);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5)
-        && after.as_ref().zip(before.as_ref()).is_some_and(|(a, b)| a.used_mib + 500 > b.used_mib)
+    // a Mac does not show it: what its GPU may not have counts as in use all the time
+    while cfg!(not(target_os = "macos"))
+        && start.elapsed() < Duration::from_secs(5)
+        && after.as_ref().zip(before.as_ref()).is_some_and(|(a, b)| a.used_mib + (held / 2).min(500) > b.used_mib)
     {
         std::thread::sleep(Duration::from_millis(300));
         after = gpu::query(cfg.gpu_index);
@@ -409,6 +419,20 @@ mod tests {
         assert_eq!((s.spec, r.unwrap().gen_tps), (Spec::None, 21.0));
         let (s, r) = pick_settings(&cfg, &m, Some(&t), Some(16000), false).unwrap();
         assert_eq!((s.spec, r.unwrap().gen_tps), (Spec::Draft, 40.0));
+    }
+
+    #[test]
+    fn images_switched_on_or_off_after_the_measuring_count() {
+        let cfg = Config::default();
+        let without = entry(std::path::Path::new("/m/model.gguf"));
+        let with = ModelEntry { mmproj: Some("/m/mmproj.gguf".into()), ..without.clone() };
+        for (measured, model, want) in
+            [(Vision::Cpu, &without, Vision::Off), (Vision::Off, &with, Vision::Cpu), (Vision::Gpu, &with, Vision::Gpu)]
+        {
+            let mut one = result(Spec::None, 20.0);
+            one.settings.vision = measured;
+            assert_eq!(pick_settings(&cfg, model, Some(&tuned(vec![one])), None, false).unwrap().0.vision, want);
+        }
     }
 
     #[test]
@@ -465,16 +489,7 @@ mod tests {
     #[test]
     fn repeats_are_guessed_unless_something_else_was_asked_for() {
         let caps = Caps::from_help("--spec-type none,draft-dflash,ngram-mod");
-        let req = |spec| StartRequest {
-            model: None,
-            ctx: None,
-            kv: None,
-            spec,
-            vision: None,
-            port: None,
-            extra: Vec::new(),
-            without_draft: false,
-        };
+        let req = |spec| StartRequest { spec, ..Default::default() };
         let pick = |spec, drafter| req(None).guessing(spec, drafter, &caps);
         assert_eq!([pick(Spec::None, false), pick(Spec::Draft, true)], [Spec::Ngram, Spec::Draft]);
         assert_eq!(pick(Spec::Draft, false), Spec::Ngram, "its drafter did not fit");

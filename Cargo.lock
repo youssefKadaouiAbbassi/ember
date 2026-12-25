@@ -313,9 +313,10 @@ dependencies = [
 
 [[package]]
 name = "ember"
-version = "0.2.0-alpha.10"
+version = "0.2.0-alpha.11"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "flate2",
  "libc",

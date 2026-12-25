@@ -60,6 +60,12 @@ Windows and Mac, and `ember update` from alpha.9 to alpha.10 on Windows, Mac and
 Windows with a GPU (GitHub's Windows machine has none).
 Next: nothing asked. Later: "Open opencode" button, engine update button, settings dialog, measuring inside Start.
 
+alpha.11: three fresh agents (speed, app, bugs) went over everything; 11 bugs and 4 app findings fixed, and
+`--spec-draft-n-ubatch 256` gives a drafter 52K context instead of 35K. Measured but not taken: `q8_0` context cache (twice
+the context, quality not measured: the owner's call); shorter `ngram-mod` matches (most edits faster, one 29% slower);
+`--checkpoint-min-step 1024` (12 s instead of 19 s after an old message changes, up to 3.8 GB of system RAM). Scripts and logs:
+`/home/izno/.cache/ember-smoke/moved/agent-speed`. `cargo test` does not rebuild `target/debug/ember`: run `cargo build`.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release

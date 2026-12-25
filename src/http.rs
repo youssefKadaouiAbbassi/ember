@@ -26,6 +26,11 @@ pub fn agent(secs: u64) -> ureq::Agent {
     builder().timeout_global(Some(Duration::from_secs(secs))).build().into()
 }
 
+/// For the engine on this computer, which a proxy cannot reach.
+pub fn local_agent(secs: u64) -> ureq::Agent {
+    builder().timeout_global(Some(Duration::from_secs(secs))).proxy(None).build().into()
+}
+
 /// For large downloads: no overall limit, only a limit on waiting for the response to start.
 fn download_agent() -> ureq::Agent {
     builder().timeout_recv_response(Some(Duration::from_secs(60))).build().into()
@@ -144,8 +149,7 @@ fn read_apart(mut reader: impl Read + Send + 'static) -> Receiver<std::io::Resul
 }
 
 /// Hashes what is already on disk, so that the final checksum covers the whole file.
-fn hash_file(path: &Path, hasher: &mut Sha256, cancel: &Cancel) -> Result<()> {
-    let mut file = std::fs::File::open(path)?;
+fn hash_file(file: &mut std::fs::File, hasher: &mut Sha256, cancel: &Cancel) -> Result<()> {
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = file.read(&mut buf)?;
@@ -211,10 +215,15 @@ pub fn download(
     let total = if complete { Some(have) } else { resp.body().content_length().map(|n| n + have) };
 
     let mut hasher = Sha256::new();
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
+    // the window and a terminal may both fetch it: writing side by side would ruin the file
+    if file.try_lock().is_err() || file.metadata()?.len() < have {
+        bail!("{} is already being downloaded by another ember", dest.display());
+    }
     if have > 0 {
-        hash_file(&part, &mut hasher, cancel)?;
+        // told first: reading many gigabytes again takes a while
         progress(have, total.unwrap_or(0).max(have + 1));
+        hash_file(&mut file, &mut hasher, cancel)?;
         file.seek(std::io::SeekFrom::End(0))?;
     } else {
         file.set_len(0)?;
@@ -383,5 +392,20 @@ mod tests {
         let err = download(&url, &dest, None, Some(ABC), &Cancel::default(), &|_, _| {}).unwrap_err();
         assert!(err.to_string().contains("damaged"), "{err}");
         assert!(!dest.exists() && !dest.with_extension("bin.part").exists());
+    }
+
+    #[test]
+    fn a_file_another_ember_is_fetching_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("ember-two-downloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dest, part) = (dir.join("file.bin"), dir.join("file.bin.part"));
+        std::fs::write(&part, "theirs").unwrap();
+        let theirs = std::fs::OpenOptions::new().append(true).open(&part).unwrap();
+        theirs.lock().unwrap();
+        let why = download(&serve(), &dest, None, Some("0"), &Cancel::default(), &|_, _| {}).unwrap_err();
+        assert!(why.to_string().contains("another ember"), "{why}");
+        drop(theirs);
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "theirs");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

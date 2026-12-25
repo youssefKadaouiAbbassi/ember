@@ -60,8 +60,16 @@ mod elsewhere {
             let exe = std::env::current_exe().ok()?;
             exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
         } else {
-            std::env::var_os("APPIMAGE").map(PathBuf::from)
+            let var = |name| std::env::var_os(name).map(PathBuf::from);
+            own_appimage(&std::env::current_exe().ok()?, var("APPIMAGE")?, &var("APPDIR")?)
         }
+    }
+
+    /// A program started from another `AppImage`, a terminal or an editor, inherits that one's
+    /// variables: they are only ember's when it runs from the unpacked `folder` they name.
+    fn own_appimage(exe: &Path, image: PathBuf, folder: &Path) -> Option<PathBuf> {
+        let folder = folder.canonicalize().ok()?;
+        exe.canonicalize().ok()?.starts_with(folder).then_some(image)
     }
 
     pub fn runs_installed() -> bool {
@@ -143,8 +151,17 @@ mod elsewhere {
 
     #[cfg(test)]
     mod tests {
-        use super::swap_folder;
+        use super::{own_appimage, swap_folder};
         use std::fs;
+
+        #[test]
+        fn another_programs_appimage_is_not_embers() {
+            let exe = std::env::current_exe().unwrap();
+            let image = std::path::PathBuf::from("/apps/Some.AppImage");
+            assert_eq!(own_appimage(&exe, image.clone(), exe.parent().unwrap()), Some(image.clone()));
+            assert_eq!(own_appimage(&exe, image.clone(), &exe.with_extension("gone")), None);
+            assert_eq!(own_appimage(&exe, image, &std::env::temp_dir().join("..").join("usr")), None);
+        }
 
         #[test]
         fn the_new_app_takes_the_place_of_the_old_one() {

@@ -4,6 +4,8 @@ on:
   pull_request:
   workflow_dispatch:
   push:
+    # a tag can only use the build cache of main
+    branches: [main]
     tags: ["v*"]
 
 permissions:

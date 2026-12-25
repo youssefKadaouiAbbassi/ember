@@ -249,6 +249,11 @@ pub fn parts_of(model: &Path) -> Vec<PathBuf> {
     })
 }
 
+/// Bytes of a model on disk, all its parts together.
+pub fn size_of(model: &Path) -> u64 {
+    parts_of(model).iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
 fn folder_of(repo: &str) -> PathBuf {
     paths::models_dir().join(repo.replace('/', "--"))
 }

@@ -40,6 +40,7 @@ mod tune;
 mod update;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use events::{Cancel, Event};
 use paths::{Config, State};
@@ -576,22 +577,6 @@ fn bench() -> Result<()> {
     Ok(())
 }
 
-/// Standard base64 with padding, for sending images to the model.
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = u32::from(chunk[0]) << 16
-            | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
-
 fn ask(prompt: &str, images: &[PathBuf], max_tokens: u32) -> Result<()> {
     let st = need_running()?;
     if !images.is_empty() && !st.vision {
@@ -610,7 +595,7 @@ fn ask(prompt: &str, images: &[PathBuf], max_tokens: u32) -> Result<()> {
         };
         let data = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         content
-            .push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{}", base64(&data))}}));
+            .push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&data))}}));
     }
     let body = json!({"model": st.alias, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "stream": false});
     let began = Instant::now();
@@ -788,21 +773,5 @@ mod tests {
     #[test]
     fn commands_still_parse() {
         assert!(matches!(Cli::try_parse_from(["ember", "stop"]).unwrap().cmd, Some(Cmd::Stop)));
-    }
-
-    #[test]
-    fn base64_matches_the_standard_vectors() {
-        let cases = [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(super::base64(input.as_bytes()), want);
-        }
     }
 }

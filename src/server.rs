@@ -157,6 +157,11 @@ pub fn build_args(
             } else if caps.has("draft-simple") {
                 push(&["--spec-type", &with_repeats(caps, "draft-simple")]);
             }
+            if caps.has("--spec-draft-n-ubatch") {
+                // half the usual working memory, at the same speed: Muse `IQ3_S` with its drafter gets
+                // 52K of context instead of 35K on a 16 GB card
+                push(&["--spec-draft-n-ubatch", "256"]);
+            }
             if s.spec == Spec::DraftCpu {
                 push(&[if caps.has("--spec-draft-ngl") { "--spec-draft-ngl" } else { "-ngld" }, "0"]);
             }
@@ -168,7 +173,7 @@ pub fn build_args(
 
 /// Start llama-server. `alone`: it keeps running after ember exits and has no window; otherwise
 /// Ctrl+C in the terminal ends it together with ember.
-pub fn spawn(server: &Path, args: &[String], log: &Path, alone: bool) -> Result<Child> {
+pub fn spawn(server: &Path, args: &[String], log: &Path, gpu_index: u32, alone: bool) -> Result<Child> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -176,6 +181,10 @@ pub fn spawn(server: &Path, args: &[String], log: &Path, alone: bool) -> Result<
     let dir = server.parent().unwrap_or(Path::new("."));
     let mut cmd = if alone { crate::proc::command(server) } else { crate::proc::interactive(server) };
     cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    if gpu_index > 0 {
+        // the card whose memory ember reads, numbered the way nvidia-smi does
+        cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID").env("CUDA_VISIBLE_DEVICES", gpu_index.to_string());
+    }
     #[cfg(windows)]
     if alone {
         use std::os::windows::process::CommandExt;
@@ -225,7 +234,7 @@ pub fn log_tail(log: &Path, lines: usize) -> String {
 }
 
 pub fn healthy(port: u16) -> bool {
-    crate::http::agent(3)
+    crate::http::local_agent(3)
         .get(&format!("http://127.0.0.1:{port}/health"))
         .call()
         .is_ok_and(|r| r.status().as_u16() == 200)
@@ -297,7 +306,7 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
 }
 /// Ask the running engine. `None` when it does not answer in 2 s or says something else.
 pub fn live(port: u16) -> Option<Live> {
-    let mut resp = crate::http::agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;
+    let mut resp = crate::http::local_agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;
     parse_slots(&resp.body_mut().read_json::<Value>().ok()?)
 }
 /// Turns successive `Live` samples into tokens per second.
@@ -358,7 +367,7 @@ pub fn parse_offload(log_text: &str) -> Option<(u32, u32)> {
 /// One chat request to the running model.
 pub fn chat(port: u16, body: &Value, timeout_secs: u64) -> Result<Value> {
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let mut resp = crate::http::agent(timeout_secs)
+    let mut resp = crate::http::local_agent(timeout_secs)
         .post(&url)
         .send_json(body)
         .context("the model server did not answer (it may have crashed)")?;
@@ -383,13 +392,28 @@ fn is_server(exe: Option<&Path>) -> bool {
     exe.and_then(|p| p.file_stem()).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("llama-server"))
 }
 
+/// When a process started, in seconds since 1970. With its number this names one process for good.
+pub fn born(pid: u32) -> Option<u64> {
+    let pid = Pid::from_u32(pid);
+    system_with(Some(&[pid])).ok()?.process(pid).map(sysinfo::Process::start_time)
+}
+
+/// Whether `proc` is the engine ember recorded, and not a later process with its number. An engine
+/// the user added can have any file name, so its start time decides. None: that cannot be told.
+fn is_recorded(proc: &sysinfo::Process, state: &State) -> Option<bool> {
+    match state.born {
+        Some(born) => Some(proc.start_time().abs_diff(born) <= 2),
+        None => proc.exe().map(|exe| is_server(Some(exe))),
+    }
+}
+
 /// The recorded server, if its process is still alive.
 pub fn running() -> Option<State> {
     let state = State::load().ok()??;
     let pid = Pid::from_u32(state.pid);
     let alive = match system_with(Some(&[pid])) {
         // a process whose program cannot be read only counts if the server answers on its port
-        Ok(sys) => sys.process(pid).is_some_and(|p| is_server(p.exe()) || (p.exe().is_none() && healthy(state.port))),
+        Ok(sys) => sys.process(pid).is_some_and(|p| is_recorded(p, &state).unwrap_or_else(|| healthy(state.port))),
         Err(_) => healthy(state.port),
     };
     if !alive {
@@ -403,7 +427,7 @@ pub fn running() -> Option<State> {
 /// the user runs from an engine that was only added is not touched. Returns their PIDs.
 pub fn stop_all() -> Result<Vec<u32>> {
     let engines = paths::engines_dir();
-    let recorded = State::load().ok().flatten().map(|s| s.pid);
+    let recorded = State::load().ok().flatten();
     let sys = system_with(None)?;
     let mut killed = Vec::new();
     for (pid, proc) in sys.processes() {
@@ -413,8 +437,8 @@ pub fn stop_all() -> Result<Vec<u32>> {
         }
         let exe = proc.exe();
         let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&engines));
-        let is_recorded = recorded == Some(pid.as_u32()) && (is_server(exe) || exe.is_none());
-        if ours || is_recorded {
+        let started = recorded.as_ref().is_some_and(|s| s.pid == pid.as_u32() && is_recorded(proc, s) != Some(false));
+        if ours || started {
             #[cfg(unix)]
             proc.kill_with(sysinfo::Signal::Term);
             #[cfg(not(unix))]
@@ -468,6 +492,41 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn an_added_engine_is_stopped_whatever_its_file_is_called() {
+        let home = std::env::temp_dir().join(format!("ember-added-engine-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        let child = crate::proc::command("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let state = |born| State {
+            pid,
+            born,
+            port: 1,
+            model: "m".into(),
+            alias: "m".into(),
+            engine: "mine".into(),
+            ctx: 1,
+            label: String::new(),
+            vision: false,
+            started_unix: 0,
+            log: "log".into(),
+            own_mib: None,
+            report: None,
+            host_mib: 0,
+        };
+        state(Some(1)).save().unwrap();
+        assert!(running().is_none(), "a later process with the same number");
+        assert_eq!(stop_all().unwrap(), [0u32; 0]);
+        state(born(pid)).save().unwrap();
+        assert_eq!(running().map(|s| s.pid), Some(pid));
+        let waiting = reap(child);
+        assert_eq!(stop_all().unwrap(), [pid]);
+        waiting.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        paths::test_home::set(None);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_reaped_child_leaves_the_process_list_once_it_is_killed() {
         let child = crate::proc::command("sleep").arg("60").spawn().unwrap();
         let pid = Pid::from_u32(child.id());
@@ -481,8 +540,11 @@ mod tests {
     #[test]
     fn a_drafter_and_repeats_work_together_where_the_engine_can() {
         let s = Settings { ctx: 32768, kv: "f16".into(), spec: Spec::Draft, vision: Vision::Off };
-        let caps = Caps::from_help(format!("{HELP}  comma-separated list of types of speculative decoding to use\n"));
+        let caps = Caps::from_help(format!(
+            "{HELP}  comma-separated list of types of speculative decoding to use\n--spec-draft-n-ubatch N\n"
+        ));
         assert!(args(&caps, &s).contains("--spec-type draft-dflash,ngram-mod "));
+        assert!(args(&caps, &s).contains("--spec-draft-n-ubatch 256"));
     }
 
     #[test]

@@ -303,7 +303,11 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
             };
             (value, lost, Some(text))
         }
-        _ => (json!({}), false, None),
+        Ok(_) => (json!({}), false, None),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => (json!({}), false, None),
+        Err(why) => {
+            return Err(why).with_context(|| format!("cannot read {}; it was left as it is", path.display()));
+        }
     };
     let before = root.clone();
     let updated = match change {
@@ -320,11 +324,11 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
         return Ok(Written { path, lost_comments: false, changed: false });
     }
     // a file ember wrote before is not the user's own: it must not replace their backup
+    let mut backup = path.clone().into_os_string();
+    backup.push(".before-ember");
     if let Some(text) = text
-        && (lost_comments || !take_out(&mut before.clone()))
+        && (lost_comments || (!Path::new(&backup).exists() && !take_out(&mut before.clone())))
     {
-        let mut backup = path.clone().into_os_string();
-        backup.push(".before-ember");
         std::fs::write(&backup, &text).with_context(|| format!("cannot back up {}", path.display()))?;
     }
     paths::save_json(&path, &updated)?;
@@ -336,6 +340,26 @@ mod tests {
     use super::*;
 
     const LINK: Link = Link { alias: "muse-q3", display: "Muse Q3", port: 9931, ctx: 32768, vision: true };
+
+    #[test]
+    fn a_config_that_cannot_be_read_and_the_first_backup_are_left_alone() {
+        let dir = std::env::temp_dir().join(format!("ember-opencode-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, backup) = (dir.join("opencode.json"), dir.join("opencode.json.before-ember"));
+        let add = || write(&Change::Link { link: &LINK, format: Format::V1, default: false }, Some(dir.clone()));
+        let latin1 = b"{ \"username\": \"Zo\xe9\" }";
+        std::fs::write(&file, latin1).unwrap();
+        assert!(add().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), latin1);
+
+        let own = "{ \"model\": \"a/b\" } // my notes";
+        std::fs::write(&file, own).unwrap();
+        add().unwrap();
+        write(&Change::Remove, Some(dir.clone())).unwrap();
+        add().unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), own);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn strips_comments_and_trailing_commas_but_not_string_content() {

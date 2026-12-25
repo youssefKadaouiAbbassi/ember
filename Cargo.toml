@@ -1,6 +1,6 @@
 [package]
 name = "ember"
-version = "0.2.0-alpha.10"
+version = "0.2.0-alpha.11"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -9,6 +9,7 @@ description = "Start, stop, tune and download local LLMs on your own GPU (drives
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 serde = { version = "1.0.230", features = ["derive"] }

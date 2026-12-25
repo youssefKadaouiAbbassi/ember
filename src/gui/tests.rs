@@ -68,6 +68,7 @@ fn card(used_mib: u64) -> Gpu {
 
 fn engine(model: &str) -> State {
     State {
+        born: None,
         pid: 42,
         port: 9931,
         model: model.into(),
@@ -76,7 +77,6 @@ fn engine(model: &str) -> State {
         ctx: 65536,
         label: "ctx 65536 kv f16 +draft".into(),
         vision: false,
-        args: Vec::new(),
         started_unix: 0,
         log: "/logs/server.log".into(),
         own_mib: Some(14089),
