@@ -400,7 +400,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (dest, part) = (dir.join("file.bin"), dir.join("file.bin.part"));
         std::fs::write(&part, "theirs").unwrap();
-        let theirs = std::fs::OpenOptions::new().append(true).open(&part).unwrap();
+        let theirs = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
         theirs.lock().unwrap();
         let why = download(&serve(), &dest, None, Some("0"), &Cancel::default(), &|_, _| {}).unwrap_err();
         assert!(why.to_string().contains("another ember"), "{why}");
