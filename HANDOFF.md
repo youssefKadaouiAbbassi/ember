@@ -4,10 +4,11 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Releasing: bump `Cargo.toml` and the three download links in the README, rewrite `docs/release-notes.md`, merge, push a tag `v*`. GitHub
+Releasing: bump `Cargo.toml`, rewrite `docs/release-notes.md`, merge, push a tag `v*`. GitHub
 (`.github/workflows/build.yml`) builds, uses and publishes `ember-setup.exe`, `ember-macos.dmg` and
 `ember-linux.AppImage` (`scripts/bundle.sh`, `scripts/smoke.sh`). Pushing a change to `.github/workflows` needs SSH:
-the `gh` token has no `workflow` scope. The window is the "Launcher": one model in a
+the `gh` token has no `workflow` scope. Every release is published as "Latest", alphas too (the owner chose this on
+2026-12-25), because the download links in the README follow it. The window is the "Launcher": one model in a
 picker, Start or Stop in the middle, a download as a card under it, GPU memory in a band at the bottom, "Add a model"
 as a second view. The approved design is `docs/design/ember-window-design.html`, layout 2, look A (Rune's settings
 demo); compare every screen change with it at 900x620. Colours and sizes live in `src/gui/view/look.rs`.

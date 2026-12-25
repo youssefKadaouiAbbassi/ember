@@ -81,7 +81,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${GITHUB_REF_NAME#v}
-          flags=()
-          if [[ $version == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "ember $version" \
-            --notes-file docs/release-notes.md "${flags[@]}"
+            --notes-file docs/release-notes.md --latest

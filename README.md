@@ -35,9 +35,9 @@ with the OpenAI API, can use. When you press Stop, the GPU memory is free again.
 
 | System | Download | Needs |
 | --- | --- | --- |
-| **Windows** | [ember-setup.exe](https://github.com/youssefKadaouiAbbassi/ember/releases/download/v0.2.0-alpha.10/ember-setup.exe) | Windows 11, 64-bit |
-| **macOS** | [ember-macos.dmg](https://github.com/youssefKadaouiAbbassi/ember/releases/download/v0.2.0-alpha.10/ember-macos.dmg) | Apple chip (M1 or newer), macOS 13.3 or newer |
-| **Linux** | [ember-linux.AppImage](https://github.com/youssefKadaouiAbbassi/ember/releases/download/v0.2.0-alpha.10/ember-linux.AppImage) | 64-bit Intel or AMD processor |
+| **Windows** | [ember-setup.exe](https://github.com/youssefKadaouiAbbassi/ember/releases/latest/download/ember-setup.exe) | Windows 11, 64-bit |
+| **macOS** | [ember-macos.dmg](https://github.com/youssefKadaouiAbbassi/ember/releases/latest/download/ember-macos.dmg) | Apple chip (M1 or newer), macOS 13.3 or newer |
+| **Linux** | [ember-linux.AppImage](https://github.com/youssefKadaouiAbbassi/ember/releases/latest/download/ember-linux.AppImage) | 64-bit Intel or AMD processor |
 
 Works with NVIDIA, AMD and Intel graphics and with Apple chips. The right engine for yours is downloaded on the first
 Start.
