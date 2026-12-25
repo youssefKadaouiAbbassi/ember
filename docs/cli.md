@@ -33,7 +33,7 @@ ember stop
 | `ember tune [model]` | Measure settings on this GPU and keep the best. Options: `--min-ctx`, `--max-ctx`, `--kv a,b`, `--vision`, `--no-draft`, `--quick` |
 | `ember bench` | Measure the running model's speed |
 | `ember ask "question" [--image file]` | One question to the running model; with `--image` it tests image input |
-| `ember opencode` | Make the running model usable in opencode (see below) |
+| `ember opencode` | Make the running model usable in [opencode](opencode.md) |
 | `ember add <file.gguf>` | Register a model file that is already on disk |
 | `ember models` | List registered models |
 | `ember search [words] [-u]` | Search Hugging Face for GGUF models; `-u` shows only uncensored ones |
