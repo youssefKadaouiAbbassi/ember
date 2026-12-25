@@ -54,6 +54,11 @@ of all the code: 28 findings, all dealt with.
 `ngram-mod` is on by default, with a drafter too (`server::with_repeats`, `StartRequest::guessing`): editing a file went
 from 185 to 350 tok/s with the drafter and 20 to 209 without, new text is unchanged.
 
+Released on 2026-12-25. Seen on GitHub's machines: engine, model, start, answer, stop on all three systems, the window on
+Windows and Mac, and `ember update` from alpha.9 to alpha.10 on Windows, Mac and Linux. Not seen: AMD or Intel cards, and
+Windows with a GPU (GitHub's Windows machine has none).
+Next: nothing asked. Later: "Open opencode" button, engine update button, settings dialog, measuring inside Start.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
