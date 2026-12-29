@@ -543,7 +543,7 @@ fn tune_cmd(
         port: cfg.port,
         safety_mib: cfg.safety_mib,
         gpu_index: cfg.gpu_index,
-        experts: server::Experts::pick(&caps, &meta, hf::size_of(&m.path), room.as_ref()),
+        experts: server::Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()),
         cancel: &Cancel::default(),
         short: false,
     };
@@ -710,14 +710,16 @@ fn files(repo: &str) -> Result<()> {
     let room = gpu::query(cfg.gpu_index).map(|g| hf::Room::now(&g, cfg.safety_mib));
     let mut list = hf::files(repo)?;
     list.sort_by_key(|f| f.size);
-    let bigger = |f: &&hf::RepoFile| {
-        models::classify(&f.path) == models::Kind::Model
-            && room.is_some_and(|room| !hf::fit_alone(f.size, true, &room).on_card())
+    let mut versions = hf::versions(&list);
+    hf::look_inside(repo, &mut versions);
+    // every part of a version says how all of it fits
+    let fit = |f: &hf::RepoFile| {
+        let version = versions.iter().find(|v| v.files.contains(f))?;
+        Some(hf::fit_alone(version.in_memory(), version.experts, &room?))
     };
-    let experts = list.iter().find(bigger).is_some_and(|f| hf::has_experts(repo, f));
     for f in &list {
         let kind = match models::classify(&f.path) {
-            models::Kind::Model => match room.map(|room| hf::fit_alone(f.size, experts, &room)) {
+            models::Kind::Model => match fit(f) {
                 None => "",
                 Some(hf::Fit::WithDrafter | hf::Fit::Fits) => "fits the GPU right now",
                 Some(hf::Fit::Tight) => "tight: leaves almost no GPU memory free",

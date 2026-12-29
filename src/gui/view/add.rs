@@ -2,9 +2,11 @@
 //! versions, with what each is expected to leave free, and the one chosen beside them.
 
 use super::group::{button, figures, heading, muted, panel, quiet, rows, segments, size};
+use super::makers::logo;
 use super::{change_model, choose_file, memory};
 use crate::gui::state::{AppState, Listing, Offer, gb};
 use crate::hf::{Fit, Version};
+use crate::opencode;
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, Switch, TextInput};
 
@@ -114,8 +116,15 @@ fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
     let listed: Vec<usize> = order.into_iter().filter(|&i| offer.all || !hidden(i)).collect();
     let filled = listed.iter().position(|&i| i == offer.chosen);
     let lines = listed.into_iter().map(|i| version_row(s, offer, i, best == Some(i), k));
-    let head =
-        row().w_full().min_h(28.0).gap(12.0).center_y().child(heading(model, k).shrink().grow(1.0)).children(shown);
+    let family = opencode::family(model, "");
+    let head = row()
+        .w_full()
+        .min_h(28.0)
+        .pl(12.0)
+        .center_y()
+        .child(logo(family.as_deref(), 18.0, k))
+        .child(heading(model, k).ml(8.0).mr(12.0).shrink().grow(1.0))
+        .children(shown);
     let list = panel(k)
         .w_full()
         .padding(4.0)
@@ -246,7 +255,7 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
     let said = match (fit, s.room()) {
         (Some(Fit::Shared), Some(room)) => vec![
             line("Bigger than your GPU, but made for this: it should still be fast.".into()),
-            line(format!("Uses your GPU and about {} GB of normal RAM.", gb(room.ram_for(version.size()))))
+            line(format!("Uses your GPU and about {} GB of normal RAM.", gb(room.ram_for(version.in_memory()))))
                 .color(k.c.text_muted),
         ],
         (Some(Fit::Slow), _) => vec![
@@ -261,6 +270,9 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         }
         _ => vec![line(format!("Uses about {} GB of GPU memory.", gb(needs)))],
     };
+    let table = (version.table > 0).then(|| {
+        line(format!("{} of it stays on your disk and takes no memory.", size(version.table))).color(k.c.text_muted)
+    });
     let mut card = panel(k)
         .w_full()
         .px(16.0)
@@ -268,7 +280,8 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         .gap(12.0)
         .child(col().child(title).child(bytes.key("download-holds")))
         .children(switches)
-        .children(said);
+        .children(said)
+        .children(table);
     let on_gpu = s.gpu.as_ref().zip(s.card_free_mib());
     if let Some((gpu, free)) = on_gpu {
         card = card.child(memory::preview(s.others_mib(), if off_card { free } else { needs }, gpu.total_mib, k));

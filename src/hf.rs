@@ -222,13 +222,38 @@ pub fn header(repo: &str, f: &RepoFile) -> Result<gguf::Meta> {
     Ok(gguf::parse_start(&http::first_bytes(&url_of(repo, f), 64 << 10, token().as_deref())?))
 }
 
-/// Is it a mixture of experts? When its file cannot be read, it counts as none.
-pub fn has_experts(repo: &str, f: &RepoFile) -> bool {
-    header(repo, f).is_ok_and(|h| h.has_experts())
+/// Fills in what only the files themselves say. One that cannot be read counts as an ordinary model.
+pub fn look_inside(repo: &str, versions: &mut [Version]) {
+    // every version is the same model
+    let first = versions.first().and_then(|v| v.files.first());
+    let Some(meta) = first.and_then(|f| header(repo, f).ok()) else { return };
+    let has_table = meta.has_table();
+    std::thread::scope(|scope| {
+        for version in versions {
+            version.experts = meta.has_experts();
+            // the start of a lone file does not reach its list of tensors, that of a later part does
+            if has_table && let [_, .., last] = &version.files[..] {
+                let table = &mut version.table;
+                scope.spawn(move || *table = header(repo, last).map_or(0, |h| h.table_bytes(last.size)));
+            }
+        }
+    });
+}
+
+/// The folder of a path inside a repository, "" for the top.
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Some repositories keep a second copy of a version in a folder of its own. Of files with one name,
+/// those nearest to the top are the version.
+fn nearest<'a>(files: impl Iterator<Item = &'a RepoFile>) -> Option<&'a str> {
+    let depth = |folder: &&str| folder.split('/').filter(|part| !part.is_empty()).count();
+    files.map(|f| folder(&f.path)).min_by_key(depth)
 }
 
 /// File name without `.gguf` and without a `-00001-of-00003` part suffix.
-fn stem(path: &str) -> String {
+pub fn stem(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let name = name.get(..name.len().saturating_sub(5)).unwrap_or(name);
     if let Some(i) = name.rfind("-of-") {
@@ -258,10 +283,12 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
         }
         stems.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n")
     };
+    let mut within = None;
     let wanted: Vec<String> = if let Some(name) = file {
-        let hit = files.iter().find(|f| {
-            f.path.eq_ignore_ascii_case(name) || f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name))
-        });
+        let named = |f: &&RepoFile| f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let hit = files.iter().find(|f| f.path.eq_ignore_ascii_case(name));
+        within = hit.map(|f| folder(&f.path));
+        let hit = hit.or_else(|| files.iter().find(named));
         vec![stem(&hit.ok_or_else(|| anyhow!("no file named {name} in this repository"))?.path)]
     } else if let Some(q) = quant {
         let q = q.to_lowercase();
@@ -280,7 +307,11 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     };
     match wanted.len() {
         0 => bail!("nothing matches \"{}\". This repository has:\n{}", quant.unwrap_or(""), listing()),
-        1 => Ok(files.iter().filter(|f| stem(&f.path) == wanted[0]).collect()),
+        1 => {
+            let same = || files.iter().filter(|f| stem(&f.path) == wanted[0]);
+            let within = within.or_else(|| nearest(same()));
+            Ok(same().filter(|f| Some(folder(&f.path)) == within).collect())
+        }
         _ => bail!(
             "\"{}\" matches several files, use --file with one of:\n{}",
             quant.unwrap_or(""),
@@ -332,6 +363,15 @@ fn fetch_with_meter(repo: &str, f: &RepoFile, dir: &Path) -> Result<PathBuf> {
     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
     let meter = std::cell::RefCell::new(http::Meter::new(name));
     fetch(repo, f, dir, &Cancel::default(), &|done, total| meter.borrow_mut().tick(done, total))
+}
+
+/// Bytes of a model on the disk that have to be in memory while it runs.
+pub fn in_memory(model: &Path) -> u64 {
+    let table = |part: &PathBuf| {
+        let size = std::fs::metadata(part).map_or(0, |m| m.len());
+        size - gguf::read(part).map_or(0, |meta| meta.table_bytes(size))
+    };
+    parts_of(model).iter().map(table).sum()
 }
 
 /// The files on disk that make up a model: the file itself, or every part of a split one.
@@ -475,9 +515,16 @@ pub struct Version {
     /// See `gguf::Meta::has_experts`.
     #[serde(default)]
     pub experts: bool,
+    /// Bytes of its word table, which stays on the disk: see `gguf::Meta::table_bytes`.
+    #[serde(default)]
+    pub table: u64,
 }
 
 impl Version {
+    /// Bytes of the model that have to be in memory while it runs.
+    pub fn in_memory(&self) -> u64 {
+        self.size().saturating_sub(self.table)
+    }
     /// Bytes of the model itself.
     pub fn size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
@@ -509,6 +556,8 @@ pub fn versions(files: &[RepoFile]) -> Vec<Version> {
     let mut out: Vec<Version> = stems
         .into_iter()
         .map(|(name, mut parts)| {
+            let within = nearest(parts.iter()).unwrap_or_default().to_string();
+            parts.retain(|f| folder(&f.path) == within);
             parts.sort_by(|a, b| a.path.cmp(&b.path));
             let (images, drafter) = models::pick_companions(name.as_str(), &names);
             Version {
@@ -517,6 +566,7 @@ pub fn versions(files: &[RepoFile]) -> Vec<Version> {
                 images: find(images),
                 drafter: find(drafter),
                 experts: false,
+                table: 0,
             }
         })
         .collect();
@@ -627,7 +677,7 @@ pub const WORK_MIB: u64 = 512;
 
 /// The memory a version needs on the card, in MiB, without the drafter.
 pub fn needs_mib(version: &Version) -> u64 {
-    (version.size() >> 20) + WORK_MIB
+    (version.in_memory() >> 20) + WORK_MIB
 }
 
 /// `free_mib` is the card minus what other programs hold. The image projector is not counted:
@@ -637,10 +687,10 @@ pub fn fit(version: &Version, room: &Room) -> Fit {
     if drafter.is_some_and(|d| needs_mib(version) + d + room.keep <= room.card) {
         return Fit::WithDrafter;
     }
-    fit_alone(version.size(), version.experts, room)
+    fit_alone(version.in_memory(), version.experts, room)
 }
 
-/// The same for the model without its drafter, from the size of its file.
+/// The same for the model without its drafter, from what it has in memory.
 pub fn fit_alone(size: u64, experts: bool, room: &Room) -> Fit {
     let alone = (size >> 20) + WORK_MIB;
     let ram = if experts { room.ram_for(size) } else { room.over(size) };
@@ -696,11 +746,7 @@ pub fn list_versions(repo: &str) -> Result<Vec<Version>> {
     if found.is_empty() {
         bail!("{repo} has no GGUF model files. Look for a repository of the same model with GGUF in its name.");
     }
-    // every version is the same model
-    let experts = found[0].files.first().is_some_and(|f| has_experts(repo, f));
-    for version in &mut found {
-        version.experts = experts;
-    }
+    look_inside(repo, &mut found);
     Ok(found)
 }
 
@@ -904,6 +950,32 @@ mod tests {
         assert!(nested.iter().all(|v| !v.label.is_empty()), "{nested:?}");
     }
 
+    /// Some of the files of AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF, with their real sizes.
+    fn qwen4() -> Vec<RepoFile> {
+        let m = "Qwen4-35B-A3B-Uncensored-AD";
+        vec![
+            sized(&format!("recompute-20261205/gguf/{m}-IQ3_S-00001-of-00002.gguf"), 19_570_000_000),
+            sized(&format!("recompute-20261205/gguf/{m}-IQ3_S-00002-of-00002.gguf"), 11_520_258_240),
+            sized(&format!("recompute-20261205/gguf/{m}-Q4_K_M.gguf"), 38_540_000_000),
+            sized(&format!("{m}-IQ3_S-00001-of-00002.gguf"), 19_570_000_000),
+            sized(&format!("{m}-IQ3_S-00002-of-00002.gguf"), 11_520_258_240),
+            sized(&format!("{m}-Q4_K_M-00001-of-00002.gguf"), 24_460_000_000),
+            sized(&format!("{m}-Q4_K_M-00002-of-00002.gguf"), 14_080_000_000),
+        ]
+    }
+
+    #[test]
+    fn a_second_copy_in_another_folder_is_not_part_of_the_version() {
+        let files = qwen4();
+        let all = versions(&files);
+        let sizes: Vec<_> = all.iter().map(|v| (v.label.as_str(), v.files.len(), v.size())).collect();
+        assert_eq!(sizes, [("Q4_K_M", 2, 38_540_000_000), ("IQ3_S", 2, 31_090_258_240)]);
+        // `ember pull` takes the same files
+        assert_eq!(select(&files, Some("IQ3_S"), None).unwrap(), all[1].files.iter().collect::<Vec<_>>());
+        let copy = select(&files, None, Some("recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"));
+        assert_eq!(paths_of(copy.unwrap()), [files[2].path.as_str()], "a file named in full is that one");
+    }
+
     /// A card with this much free, on a PC with 24 GB of free RAM.
     fn room(card_mib: u64) -> Room {
         Room { card: card_mib, keep: 512, ram: 24 << 10 }
@@ -921,6 +993,32 @@ mod tests {
         assert_eq!(fit_alone(size / 2, true, &pc(24)), Fit::Fits);
         // all of it in RAM when there is room for that, else only what the card cannot take
         assert_eq!((pc(28).ram_for(size), pc(16).ram_for(size)), (20_707, 7_809));
+    }
+
+    #[test]
+    fn a_word_table_needs_no_memory() {
+        let mut all = versions(&qwen4()).into_iter().map(|v| Version { experts: true, ..v }).collect::<Vec<_>>();
+        // 15 GB free on the card and 16 GB of normal RAM
+        let pc = Room { ram: 16 << 10, ..room(15_458) };
+        assert_eq!(all.iter().map(|v| fit(v, &pc)).collect::<Vec<_>>(), [Fit::TooBig, Fit::TooBig]);
+        for version in &mut all {
+            version.table = version.files[1].size;
+        }
+        assert_eq!(all.iter().map(|v| fit(v, &pc)).collect::<Vec<_>>(), [Fit::Shared, Fit::Shared]);
+        assert_eq!(all[1].size(), 31_090_258_240, "all of it is downloaded");
+    }
+
+    #[test]
+    fn a_model_on_the_disk_counts_without_its_table() {
+        let dir = std::env::temp_dir().join(format!("ember-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("m-Q4-00001-of-00002.gguf");
+        std::fs::write(&first, gguf::tests::sample("qwen4exp", 4096)).unwrap();
+        let mut second = gguf::tests::sample_with_table(None);
+        second.resize(5000, 0);
+        std::fs::write(dir.join("m-Q4-00002-of-00002.gguf"), second).unwrap();
+        assert_eq!(size_of(&first) - in_memory(&first), 4900);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -963,6 +1061,7 @@ mod tests {
             images: Some(sized("mmproj.gguf", 4)),
             drafter: None,
             experts: false,
+            table: 0,
         };
         let pending = Pending { repo: "o/n".into(), version };
         assert_eq!((pending.total(), pending.arrived()), (14, 0));

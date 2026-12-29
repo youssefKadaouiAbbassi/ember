@@ -20,6 +20,8 @@ pub struct ModelInfo {
     /// Full path of the model file.
     pub file: String,
     pub size_bytes: u64,
+    /// The part of it that has to be in memory while the model runs.
+    pub memory_bytes: u64,
     /// File name of the image projector in use.
     pub images: Option<String>,
     /// File name of the draft model in use.
@@ -33,6 +35,8 @@ pub struct ModelInfo {
     pub last_tps: Option<f64>,
     /// See `gguf::Meta::has_experts`.
     pub experts: bool,
+    /// Whose model it is, as `opencode::family` names it.
+    pub family: Option<String>,
     /// What the model took of the card in that result (MiB), and whether its drafter was on.
     pub measured_mib: Option<(bool, u64)>,
     /// Size of the drafter that is in use or would be used.
@@ -131,6 +135,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         name: model.name.clone(),
         file: model.path.display().to_string(),
         size_bytes: hf::size_of(&model.path),
+        memory_bytes: hf::in_memory(&model.path),
         images: model.mmproj.as_deref().map(file_name),
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
@@ -138,6 +143,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
         experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
+        family: opencode::family(&model.name, meta.as_ref().map_or("", |m| m.arch())),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
         drafter_bytes: found_drafter.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         missing: !model.path.is_file(),

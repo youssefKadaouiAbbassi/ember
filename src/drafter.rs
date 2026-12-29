@@ -191,7 +191,7 @@ fn measure(
     let card = gpu::query(cfg.gpu_index);
     let avail = card.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
     let room = card.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
-    let experts = Experts::pick(&caps, meta, hf::size_of(&model.path), room.as_ref());
+    let experts = Experts::pick(&caps, meta, hf::in_memory(&model.path), room.as_ref());
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
     let mut runs = Vec::new();

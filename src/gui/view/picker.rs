@@ -1,6 +1,7 @@
 //! The model in the launcher: the list it is picked from, and the options beside it.
 
 use super::group::{button, dot, ember, quiet, rows, segments, setting, size};
+use super::makers::logo;
 use crate::gui::core::ModelInfo;
 use crate::gui::state::{AppState, Over, Pace, Run, gb};
 use crate::hf::{self, Fit};
@@ -31,7 +32,7 @@ fn about(s: &AppState, m: &ModelInfo) -> String {
 }
 
 /// The field that shows the selected model.
-fn field(name: &str, open: bool, k: &Kit) -> El {
+fn field(name: &str, family: Option<&str>, open: bool, k: &Kit) -> El {
     let (base, version) = hf::split_quant(name);
     let version = version.map(|v| text(v).key("version").font(k.ty.ui).color(k.c.text_muted).nowrap());
     row()
@@ -47,9 +48,14 @@ fn field(name: &str, open: bool, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
         .hover(k.c.hover)
+        .child(logo(family, 18.0, k))
         .child(text(base).key("name").font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0).shrink())
         .children(version)
         .child(icon(if open { &glyphs::CHEVRON_UP } else { &glyphs::CHEVRON_DOWN }, 22.0).color(k.c.icon_base))
+}
+
+fn family_of<'a>(families: &'a [(String, Option<String>)], name: &str) -> Option<&'a str> {
+    families.iter().find(|(n, _)| n == name)?.1.as_deref()
 }
 
 /// The kit's select draws one line per option, so this is its headless part with rows of our own.
@@ -58,6 +64,8 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
     let models: Vec<&ModelInfo> = stray.iter().chain(&s.models).collect();
     let options = models.iter().map(|m| SelectOption::new(m.name.as_str(), hf::split_quant(&m.name).0));
     let details: Vec<Option<String>> = models.iter().map(|m| Some(about(s, m))).collect();
+    let families: Vec<(String, Option<String>)> = models.iter().map(|m| (m.name.clone(), m.family.clone())).collect();
+    let trigger = field(name, family_of(&families, name), s.picker.is_open(), k);
     let running = s.active_model().map(String::from);
     let look = k.clone();
     let surface =
@@ -71,7 +79,7 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_choose(|s: &mut AppState, name, _| s.select(name))
         .placement(Placement::BottomStart)
         .gap(4.0)
-        .trigger(field(name, s.picker.is_open(), k))
+        .trigger(trigger)
         .surface(k.elevate(surface, &k.elevation.floating))
         .rows_container(col().key("rows").w_full().padding(4.0))
         .render_option(move |option| {
@@ -82,7 +90,8 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .child(text(option.label).font(k.ty.ui).color(k.c.text_base).truncate().w_full())
                 .child(quiet(option.detail.unwrap_or_default(), k));
-            let line = row().w_full().min_h(44.0).px(12.0).py(6.0).gap(10.0).center_y().radius(8.0).child(names);
+            let line = row().w_full().min_h(44.0).px(12.0).py(6.0).gap(10.0).center_y().radius(8.0);
+            let line = line.child(logo(family_of(&families, option.id), 20.0, k)).child(names);
             let line = line.children((running.as_deref() == Some(option.id)).then(|| dot(ember(k))));
             let line = if option.selected { line.fill(k.c.hover) } else { line };
             line.focus_highlight(k.c.hover).hover(k.c.hover)

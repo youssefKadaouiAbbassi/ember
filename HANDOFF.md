@@ -103,6 +103,21 @@ the coding tasks. Strata took 52 GB of RAM. FLYX (one Windows .exe, Apache-2.0) 
 engine stands out. The Qwen4 files have a second part, an n-gram table that stays in RAM; `hf::fit_alone` counts it as part
 of the model. Strata was measured here on Muse only. Next, if the owner wants it: FLYX, Strata and llama.cpp on Qwen4 here.
 
+alpha.15 (the owner saw every version of AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF called too big): a second copy of a version in
+another folder of the repository was added to its size (`hf::nearest` keeps the files nearest to the top, for the window and
+`ember pull`), and Qwen4's word table (`per_layer_token_embd`, 11 to 20 GB) counted as memory. llama.cpp leaves it in the file
+(`CPU_Mapped`), so `hf::in_memory` and `Version::in_memory` leave it out. Before a download it is only found in versions of
+several files: the header of a lone file is too long to read. Split models are named without `-00001-of-00002` (new ones only).
+The picker and the versions show the maker's logo (`src/gui/view/makers.rs`), chosen by `opencode::family`.
+
+FLYX 0.4.3 measured on 2026-12-29 (4060 Ti 16 GB, Qwen4-35B-A3B-abliterated UD-IQ3_XXS, 64K, temperature 0; scripts and logs in
+`~/.cache/ember-flyx`), tok/s for code / talk / a question on 18K tokens / reading: llama.cpp as ember starts it 44 / 44 / 42 / 730,
+its best (`--moe-cache-fit --spec-type draft-mtp,ngram-mod`) 63 / 58 / 54 / 1258, FLYX with its own defaults 137 / 97 / 120 / 2597 and
+without drafts 69 / 59 / 58. A chat of three turns up to 35K: 54 s against 28 s; FLYX fell to 47 tok/s in one turn (its open issue
+783). FLYX took 15 to 17 GB of RAM. It cannot open Muse IQ3_S yet (`llama4` tokenizer, fixed on its main after 0.4.3); Muse on
+llama.cpp with the 1.57 GB drafter: 43 / 32. ember does not use the drafter built into Qwen4 files (`draft-mtp`) yet: 62 instead
+of 44 for code, level for talk. Not tried: FLYX on Windows.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release

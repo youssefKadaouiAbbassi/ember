@@ -16,6 +16,7 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- Models bigger than your GPU: a model made of "experts" (MoE, for example Qwen3.8 35B-A3B) now runs with part of it in normal RAM and stays fast. ember sees it in the model's file and sets it up by itself.
-- Clearer words before you download: "leaves 2.1 GB", "good, uses RAM", "slow" or "too big", with a sentence that says what to expect.
-- After a model has answered once, ember shows its real speed on your PC and whether that is fast, usable or slow.
+- Qwen4 models are no longer called "too big" when they are not. About 11 GB or more of them stays on your disk and takes no memory; ember counted it as if it did, and says so now.
+- Some repositories hold a second copy of a version in another folder. ember added both together; now it takes one.
+- The logo of the company that made a model is shown beside it, as in opencode.
+- A model that comes in several files gets a clean name, without "-00001-of-00002".

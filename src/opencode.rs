@@ -70,7 +70,7 @@ pub struct Link<'a> {
 }
 
 /// The model families whose maker's logo opencode 2.6.7 knows.
-const FAMILIES: [&str; 17] = [
+pub const FAMILIES: [&str; 17] = [
     "gemma",
     "qwen",
     "qwq",

@@ -47,6 +47,7 @@ fn info(name: &str) -> ModelInfo {
         name: name.into(),
         file: format!("/m/{name}.gguf"),
         size_bytes: 12_500_000_000,
+        memory_bytes: 12_500_000_000,
         images: None,
         drafter: Some("dflash.gguf".into()),
         found_images: None,
@@ -54,6 +55,7 @@ fn info(name: &str) -> ModelInfo {
         measured_tps: Some(40.0),
         last_tps: None,
         experts: false,
+        family: None,
         measured_mib: None,
         drafter_bytes: 1_500_000_000,
         ctx: None,
@@ -1429,7 +1431,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 32);
+    assert_eq!(scenes::ALL.len(), 33);
 }
 
 #[test]
@@ -1457,6 +1459,7 @@ fn offered() -> Vec<Version> {
             images: Some(file("mmproj-Muse.gguf", 1024)),
             drafter: Some(file("dflash-Muse.gguf", 1536)),
             experts: false,
+            table: 0,
         })
         .into()
 }
@@ -1862,6 +1865,7 @@ fn versions_beside_busy_programs() -> AppState {
         images: Some(file("mmproj-Muse.gguf", 3671)),
         drafter: Some(file("dflash-Muse.gguf", 1501)),
         experts: false,
+        table: 0,
     });
     s.apply(Msg::Listed { repo: REPO.into(), found: Ok(versions.collect()) }, now);
     s

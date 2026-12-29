@@ -1,4 +1,4 @@
-//! Reads the metadata header of a GGUF file (no tensors), enough to know what a file is.
+//! Reads the header of a GGUF file (not the tensors themselves), enough to know what a file is.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -19,7 +19,13 @@ pub enum Value {
 #[derive(Debug, Default, Clone)]
 pub struct Meta {
     pub kv: BTreeMap<String, Value>,
+    /// Where the word table starts among the tensors' bytes, and where the next tensor does.
+    table: Option<(u64, Option<u64>)>,
 }
+
+/// A table with a row for every word, or pair of words. The engine leaves it in the file and reads only the
+/// rows it needs, so it takes neither GPU memory nor normal RAM. A third to a half of a Qwen4 model.
+const TABLE: &str = "per_layer_token_embd.weight";
 
 impl Meta {
     pub fn str(&self, key: &str) -> Option<&str> {
@@ -48,6 +54,16 @@ impl Meta {
     /// A mixture of experts: it uses a few of its parts for each word, so the others can wait in normal RAM.
     pub fn has_experts(&self) -> bool {
         self.int(&format!("{}.expert_count", self.arch())).is_some_and(|n| n > 0)
+    }
+    /// The model comes with a word table, in this file or in another part.
+    pub fn has_table(&self) -> bool {
+        ["ple.layers", "embedding_length_per_layer_input"]
+            .iter()
+            .any(|key| self.kv.contains_key(&format!("{}.{key}", self.arch())))
+    }
+    /// Bytes of the word table in this file of `size` bytes.
+    pub fn table_bytes(&self, size: u64) -> u64 {
+        self.table.map_or(0, |(from, to)| to.unwrap_or(size).saturating_sub(from).min(size))
     }
     pub fn is_projector(&self) -> bool {
         matches!(self.str("general.type"), Some("mmproj" | "projector")) || self.arch() == "clip"
@@ -103,6 +119,22 @@ impl<R: Read + Seek> Reader<R> {
         let mut buf = vec![0u8; usize::try_from(len).context("GGUF string is too long")?];
         self.r.read_exact(&mut buf).context("file ends inside the GGUF header")?;
         Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+    /// Finds the word table in the list of tensors that follows the metadata.
+    fn table(&mut self, tensors: u64) -> Result<Option<(u64, Option<u64>)>> {
+        let (mut from, mut starts) = (None, Vec::new());
+        for _ in 0..tensors {
+            let name = self.string()?;
+            let dimensions = self.u32()?;
+            // their sizes, then the tensor's type
+            self.skip(u64::from(dimensions) * 8 + 4)?;
+            let start = self.u64()?;
+            starts.push(start);
+            if name.as_deref() == Some(TABLE) {
+                from = Some(start);
+            }
+        }
+        Ok(from.map(|from| (from, starts.into_iter().filter(|start| *start > from).min())))
     }
     fn value(&mut self, ty: u32) -> Result<Value> {
         Ok(match ty {
@@ -164,7 +196,7 @@ fn parse_into<R: Read + Seek>(r: R, meta: &mut Meta) -> Result<()> {
     if !(2..=3).contains(&version) {
         bail!("GGUF version {version} is not supported");
     }
-    let _tensors = rd.u64()?;
+    let tensors = rd.u64()?;
     let count = rd.u64()?;
     if count > 1_000_000 {
         bail!("GGUF header is corrupt ({count} metadata entries)");
@@ -175,6 +207,8 @@ fn parse_into<R: Read + Seek>(r: R, meta: &mut Meta) -> Result<()> {
         let value = rd.value(ty)?;
         meta.kv.insert(key, value);
     }
+    // the metadata counts without it
+    meta.table = rd.table(tensors).ok().flatten();
     Ok(())
 }
 
@@ -239,6 +273,39 @@ pub mod tests {
         assert_eq!(m.kv["tokenizer.ggml.tokens"], Value::Array(3));
         assert_eq!(m.kv["general.alignment"], Value::Int(32));
         assert!(!m.is_projector());
+    }
+
+    /// The second part of a split Qwen4 model: hardly any metadata, and the word table between two tensors.
+    pub fn sample_with_table(after: Option<u64>) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(if after.is_some() { 3u64 } else { 2 }.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        s(&mut b, "split.no");
+        b.extend(2u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        let tensors = [("blk.0.weight", 0), (TABLE, 100)].into_iter().chain(after.map(|at| ("output.weight", at)));
+        for (name, at) in tensors {
+            s(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend([0u8; 16]);
+            b.extend(20u32.to_le_bytes());
+            b.extend(u64::to_le_bytes(at));
+        }
+        b
+    }
+
+    #[test]
+    fn the_word_table_is_found_and_measured() {
+        let table = |bytes: Vec<u8>| parse(Cursor::new(bytes)).unwrap().table_bytes(1000);
+        assert_eq!(table(sample_with_table(Some(700))), 600);
+        assert_eq!(table(sample_with_table(None)), 900, "the last tensor goes on to the end");
+        assert_eq!(table(sample("muse-glimmer", 4096)), 0);
+        let mut meta = parse(Cursor::new(sample("qwen4exp", 4096))).unwrap();
+        assert!(!meta.has_table());
+        meta.kv.insert("qwen4exp.ple.layers".into(), Value::Array(1));
+        assert!(meta.has_table());
     }
 
     #[test]

@@ -142,8 +142,9 @@ pub fn add(
     let (found_proj, found_draft) = discover(&path);
     let mut made = None;
     *cfg = Config::update(|c| {
-        let name = name
-            .unwrap_or_else(|| free_name(&path.file_stem().unwrap_or_default().to_string_lossy(), &path, &c.models));
+        let name = name.unwrap_or_else(|| {
+            free_name(&crate::hf::stem(&path.file_name().unwrap_or_default().to_string_lossy()), &path, &c.models)
+        });
         let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
         let best_draft = old.as_ref().and_then(|m| m.best_draft.clone()).filter(|f| f.is_file());
         let entry = ModelEntry {
@@ -248,6 +249,19 @@ mod tests {
         assert_eq!(classify("X-Uncensored-Q3_K_M.gguf"), Kind::Model);
         assert_eq!(classify("sub/mtp-X-Q8_0.gguf"), Kind::Draft);
         assert_eq!(classify("X-with-mtp-Q8_0.gguf"), Kind::Model, "the whole model, its head included");
+    }
+
+    #[test]
+    fn a_model_in_parts_is_named_without_the_part() {
+        let home = std::env::temp_dir().join(format!("ember-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        paths::test_home::set(Some(home.clone()));
+        let file = home.join("Qwen4-35B-A3B-AD-IQ3_S-00001-of-00002.gguf");
+        std::fs::write(&file, gguf::tests::sample("qwen4exp", 4096)).unwrap();
+        let added = add(&mut Config::default(), &file, None, None, None, None);
+        paths::test_home::set(None);
+        std::fs::remove_dir_all(&home).ok();
+        assert_eq!(added.unwrap().name, "Qwen4-35B-A3B-AD-IQ3_S");
     }
 
     #[test]

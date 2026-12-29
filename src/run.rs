@@ -62,12 +62,12 @@ fn vision_now(measured: Vision, m: &ModelEntry) -> Vision {
     if (measured == Vision::Off) == m.mmproj.is_none() { measured } else { default_vision(m) }
 }
 
-/// All parts of a model that comes in several files.
+/// What a model has to have in memory, all its parts together.
 fn size_mib(model: &Path) -> u64 {
-    crate::hf::size_of(model) >> 20
+    hf::in_memory(model) >> 20
 }
 
-/// True when the model took far less GPU memory than its file size: it is running on the CPU.
+/// True when the model took far less GPU memory than its size: it is running on the CPU.
 pub fn gpu_unused(own_mib: u64, model: &Path) -> bool {
     let size_mib = size_mib(model);
     size_mib > 1024 && own_mib < size_mib / 4
@@ -257,7 +257,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         drafter: settings.spec == Spec::Draft && req.spec.is_none(),
         ..Attempt::first(settings.ctx, auto, cfg.safety_mib)
     }
-    .sharing(Experts::pick(&caps, &meta, hf::size_of(&m.path), room.as_ref()), &meta);
+    .sharing(Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()), &meta);
     let started = loop {
         let started = match (load(&attempt), attempt.experts.simpler(&caps)) {
             (Err(_), Some(simpler)) if !cancel.is_cancelled() => {

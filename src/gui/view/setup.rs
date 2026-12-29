@@ -7,7 +7,7 @@ use rune::{Align, Color, El, Icon, TextStyle, col, el, icon, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Progress, Switch};
 
 /// The two shapes of `assets/logo.svg`, each in one colour.
-static FLAME: Icon = Icon {
+pub static FLAME: Icon = Icon {
     name: "ember-flame",
     view: 64.0,
     body: r#"<g transform="translate(32 32) scale(1.2) translate(-32 -30)"><path d="M33 9C34 19 46 23 46 37A14 14 0 0 1 18 37C18 30 21.5 25.5 25 22C25.5 27 27.5 29.5 30.5 30.5C28.5 23 30 14.5 33 9Z" fill="currentColor"/></g>"#,

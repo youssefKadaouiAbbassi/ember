@@ -7,6 +7,7 @@ use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Room, Version};
 pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
+use crate::opencode;
 use crate::paths::State;
 use crate::run::{Started, Stopped};
 use crate::server::{Live, SpeedMeter};
@@ -179,6 +180,7 @@ impl Offer {
             images: v.images.clone().filter(|_| self.images),
             drafter: v.drafter.clone().filter(|_| self.drafter),
             experts: v.experts,
+            table: v.table,
         };
         Some(Pending { repo: self.repo.clone(), version })
     }
@@ -575,6 +577,7 @@ impl AppState {
             name: name.to_string(),
             file: String::new(),
             size_bytes: 0,
+            memory_bytes: 0,
             images: None,
             drafter: None,
             found_images: None,
@@ -582,6 +585,7 @@ impl AppState {
             measured_tps: None,
             last_tps: None,
             experts: false,
+            family: opencode::family(name, ""),
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
@@ -963,7 +967,7 @@ impl AppState {
     /// What a model will take once it is started: what it took before, else an estimate.
     /// How a model on the disk fits, without its drafter.
     pub fn fit_alone_of(&self, m: &ModelInfo) -> Option<Fit> {
-        Some(hf::fit_alone(m.size_bytes, m.experts, &self.room()?))
+        Some(hf::fit_alone(m.memory_bytes, m.experts, &self.room()?))
     }
 
     pub fn forecast(&self, m: &ModelInfo) -> Option<Forecast> {
@@ -973,7 +977,7 @@ impl AppState {
         let drafter = m.drafter.is_some();
         let ctx = m.ctx.or(m.auto_ctx);
         let room = self.room().filter(|_| self.fit_alone_of(m) == Some(Fit::Shared));
-        let ram_mib = room.map_or(0, |room| room.ram_for(m.size_bytes));
+        let ram_mib = room.map_or(0, |room| room.ram_for(m.memory_bytes));
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays
             let context = t.context_mib * u64::from(ctx.unwrap_or(t.ctx)) / u64::from(t.ctx.max(1));
@@ -989,7 +993,12 @@ impl AppState {
                 return Forecast { mib, estimate: true, grows: false, ram_mib };
             }
             let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
-            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true, grows: ctx.is_none(), ram_mib }
+            Forecast {
+                mib: (m.memory_bytes >> 20) + hf::WORK_MIB + extra,
+                estimate: true,
+                grows: ctx.is_none(),
+                ram_mib,
+            }
         }))
     }
 

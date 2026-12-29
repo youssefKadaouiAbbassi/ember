@@ -8,6 +8,7 @@ mod dialogs;
 mod group;
 mod home;
 pub mod look;
+mod makers;
 mod memory;
 mod picker;
 pub mod setup;

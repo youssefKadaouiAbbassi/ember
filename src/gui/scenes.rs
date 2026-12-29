@@ -38,6 +38,7 @@ pub const ALL: &[Scene] = &[
     ("versions", versions),
     ("versions-drafter", versions_drafter),
     ("versions-experts", versions_experts),
+    ("versions-table", versions_table),
     ("idle-experts", idle_experts),
     ("running-experts", running_experts),
     ("versions-busy", versions_busy),
@@ -69,6 +70,7 @@ fn models() -> Vec<ModelInfo> {
             name: MUSE.into(),
             file: "C:\\Models\\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf".into(),
             size_bytes: gigabytes(125),
+            memory_bytes: gigabytes(125),
             images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
             drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
             found_images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
@@ -76,6 +78,7 @@ fn models() -> Vec<ModelInfo> {
             measured_tps: Some(40.0),
             last_tps: Some(56.0),
             experts: false,
+            family: Some("llama".into()),
             measured_mib: Some((true, ENGINE_MIB)),
             drafter_bytes: 1434 << 20,
             ctx: None,
@@ -89,6 +92,7 @@ fn models() -> Vec<ModelInfo> {
             name: GEMMA.into(),
             file: "C:\\Models\\gemma-3-4b-it-Q4_K_M.gguf".into(),
             size_bytes: gigabytes(25),
+            memory_bytes: gigabytes(25),
             images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
             drafter: None,
             found_images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
@@ -96,6 +100,7 @@ fn models() -> Vec<ModelInfo> {
             measured_tps: None,
             last_tps: None,
             experts: false,
+            family: Some("gemma".into()),
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
@@ -370,15 +375,47 @@ fn versions_experts(s: &mut AppState) {
     s.choose_version(index);
 }
 
+/// The real sizes of a Qwen4 model: about 11 GB of each version is a table that stays on the disk.
+fn versions_table(s: &mut AppState) {
+    const NAME: &str = "Qwen4-35B-A3B-Uncensored";
+    let sizes = [
+        ("AD-Q6_K", 32_380, 21_760),
+        ("AD-Q5_K_M", 28_290, 15_360),
+        ("AD-Q4_K_M", 24_500, 14_080),
+        ("AD-IQ4_XS", 22_630, 12_800),
+        ("AD-IQ3_S", 19_570, 11_520),
+        ("AD-IQ2_XS", 12_710, 11_520),
+        ("AD-IQ2_XXS", 11_620, 11_520),
+    ];
+    let part = |label: &str, number: u8, megabytes: u64| RepoFile {
+        path: format!("{NAME}-{label}-0000{number}-of-00002.gguf"),
+        size: megabytes * 1_000_000,
+        sha256: None,
+    };
+    let files: Vec<RepoFile> =
+        sizes.iter().flat_map(|(label, model, table)| [part(label, 1, *model), part(label, 2, *table)]).collect();
+    offer(s, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", &files);
+    if let Listing::Ready(offer) = &mut s.listing {
+        for version in &mut offer.versions {
+            version.experts = true;
+            version.table = version.files[1].size;
+        }
+    }
+    let Listing::Ready(offer) = &s.listing else { return };
+    s.choose_version(s.best_of(&offer.versions).unwrap_or(0));
+}
+
 /// Puts a model of experts, bigger than the card, in the place of the second model and picks it.
 fn hold_experts(s: &mut AppState) -> String {
     let name = format!("{EXPERTS}-Q4_K_M");
     s.models[1] = ModelInfo {
         name: name.clone(),
         size_bytes: 21_713_462_944,
+        memory_bytes: 21_713_462_944,
         images: None,
         found_images: None,
         experts: true,
+        family: Some("qwen".into()),
         ..s.models[1].clone()
     };
     s.select(&name);
