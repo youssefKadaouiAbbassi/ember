@@ -93,11 +93,8 @@ fn title(words: impl Into<String>, k: &Kit) -> El {
 fn hero(s: &AppState, m: &ModelInfo, k: &Kit) -> Vec<El> {
     match s.slot(&m.name) {
         None | Some(Run::Idle) => vec![ready(s, m, k), start_button(s, m, k)],
-        Some(Run::Starting { step, progress, .. }) => {
-            let (words, done) = starting(*step, *progress);
-            let bar = col().w(200.0).child(Progress::new(done).build(k).label("Starting"));
-            vec![state_line(title("Starting", k), words, k), bar, stop_button(k)]
-        }
+        Some(Run::Starting { step, progress, .. }) => under_way("Starting", *step, *progress, k),
+        Some(Run::Measuring { step, progress, .. }) => under_way("Finding the best drafter", *step, *progress, k),
         Some(Run::Running { state, live, tps, overflow, .. }) => {
             let (used, ctx) = live.as_ref().map_or((0, state.ctx), |l| (l.used, l.ctx));
             let details = row().gap(40.0).child(context(used, ctx, k)).child(address(s, state.port, k));
@@ -176,7 +173,14 @@ fn start_button(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     sized(start).key(format!("start:{}", m.name))
 }
 
-fn starting(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
+/// Something that takes a while and that Stop ends.
+fn under_way(what: &str, step: Step, progress: Option<(u64, u64)>, k: &Kit) -> Vec<El> {
+    let (words, done) = doing(step, progress);
+    let bar = col().w(200.0).child(Progress::new(done).build(k).label(what));
+    vec![state_line(title(what, k), words, k), bar, stop_button(k)]
+}
+
+fn doing(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
     match (step, progress) {
         (Step::FetchingEngine, Some((done, total))) if total > 0 => (
             format!("Fetching the engine, {} of {} MB", megabytes(done), megabytes(total)),
@@ -185,6 +189,14 @@ fn starting(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
         (Step::FetchingEngine, Some((done, _))) => (format!("Fetching the engine, {} MB", megabytes(done)), None),
         (Step::FetchingEngine, None) => ("Fetching the engine".to_string(), None),
         (Step::LoadingModel | Step::Ready, _) => ("Loading the model".to_string(), None),
+        (Step::FetchingDrafters, Some((done, total))) if total > 0 => {
+            (format!("Downloading, {} of {} MB", megabytes(done), megabytes(total)), Some(done as f32 / total as f32))
+        }
+        (Step::FetchingDrafters, _) => ("Downloading".to_string(), None),
+        (Step::FindingDrafters, _) => ("Looking on Hugging Face".to_string(), None),
+        (Step::TestingDrafter { at, of }, _) => {
+            (format!("Testing {at} of {of} on your GPU"), Some((at - 1) as f32 / of as f32))
+        }
     }
 }
 

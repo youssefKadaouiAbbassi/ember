@@ -123,7 +123,7 @@ fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(S
             let words = if spilled { "GPU memory overflowed" } else { "Nothing spilled into system RAM" };
             (words.to_string(), spilled)
         }),
-        Run::Starting { .. } | Run::Stopping { .. } => None,
+        Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => None,
         Run::Idle | Run::Failed { .. } => {
             let Forecast { mib, grows, .. } = forecast?;
             let name = hf::split_quant(s.selected()?).0;

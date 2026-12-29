@@ -8,6 +8,13 @@ pub enum Step {
     FetchingEngine,
     LoadingModel,
     Ready,
+    FindingDrafters,
+    FetchingDrafters,
+    /// Which of how many is being measured, from 1.
+    TestingDrafter {
+        at: usize,
+        of: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

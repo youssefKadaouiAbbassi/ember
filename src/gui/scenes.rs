@@ -24,6 +24,7 @@ pub const ALL: &[Scene] = &[
     ("options", options),
     ("options-running", options_running),
     ("options-add", options_add),
+    ("finding-drafter", finding_drafter),
     ("other-running", other_running),
     ("failed", failed),
     ("overflow", overflow),
@@ -139,6 +140,16 @@ fn loading(s: &mut AppState) {
         progress: None,
         cancel: Cancel::default(),
         without_draft: false,
+    };
+}
+
+fn finding_drafter(s: &mut AppState) {
+    idle(s);
+    s.run = Run::Measuring {
+        model: MUSE.into(),
+        step: Step::TestingDrafter { at: 2, of: 4 },
+        progress: None,
+        cancel: Cancel::default(),
     };
 }
 

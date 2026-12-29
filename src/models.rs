@@ -1,7 +1,7 @@
 //! The models ember knows about: files it downloaded and files registered from anywhere on disk.
 
 use crate::gguf;
-use crate::paths::{Config, ModelEntry};
+use crate::paths::{self, Config, ModelEntry};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
@@ -78,6 +78,34 @@ pub fn discover(model: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     (p.map(|f| dir.join(f)), d.map(|f| dir.join(f)))
 }
 
+/// The image projector and the drafter that switching them on uses.
+pub fn companions(model: &ModelEntry) -> (Option<PathBuf>, Option<PathBuf>) {
+    let (images, drafter) = discover(&model.path);
+    let best = model.best_draft.clone().filter(|f| f.is_file());
+    (model.mmproj.clone().or(images), model.draft.clone().or(best).or(drafter))
+}
+
+/// Deletes those of `files` that ember downloaded and that none of `models` uses or could switch on.
+pub fn delete_unused<'a>(files: impl IntoIterator<Item = &'a PathBuf>, models: &[ModelEntry]) -> Result<()> {
+    let kept: Vec<PathBuf> = models
+        .iter()
+        .flat_map(|m| {
+            let (images, drafter) = companions(m);
+            crate::hf::parts_of(&m.path).into_iter().chain(images).chain(drafter).chain(m.best_draft.clone())
+        })
+        .collect();
+    for file in files.into_iter().filter(|f| f.starts_with(paths::models_dir()) && !kept.contains(f)) {
+        if file.is_file() {
+            std::fs::remove_file(file).with_context(|| format!("cannot delete {}", file.display()))?;
+        }
+        // gone only when nothing else is left in it
+        if let Some(dir) = file.parent() {
+            std::fs::remove_dir(dir).ok();
+        }
+    }
+    Ok(())
+}
+
 /// `stem`, or `stem-2` and so on when a model from another file that still exists has that name.
 fn free_name(stem: &str, path: &Path, models: &[ModelEntry]) -> String {
     let taken =
@@ -117,11 +145,13 @@ pub fn add(
         let name = name
             .unwrap_or_else(|| free_name(&path.file_stem().unwrap_or_default().to_string_lossy(), &path, &c.models));
         let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
+        let best_draft = old.as_ref().and_then(|m| m.best_draft.clone()).filter(|f| f.is_file());
         let entry = ModelEntry {
             name: name.clone(),
             path: path.clone(),
             mmproj: mmproj.or(found_proj),
-            draft: draft.or(found_draft),
+            draft: draft.or_else(|| best_draft.clone()).or(found_draft),
+            best_draft,
             repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
             ctx: old.as_ref().and_then(|m| m.ctx),
             extra_args: old.map_or_default(|m| m.extra_args),

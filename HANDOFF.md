@@ -73,6 +73,14 @@ writes (`opencode::family`); ember's own logo cannot be shown there. 2.6.7 does 
 (both are Meta's); the next opencode knows it. Seen in opencode 2.6.7 on Linux. Images take 0 MiB of GPU memory: 13,853 MiB
 with and without the projector, Muse IQ3_S at 16K with its drafter.
 
+alpha.13: "Best drafter" in the options of a model, and `ember drafter` (`src/drafter.rs`). The owner wants no model or
+drafter named in the code: Hugging Face is searched by the model's name up to its size (`hf::family_name`) and those of its
+`base_model` pages; a drafter whose page names another model is left out, and its vector size must match. Tried on Qwen3-Coder
+30B, Qwen3 8B, Qwen3.8 27B, Llama 3.1 8B, gemma 4 31B and Muse: each finds one to three. Three are measured at 16K beside the one in use, the rest
+is deleted. The winner is `ModelEntry::best_draft`. A tune file now belongs to one drafter: with another one it is ignored.
+Muse IQ3_S here: 56 tok/s instead of 47 and 0.7 GB less, with an 846 MB drafter, found in under 5 minutes. To watch:
+llama.cpp PR 36131 (several guesses checked at once). The q8_0 context format stays off: the owner said no need.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release

@@ -31,6 +31,7 @@ ember stop
 | `ember stop` | Stop the model and free its memory (also engines ember downloaded that a crash left behind) |
 | `ember status` | Is a model running, GPU memory in use, active engine, where ember keeps its files |
 | `ember tune [model]` | Measure settings on this GPU and keep the best. Options: `--min-ctx`, `--max-ctx`, `--kv a,b`, `--vision`, `--no-draft`, `--quick` |
+| `ember drafter [model]` | Try the drafters Hugging Face has for the model on this GPU and keep the best one |
 | `ember bench` | Measure the running model's speed |
 | `ember ask "question" [--image file]` | One question to the running model; with `--image` it tests image input |
 | `ember opencode` | Make the running model usable in [opencode](opencode.md) |

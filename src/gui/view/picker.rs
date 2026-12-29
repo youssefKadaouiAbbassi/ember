@@ -18,6 +18,7 @@ fn about(s: &AppState, m: &ModelInfo) -> String {
     let doing = match s.slot(&m.name) {
         Some(Run::Running { .. }) => "running".to_string(),
         Some(Run::Starting { .. }) => "starting".into(),
+        Some(Run::Measuring { .. }) => "finding a drafter".into(),
         Some(Run::Stopping { .. }) => "stopping".into(),
         None | Some(Run::Idle | Run::Failed { .. }) if m.missing => "file missing".into(),
         None | Some(Run::Idle | Run::Failed { .. }) => size(m.size_bytes),
@@ -125,7 +126,7 @@ fn fetch(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> El {
 /// Image projector, drafter, context and Remove. What an engine loads is settled when it starts, so
 /// for a running model they count from its next start.
 fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
-    let busy = matches!(s.slot(&m.name), Some(Run::Starting { .. } | Run::Stopping { .. }));
+    let busy = s.slot(&m.name).is_some() && s.is_busy();
     let (images, drafter) = (m.images.is_some(), m.drafter.is_some());
     let switch = |on: bool, key: &str, label: &str| Switch::new(on).key(key).label(label).hide_label().disabled(busy);
     let more = s.not_downloaded(m);
@@ -155,6 +156,20 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     } else if let Some(file) = more.as_ref().and_then(|v| v.drafter.as_ref()) {
         let about = format!("Makes answers faster, {} to download", size(file.size));
         lines.push(setting("Drafter", Some(&about), fetch(s, m, true, k), k));
+    }
+    if !m.missing {
+        let name = m.name.clone();
+        let find = button("Find", ButtonVariant::Neutral)
+            .disabled(!s.can_find_drafter())
+            .on_press(move |s: &mut AppState| s.find_drafter(&name))
+            .build(k)
+            .key("find-drafter");
+        let about = if matches!(s.run, Run::Running { .. }) {
+            "Stop the model first: it tests drafters on this GPU"
+        } else {
+            "Tests a few on this GPU, takes some minutes"
+        };
+        lines.push(setting("Best drafter", Some(about), find, k));
     }
     lines.push(context(m, k));
     let name = m.name.clone();

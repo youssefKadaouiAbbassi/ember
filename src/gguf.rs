@@ -41,6 +41,10 @@ impl Meta {
     pub fn ctx_train(&self) -> Option<u64> {
         self.int(&format!("{}.context_length", self.arch()))
     }
+    /// Size of the vectors the model works with. A drafter only fits a model of the same size.
+    pub fn width(&self) -> Option<u64> {
+        self.int(&format!("{}.embedding_length", self.arch()))
+    }
     pub fn is_projector(&self) -> bool {
         matches!(self.str("general.type"), Some("mmproj" | "projector")) || self.arch() == "clip"
     }
@@ -134,6 +138,20 @@ impl<R: Read + Seek> Reader<R> {
 }
 
 pub fn parse<R: Read + Seek>(r: R) -> Result<Meta> {
+    let mut meta = Meta::default();
+    parse_into(r, &mut meta)?;
+    Ok(meta)
+}
+
+/// What the first bytes of a file say, when the rest of it is not there.
+pub fn parse_start(bytes: &[u8]) -> Meta {
+    let mut meta = Meta::default();
+    // it ends in the middle of the header: what came before that counts
+    parse_into(std::io::Cursor::new(bytes), &mut meta).ok();
+    meta
+}
+
+fn parse_into<R: Read + Seek>(r: R, meta: &mut Meta) -> Result<()> {
     let mut rd = Reader { r };
     if &rd.bytes::<4>()? != b"GGUF" {
         bail!("not a GGUF file");
@@ -147,14 +165,13 @@ pub fn parse<R: Read + Seek>(r: R) -> Result<Meta> {
     if count > 1_000_000 {
         bail!("GGUF header is corrupt ({count} metadata entries)");
     }
-    let mut meta = Meta::default();
     for _ in 0..count {
         let key = rd.string()?.context("GGUF header is corrupt (oversized key)")?;
         let ty = rd.u32()?;
         let value = rd.value(ty)?;
         meta.kv.insert(key, value);
     }
-    Ok(meta)
+    Ok(())
 }
 
 pub fn read(path: &Path) -> Result<Meta> {
@@ -225,6 +242,7 @@ pub mod tests {
         assert!(parse(Cursor::new(b"PK\x03\x04 not a model".to_vec())).is_err());
         let mut cut = sample("llama", 4096);
         cut.truncate(cut.len() - 5);
+        assert_eq!(parse_start(&cut).ctx_train(), Some(4096), "what came before the cut");
         assert!(parse(Cursor::new(cut)).is_err());
     }
 }

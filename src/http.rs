@@ -36,6 +36,13 @@ fn download_agent() -> ureq::Agent {
     builder().timeout_recv_response(Some(Duration::from_secs(60))).build().into()
 }
 
+fn authorized<B>(req: ureq::RequestBuilder<B>, bearer: Option<&str>) -> ureq::RequestBuilder<B> {
+    match bearer {
+        Some(token) => req.header("Authorization", format!("Bearer {token}")),
+        None => req,
+    }
+}
+
 /// GET a JSON document. `bearer` is sent as an Authorization header when present.
 pub fn get_json(url: &str, bearer: Option<&str>) -> Result<Value> {
     get_json_query(url, &[], bearer)
@@ -62,10 +69,7 @@ pub fn get_json_or_status(
     for (k, v) in query {
         req = req.query(k, v);
     }
-    if let Some(t) = bearer {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let mut resp = req.call().with_context(|| format!("cannot reach {url}"))?;
+    let mut resp = authorized(req, bearer).call().with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status().as_u16();
     if status != 200 {
         return Ok(Err((status, resp.body_mut().read_to_string().unwrap_or_default())));
@@ -77,6 +81,25 @@ pub fn get_json_or_status(
         .read_json()
         .with_context(|| format!("{url} did not return JSON"))?;
     Ok(Ok(json))
+}
+
+/// The first `count` bytes of a file.
+pub fn first_bytes(url: &str, count: u64, bearer: Option<&str>) -> Result<Vec<u8>> {
+    let req = agent(60).get(url).header("Range", format!("bytes=0-{}", count.saturating_sub(1)));
+    let req = authorized(req, bearer);
+    let resp = req.call().with_context(|| format!("cannot reach {url}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        bail!("{url} answered HTTP {status}");
+    }
+    let mut bytes = Vec::new();
+    resp.into_body().into_reader().take(count).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// MiB as GB with one decimal, the way GPU memory is shown.
+pub fn gb(mib: u64) -> String {
+    format!("{:.1}", mib as f64 / 1024.0)
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -186,10 +209,7 @@ pub fn download(
     if cancel.is_cancelled() {
         bail!("the download was cancelled");
     }
-    let mut req = download_agent().get(url);
-    if let Some(t) = bearer {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
+    let mut req = authorized(download_agent().get(url), bearer);
     if have > 0 {
         req = req.header("Range", format!("bytes={have}-"));
     }

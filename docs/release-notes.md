@@ -16,8 +16,5 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- A drafter or image projector you left out can be downloaded later, in the options of the model ("..." beside its name).
-- Drafter, images and context can be changed while the model runs. "Restart now" applies them.
-- "Back" goes from a model's versions to the search page, and from there to the main screen.
-- The model picker of opencode's desktop app shows the logo of the model's maker. Start the model once to get it.
-- A drafter or projector you leave out of a download stays off, also when its file is already in the folder.
+- "Best drafter" in the options of a model ("..." beside its name): ember looks on Hugging Face for drafters made for that model, tests them on your GPU and keeps the best one. It works for any model somebody made a drafter for.
+- If you used `ember tune` on a model with a drafter, run it once more: measurements now belong to one drafter.

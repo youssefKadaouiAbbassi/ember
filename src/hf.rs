@@ -1,6 +1,7 @@
 //! Hugging Face: find GGUF models, list a repository's files, download with resume and checksum.
 
 use crate::events::{Cancel, Event};
+use crate::gguf;
 use crate::http;
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
@@ -131,6 +132,96 @@ pub fn files(repo: &str) -> Result<Vec<RepoFile>> {
     Ok(list)
 }
 
+fn name_of(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo)
+}
+
+/// The repositories a page says it was made from.
+fn bases(page: &Value) -> Vec<String> {
+    let base = &page["cardData"]["base_model"];
+    let several = base.as_array().into_iter().flatten().filter_map(Value::as_str);
+    base.as_str().into_iter().chain(several).map(String::from).collect()
+}
+
+/// A model's name without what follows its size: finetunes, formats and drafters of one model all
+/// share it. `Qwen3-Coder-30B-A3B-Instruct` is `Qwen3-Coder-30B-A3B`.
+pub fn family_name(repo: &str) -> &str {
+    let name = name_of(repo);
+    let is_size = |word: &str| {
+        let count = word.strip_suffix(['B', 'b', 'M', 'm']);
+        count.is_some_and(|n| n.ends_with(|c: char| c.is_ascii_digit()))
+    };
+    let mut end = None;
+    let mut at = 0;
+    for word in name.split(['-', '_']) {
+        at += word.len();
+        if is_size(word) {
+            end = Some(at);
+        }
+        at += 1;
+    }
+    end.map_or_else(|| name.trim_end_matches("-GGUF"), |end| &name[..end])
+}
+
+/// The family names of a repository and of what it was made from.
+pub fn lineage(repo: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut next = Some(repo.to_string());
+    for _ in 0..4 {
+        let Some(repo) = next.take() else { break };
+        // a page that is gone ends the line: what was found before it still counts
+        let page = http::get_json(&format!("{HUB}/api/models/{repo}"), token().as_deref()).unwrap_or_default();
+        // a renamed repository answers under its new name
+        let name = family_name(page["id"].as_str().unwrap_or(&repo)).to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        next = bases(&page).into_iter().next();
+    }
+    names
+}
+
+/// A repository found by `of_architecture`.
+#[derive(Debug)]
+pub struct Found {
+    pub repo: String,
+    pub downloads: u64,
+    /// What its page says it was made from or for.
+    pub bases: Vec<String>,
+}
+
+/// Repositories that match `query` and hold a GGUF file of one of these architectures.
+pub fn of_architecture(query: &str, architectures: &[&str]) -> Result<Vec<Found>> {
+    let params = [
+        ("search", query),
+        ("filter", "gguf"),
+        ("sort", "downloads"),
+        ("direction", "-1"),
+        ("limit", "30"),
+        ("expand[]", "gguf"),
+        ("expand[]", "downloads"),
+        ("expand[]", "cardData"),
+    ];
+    let page = http::get_json_query(&format!("{HUB}/api/models"), &params, token().as_deref())?;
+    Ok(page.as_array().map_or_default(|a| {
+        a.iter()
+            .filter(|m| m["gguf"]["architecture"].as_str().is_some_and(|arch| architectures.contains(&arch)))
+            .filter_map(|m| {
+                Some(Found {
+                    repo: m["id"].as_str()?.to_string(),
+                    downloads: m["downloads"].as_u64().unwrap_or(0),
+                    bases: bases(m),
+                })
+            })
+            .collect()
+    }))
+}
+
+/// The start of a file's header, read without downloading the file.
+pub fn header(repo: &str, f: &RepoFile) -> Result<gguf::Meta> {
+    Ok(gguf::parse_start(&http::first_bytes(&url_of(repo, f), 64 << 10, token().as_deref())?))
+}
+
 /// File name without `.gguf` and without a `-00001-of-00003` part suffix.
 fn stem(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -207,25 +298,28 @@ fn url_path(path: &str) -> String {
     out
 }
 
-fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
+fn url_of(repo: &str, f: &RepoFile) -> String {
+    format!("{HUB}/{repo}/resolve/main/{}?download=true", url_path(&f.path))
+}
+
+pub fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
     dir.join(f.path.rsplit('/').next().unwrap_or(&f.path))
 }
 
-fn part_of(dest: &Path) -> PathBuf {
+pub fn part_of(dest: &Path) -> PathBuf {
     let mut part = dest.as_os_str().to_owned();
     part.push(".part");
     PathBuf::from(part)
 }
 
 /// Fetches one file, unless it is already there, and checks it against the repository's checksum.
-fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+pub fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
     let dest = dest_of(f, dir);
     if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
         progress(f.size, f.size);
         return Ok(dest);
     }
-    let url = format!("{HUB}/{repo}/resolve/main/{}?download=true", url_path(&f.path));
-    http::download(&url, &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
+    http::download(&url_of(repo, f), &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
     Ok(dest)
 }
 
@@ -254,7 +348,7 @@ pub fn size_of(model: &Path) -> u64 {
     parts_of(model).iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
 }
 
-fn folder_of(repo: &str) -> PathBuf {
+pub fn folder_of(repo: &str) -> PathBuf {
     paths::models_dir().join(repo.replace('/', "--"))
 }
 
@@ -674,6 +768,21 @@ mod tests {
         assert!(parse_link("https://example.com/a/b").unwrap_err().contains("not from Hugging Face"));
         assert!(parse_link("https://huggingface.co.evil.com/a/b").is_err());
         assert!(parse_link("https://huggingface.co/datasets/a/b").unwrap_err().contains("not to a model"));
+    }
+
+    #[test]
+    fn a_family_name_ends_with_the_size() {
+        for (repo, name) in [
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", "Qwen3-Coder-30B-A3B"),
+            ("z-lab/Qwen3-Coder-30B-A3B-DFlash", "Qwen3-Coder-30B-A3B"),
+            ("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", "Muse-Glimmer-1.5-30B"),
+            ("google/gemma-4-31B-it", "gemma-4-31B"),
+            ("ggml-org/SmolVLM-256M-Instruct-GGUF", "SmolVLM-256M"),
+            ("someone/Nameless-GGUF", "Nameless"),
+            ("Plain", "Plain"),
+        ] {
+            assert_eq!(family_name(repo), name);
+        }
     }
 
     fn sized(path: &str, size: u64) -> RepoFile {

@@ -9,8 +9,8 @@ use crate::paths::{self, Config, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
-use crate::{engine, install, models, opencode, tune};
-use anyhow::{Context, Result, bail};
+use crate::{drafter, engine, install, models, opencode, tune};
+use anyhow::{Result, bail};
 use std::path::Path;
 
 /// One registered model, as a row shows it.
@@ -91,6 +91,8 @@ pub trait Core: Send + Sync {
     fn download(&self, what: &Pending, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String>;
     fn discard(&self, what: &Pending) -> Result<()>;
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started>;
+    /// Looks for a better drafter on Hugging Face and measures it here. What came of it, in words.
+    fn find_drafter(&self, model: &str, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String>;
     fn stop(&self) -> Result<Stopped>;
     /// Puts the running model into opencode's list. What there is to say about it, if anything.
     fn link_opencode(&self, running: &State) -> Result<Option<String>>;
@@ -109,10 +111,9 @@ fn file_name(path: &Path) -> String {
 }
 
 fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
-    let (found_images, found_drafter) = models::discover(&model.path);
+    let (found_images, found_drafter) = models::companions(model);
     let measured = tune::TuneFile::load(model);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
-    let found_drafter = model.draft.clone().or(found_drafter);
     let max_ctx = gguf::read(&model.path).ok().and_then(|g| g.ctx_train()).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
         ctx: model.ctx,
@@ -123,7 +124,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         size_bytes: hf::size_of(&model.path),
         images: model.mmproj.as_deref().map(file_name),
         drafter: model.draft.as_deref().map(file_name),
-        found_images: model.mmproj.clone().or(found_images).as_deref().map(file_name),
+        found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
         measured_tps: best.map(|r| r.gen_tps),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
@@ -141,19 +142,8 @@ fn is_ours(model: &ModelEntry) -> bool {
 
 /// Deletes a removed model's files, except those another model still uses.
 fn delete_files(model: &ModelEntry, others: &[ModelEntry]) -> Result<()> {
-    let used = |file: &Path| {
-        others.iter().any(|m| m.path == file || m.mmproj.as_deref() == Some(file) || m.draft.as_deref() == Some(file))
-    };
     let parts = hf::parts_of(&model.path);
-    let files = parts.iter().chain(&model.mmproj).chain(&model.draft);
-    for file in files.filter(|f| f.starts_with(paths::models_dir()) && !used(f) && f.is_file()) {
-        std::fs::remove_file(file).with_context(|| format!("cannot delete {}", file.display()))?;
-    }
-    // gone only when nothing else is left in it
-    if let Some(dir) = model.path.parent() {
-        std::fs::remove_dir(dir).ok();
-    }
-    Ok(())
+    models::delete_unused(parts.iter().chain(&model.mmproj).chain(&model.draft).chain(&model.best_draft), others)
 }
 
 impl Core for RealCore {
@@ -205,11 +195,11 @@ impl Core for RealCore {
         let Some(entry) = cfg.models.iter().find(|m| m.name == model) else {
             bail!("no model named {model}");
         };
-        let (found_images, found_drafter) = models::discover(&entry.path);
+        let (found_images, found_drafter) = models::companions(entry);
         Config::update(|c| {
             if let Some(m) = c.models.iter_mut().find(|m| m.name == model) {
-                m.mmproj = if images { m.mmproj.take().or(found_images) } else { None };
-                m.draft = if drafter { m.draft.take().or(found_drafter) } else { None };
+                m.mmproj = found_images.filter(|_| images);
+                m.draft = found_drafter.filter(|_| drafter);
             }
         })?;
         Ok(())
@@ -259,6 +249,10 @@ impl Core for RealCore {
     fn start(&self, model: &str, without_draft: bool, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
         let req = StartRequest { model: Some(model.to_string()), without_draft, ..Default::default() };
         run::start(&req, cancel, on)
+    }
+
+    fn find_drafter(&self, model: &str, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+        drafter::find(Some(model), cancel, on)
     }
 
     fn stop(&self) -> Result<Stopped> {

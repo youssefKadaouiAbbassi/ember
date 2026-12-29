@@ -67,6 +67,20 @@ All results are saved. `ember start` re-checks free GPU memory each time and pic
 **right now**, so a browser that took an extra gigabyte makes ember choose a smaller context instead of
 overflowing.
 
+## How the best drafter is found
+
+"Find" beside "Best drafter" in a model's options, or `ember drafter`. Nothing in ember names a model or a drafter:
+
+1. Hugging Face is searched for drafters by the name of the model and of what it was made from, up to the size in the
+   name (`Qwen3-Coder-30B-A3B`). One whose page names another model is left out.
+2. Of the three most downloaded repositories, one file each: the largest up to a tenth of the model's size. The start
+   of the file must have the model's vector size.
+3. The drafter in use and the new ones each write the same text on this GPU.
+4. The fastest stays. Among those within 10% of it, the one that takes the least GPU memory. The one in use is only
+   replaced for a clear gain, and the other downloads are deleted.
+
+A drafter changes the speed, not the answers: the model checks every word it guesses.
+
 ## Overflow ("the whole PC stutters")
 
 When a model does not fit, Windows silently moves part of it into system RAM ("shared GPU memory"); everything

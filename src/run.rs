@@ -78,6 +78,14 @@ pub fn port_busy(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
 }
 
+/// Measuring uses the port of the config.
+pub fn need_port(port: u16) -> Result<()> {
+    if port_busy(port) {
+        bail!("port {port} is in use by another program; change \"port\" in ember's config");
+    }
+    Ok(())
+}
+
 fn uses_draft_model(spec: Spec) -> bool {
     match spec {
         Spec::None | Spec::Ngram => false,
@@ -178,7 +186,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     }
 
     let gpu = gpu::query(cfg.gpu_index);
-    let avail = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
+    let avail = gpu.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
     let tuned = tune::TuneFile::load(&m);
     if tuned.is_none() {
         note("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
@@ -401,6 +409,7 @@ mod tests {
             total_mib: Some(16380),
             base_used_mib: Some(300),
             tuned_unix: 0,
+            draft: None,
             results,
         }
     }

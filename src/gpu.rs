@@ -17,6 +17,13 @@ pub struct Gpu {
     pub driver: String,
 }
 
+impl Gpu {
+    /// What a model may take now, with the safety margin kept free (MiB).
+    pub fn avail_mib(&self, safety_mib: u64) -> u64 {
+        self.total_mib.saturating_sub(self.used_mib + safety_mib)
+    }
+}
+
 /// Parses one line of `nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version
 /// --format=csv,noheader,nounits`.
 pub fn parse_smi(line: &str) -> Option<Gpu> {

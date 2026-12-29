@@ -21,6 +21,7 @@ macro_rules! note_part {
     }};
 }
 
+mod drafter;
 mod engine;
 mod events;
 mod gguf;
@@ -126,6 +127,8 @@ enum Cmd {
         #[arg(long)]
         quick: bool,
     },
+    /// Try the drafters Hugging Face has for a model on this GPU and keep the best one
+    Drafter { model: Option<String> },
     /// Measure the speed of the running model
     Bench,
     /// Ask the running model one question (add images to test image input)
@@ -304,6 +307,11 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Tune { model, min_ctx, max_ctx, kv, vision, no_draft, quick } => {
             tune_cmd(model.as_deref(), min_ctx, max_ctx, kv, vision, no_draft, quick)
         }
+        Cmd::Drafter { model } => {
+            let meter = RefCell::new(None);
+            out!("{}", drafter::find(model.as_deref(), &Cancel::default(), &|e| print_event(&meter, e))?);
+            Ok(())
+        }
         Cmd::Bench => bench(),
         Cmd::Ask { prompt, image, max_tokens } => ask(&prompt, &image, max_tokens),
         Cmd::Opencode { launch, default, remove, config_dir, format } => {
@@ -481,9 +489,7 @@ fn tune_cmd(
     let meter = RefCell::new(None);
     let (engine_name, eng) = engine::active(&mut cfg, &Cancel::default(), &|e| print_event(&meter, e))?;
     let caps = engine::caps(&eng)?;
-    if run::port_busy(cfg.port) {
-        bail!("port {} is in use by another program; change \"port\" in ember's config", cfg.port);
-    }
+    run::need_port(cfg.port)?;
     let meta = gguf::read(&m.path)?;
     let train = u32::try_from(meta.ctx_train().unwrap_or(131_072)).unwrap_or(u32::MAX);
     let min_ctx = min_ctx.unwrap_or(cfg.min_ctx).min(train);
@@ -505,7 +511,7 @@ fn tune_cmd(
         specs.extend([Spec::Draft, Spec::DraftCpu]);
     }
     let gpu = gpu::query(cfg.gpu_index);
-    let avail_mib = gpu.as_ref().map(|g| g.total_mib.saturating_sub(g.used_mib + cfg.safety_mib));
+    let avail_mib = gpu.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
     let vision = vision.unwrap_or_else(|| run::default_vision(&m));
     let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
 
@@ -530,12 +536,15 @@ fn tune_cmd(
         port: cfg.port,
         safety_mib: cfg.safety_mib,
         gpu_index: cfg.gpu_index,
+        cancel: &Cancel::default(),
+        short: false,
     };
     let results = tune::search(&plan, |s| runner.run(s));
     let chosen = tune::choose(&results, avail_mib, min_ctx).or_else(|| tune::choose(&results, None, min_ctx));
     let file = tune::TuneFile {
         model_path: m.path.clone(),
         model_size: std::fs::metadata(&m.path)?.len(),
+        draft: m.draft.clone(),
         engine: engine_name,
         gpu: gpu.as_ref().map_or_default(|g| g.name.clone()),
         total_mib: gpu.as_ref().map(|g| g.total_mib),

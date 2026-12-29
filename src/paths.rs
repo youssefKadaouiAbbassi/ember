@@ -106,6 +106,8 @@ pub struct ModelEntry {
     pub path: PathBuf,
     pub mmproj: Option<PathBuf>,
     pub draft: Option<PathBuf>,
+    /// The drafter that won on this GPU: what switching the drafter on uses, before any beside the model.
+    pub best_draft: Option<PathBuf>,
     pub repo: Option<String>,
     /// Context to start with, in tokens. None: the measured best, else `Config::min_ctx`.
     pub ctx: Option<u32>,

@@ -37,6 +37,13 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         }
         snapshot();
     };
+    let stop = || match core.stop() {
+        Ok(stopped) => send(Msg::Stopped(stopped)),
+        Err(e) => {
+            send(failed(e));
+            snapshot();
+        }
+    };
     match job {
         Job::Refresh => snapshot(),
         Job::Tick => send(Msg::Reading(Box::new(core.reading()))),
@@ -63,6 +70,17 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
                 Err(e) => send(Msg::StartFailed { error: format!("{e:#}"), log: core.log_tail(LOG_LINES) }),
             }
         }
+        Job::FindDrafter { model, cancel } => {
+            let forward = paced(|event| send(Msg::Event(event)));
+            let done = core.find_drafter(&model, &cancel, &forward).map_err(|e| format!("{e:#}"));
+            if cancel.is_cancelled() {
+                // its downloads are deleted by now, so the window may close
+                stop();
+            } else {
+                send(Msg::DrafterFound(done));
+            }
+            snapshot();
+        }
         Job::List { repo } => {
             if core.fetch_engine_to_see_gpu() {
                 snapshot();
@@ -87,12 +105,10 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             let forward = paced(|event| send(Msg::Updating(event)));
             send(Msg::UpdateStarted(core.update(&to, &forward).map_err(|e| format!("{e:#}"))));
         }
-        Job::Stop => match core.stop() {
-            Ok(stopped) => send(Msg::Stopped(stopped)),
-            Err(e) => {
-                send(failed(e));
-                snapshot();
-            }
-        },
+        Job::Halt => {
+            // should it live on, the stop at the end of the search says why
+            core.stop().ok();
+        }
+        Job::Stop => stop(),
     }
 }

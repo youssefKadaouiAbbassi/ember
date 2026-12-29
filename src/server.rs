@@ -142,7 +142,10 @@ pub fn build_args(
                 anyhow!("{} has no draft model; add one with `ember add <model> --draft <file>`", model.name)
             })?;
             push(&["-md", &path(draft)]);
-            let file = draft.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            // what the file says it is, and its name for the heads that share an architecture
+            let arch = gguf::read(draft).map_or_default(|meta| meta.arch().to_string());
+            let name = draft.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let file = format!("{arch} {name}");
             let head = [("eagle3", "draft-eagle3"), ("mtp-", "draft-mtp")];
             if let Some((_, ty)) = head.iter().find(|(part, ty)| file.contains(part) && caps.has(ty)) {
                 push(&["--spec-type", &with_repeats(caps, ty)]);
@@ -546,6 +549,17 @@ mod tests {
         ));
         assert!(args(&caps, &s).contains("--spec-type draft-dflash,ngram-mod "));
         assert!(args(&caps, &s).contains("--spec-draft-n-ubatch 256"));
+    }
+
+    #[test]
+    fn a_drafter_is_known_by_its_header_whatever_its_name() {
+        let file = std::env::temp_dir().join(format!("ember-draft-{}.gguf", std::process::id()));
+        std::fs::write(&file, crate::gguf::tests::sample("dflash", 4096)).unwrap();
+        let s = Settings { ctx: 8192, kv: "f16".into(), spec: Spec::Draft, vision: Vision::Off };
+        let with = ModelEntry { draft: Some(file.clone()), ..model() };
+        let line = build_args(&Caps::from_help(HELP), &with, &s, 1, "m", 0).unwrap().join(" ");
+        std::fs::remove_file(&file).ok();
+        assert!(line.contains("--spec-type draft-dflash"), "{line}");
     }
 
     #[test]

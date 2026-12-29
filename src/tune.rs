@@ -54,6 +54,9 @@ impl RunResult {
 pub struct TuneFile {
     pub model_path: PathBuf,
     pub model_size: u64,
+    /// The drafter the model had then.
+    #[serde(default)]
+    pub draft: Option<PathBuf>,
     pub engine: String,
     pub gpu: String,
     pub total_mib: Option<u64>,
@@ -66,13 +69,14 @@ impl TuneFile {
     pub fn load(model: &ModelEntry) -> Option<TuneFile> {
         let t: TuneFile = paths::load_json(&paths::tune_file(&model.name)).ok()??;
         let size = std::fs::metadata(&model.path).map_or(0, |m| m.len());
-        // results for another file under the same name are worthless
-        (t.model_path == model.path && t.model_size == size).then_some(t)
+        // results for another file under the same name, or with another drafter, are worthless
+        let same_drafter = model.draft.is_none() || t.draft == model.draft;
+        (t.model_path == model.path && t.model_size == size && same_drafter).then_some(t)
     }
 }
 
 /// Speeds within this share of the fastest count as equally fast; context then decides.
-const NEAR: f64 = 0.90;
+pub const NEAR: f64 = 0.90;
 /// Speculative decoding must be this much faster than plain decoding to be worth its risk.
 const SPEC_EDGE: f64 = 1.05;
 
@@ -252,8 +256,9 @@ pub fn speed_of(resp: &Value, wall: Duration) -> Speed {
     }
 }
 
-fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32) -> Result<Speed> {
-    let body = json!({
+/// `greedy`: the likeliest word every time, so that two runs write the same text.
+fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32, greedy: bool) -> Result<Speed> {
+    let mut body = json!({
         "model": alias,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
@@ -261,6 +266,9 @@ fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32) ->
         "stream": false,
         "cache_prompt": false,
     });
+    if greedy {
+        body["temperature"] = json!(0);
+    }
     let start = Instant::now();
     let resp = server::chat(port, &body, 900)?;
     let measured = speed_of(&resp, start.elapsed());
@@ -309,19 +317,29 @@ const CODE_PROMPT: &str = "Write a complete Python module that implements an LRU
 /// The standard measurement: a code-writing answer and a long prompt. `soak` adds longer
 /// generations, which is where an unstable draft model crashes.
 pub fn bench(port: u16, alias: &str, soak: bool) -> Result<Speed> {
-    one_chat(port, alias, "Say hello.", 8, 1)?;
+    one_chat(port, alias, "Say hello.", 8, 1, false)?;
     let mut total = Speed::default();
-    total.add(one_chat(port, alias, CODE_PROMPT, 400, 42)?);
-    total.add(one_chat(port, alias, &long_prompt(), 256, 42)?);
+    total.add(one_chat(port, alias, CODE_PROMPT, 400, 42, false)?);
+    total.add(one_chat(port, alias, &long_prompt(), 256, 42, false)?);
     if soak {
         for seed in [7, 8, 9] {
-            total.add(one_chat(port, alias, CODE_PROMPT, 700, seed)?);
+            total.add(one_chat(port, alias, CODE_PROMPT, 700, seed, false)?);
         }
         // coding tools talk to the model through tool calls, and a draft can break those
         for seed in [7, 8] {
             tool_chat(port, alias, seed)?;
         }
     }
+    Ok(total)
+}
+
+/// A short measurement that is the same work for every drafter of a model, a tool call included.
+pub fn compare(port: u16, alias: &str) -> Result<Speed> {
+    one_chat(port, alias, "Say hello.", 8, 1, true)?;
+    let mut total = Speed::default();
+    total.add(one_chat(port, alias, CODE_PROMPT, 500, 42, true)?);
+    total.add(one_chat(port, alias, &long_prompt(), 300, 42, true)?);
+    tool_chat(port, alias, 7)?;
     Ok(total)
 }
 
@@ -332,6 +350,9 @@ pub struct Runner<'a> {
     pub port: u16,
     pub safety_mib: u64,
     pub gpu_index: u32,
+    pub cancel: &'a Cancel,
+    /// Only the short measurement, to hold drafters against each other.
+    pub short: bool,
 }
 
 impl Runner<'_> {
@@ -365,10 +386,14 @@ impl Runner<'_> {
         let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
             let mut child = server::spawn(self.server, &args, &log, self.gpu_index, false)?;
             let sampler = gpu::Sampler::start(self.gpu_index, child.id());
-            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15), &Cancel::default())
+            let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15), self.cancel)
                 .and_then(|()| {
                     r.load_secs = start.elapsed().as_secs_f64();
-                    let speed = bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu));
+                    let speed = if self.short {
+                        compare(self.port, &alias)
+                    } else {
+                        bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu))
+                    };
                     match child.try_wait() {
                         Ok(Some(status)) => Err(anyhow!("the engine crashed ({status})")),
                         _ => speed,

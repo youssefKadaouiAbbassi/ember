@@ -5,6 +5,7 @@ use super::core::{ModelInfo, Reading, Snapshot};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Version};
+pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
 use crate::paths::State;
 use crate::run::{Started, Stopped};
@@ -39,6 +40,13 @@ pub enum Run {
         progress: Option<(u64, u64)>,
         cancel: Cancel,
         without_draft: bool,
+    },
+    /// Drafters are being looked for, downloaded and tested: the card is taken.
+    Measuring {
+        model: String,
+        step: Step,
+        progress: Option<(u64, u64)>,
+        cancel: Cancel,
     },
     Running {
         model: String,
@@ -241,6 +249,13 @@ pub enum Job {
         without_draft: bool,
         cancel: Cancel,
     },
+    /// Measure the drafters there are for a model and keep the best.
+    FindDrafter {
+        model: String,
+        cancel: Cancel,
+    },
+    /// Ends the engine drafters are tested with. The search it belongs to reports.
+    Halt,
     Stop,
     LookForUpdate,
     Update(Release),
@@ -264,6 +279,8 @@ pub enum Msg {
         error: String,
         log: String,
     },
+    /// What came of the search for a better drafter, or why it failed.
+    DrafterFound(Result<String, String>),
     Stopped(Stopped),
     Log(String),
     Added(Result<String, String>),
@@ -342,11 +359,6 @@ pub struct AppState {
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
     taken: Vec<Taken>,
-}
-
-/// MiB as GB with one decimal, the way every size is shown.
-pub fn gb(mib: u64) -> String {
-    format!("{:.1}", mib as f64 / 1024.0)
 }
 
 /// How much of the engine spilled into system RAM, when that can be read.
@@ -465,7 +477,7 @@ impl AppState {
     /// The setup closes ember, so nothing may be under way that this would cut off. A running
     /// model is not: it goes on, and the new ember finds it.
     pub fn can_update(&self) -> bool {
-        !self.is_downloading() && !matches!(self.run, Run::Starting { .. } | Run::Stopping { .. })
+        !self.is_downloading() && !self.is_busy()
     }
 
     pub fn press_update(&mut self) {
@@ -495,7 +507,10 @@ impl AppState {
     pub fn active_model(&self) -> Option<&str> {
         match &self.run {
             Run::Idle | Run::Failed { .. } => None,
-            Run::Starting { model, .. } | Run::Running { model, .. } | Run::Stopping { model, .. } => Some(model),
+            Run::Starting { model, .. }
+            | Run::Measuring { model, .. }
+            | Run::Running { model, .. }
+            | Run::Stopping { model, .. } => Some(model),
         }
     }
 
@@ -504,6 +519,7 @@ impl AppState {
         let owner = match &self.run {
             Run::Idle => None,
             Run::Starting { model, .. }
+            | Run::Measuring { model, .. }
             | Run::Running { model, .. }
             | Run::Stopping { model, .. }
             | Run::Failed { model, .. } => Some(model.as_str()),
@@ -543,7 +559,7 @@ impl AppState {
         let gpu = self.gpu.as_ref().filter(|g| g.total_mib > 0)?;
         let (own, report) = match &self.run {
             Run::Running { state, .. } => (state.own_mib, state.report.as_ref()),
-            Run::Idle | Run::Starting { .. } | Run::Stopping { .. } | Run::Failed { .. } => (None, None),
+            _ => (None, None),
         };
         Some(memory::segments(gpu.total_mib, gpu.used_mib, own, report))
     }
@@ -567,7 +583,7 @@ impl AppState {
                 }
             }
             Msg::Event(event) => {
-                if let Run::Starting { step, progress, .. } = &mut self.run {
+                if let Run::Starting { step, progress, .. } | Run::Measuring { step, progress, .. } = &mut self.run {
                     match event {
                         Event::Step(to) => (*step, *progress) = (to, None),
                         Event::Progress { done, total } => *progress = Some((done, total)),
@@ -585,6 +601,12 @@ impl AppState {
                     // the engine may have been fetched before it failed
                     self.send(Job::Refresh);
                 }
+            }
+            Msg::DrafterFound(result) => {
+                if matches!(self.run, Run::Measuring { .. }) {
+                    self.run = Run::Idle;
+                }
+                self.notice = Some(result.unwrap_or_else(|why| first_line(&why)));
             }
             Msg::Stopped(stopped) => return self.stopped(stopped),
             Msg::Say(words) => {
@@ -806,7 +828,7 @@ impl AppState {
     pub fn next_forecast(&self) -> Option<Forecast> {
         match self.run {
             Run::Idle | Run::Failed { .. } => self.forecast(self.picked()?),
-            Run::Starting { .. } | Run::Running { .. } | Run::Stopping { .. } => None,
+            Run::Starting { .. } | Run::Measuring { .. } | Run::Running { .. } | Run::Stopping { .. } => None,
         }
     }
 
@@ -1023,7 +1045,8 @@ impl AppState {
                 let overflow = spilled(reading.shared_mib, &state);
                 self.show_running(state, overflow);
             }
-            (Run::Idle | Run::Failed { .. }, None) | (Run::Starting { .. } | Run::Stopping { .. }, _) => {}
+            (Run::Idle | Run::Failed { .. }, None)
+            | (Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. }, _) => {}
         }
     }
 
@@ -1069,9 +1092,31 @@ impl AppState {
         self.send(Job::Start { model: model.to_string(), without_draft, cancel });
     }
 
-    /// The engine is on its way up or down: no other model can start.
+    /// Measuring needs the card to itself, and the network.
+    pub fn can_find_drafter(&self) -> bool {
+        matches!(self.run, Run::Idle | Run::Failed { .. }) && !self.is_downloading()
+    }
+
+    /// Looks for a better drafter. Stop ends it.
+    pub fn find_drafter(&mut self, model: &str) {
+        if self.held_by_update() || !self.can_find_drafter() {
+            return;
+        }
+        let cancel = Cancel::default();
+        self.over = Over::Nothing;
+        self.notice = None;
+        self.run = Run::Measuring {
+            model: model.to_string(),
+            step: Step::FindingDrafters,
+            progress: None,
+            cancel: cancel.clone(),
+        };
+        self.send(Job::FindDrafter { model: model.to_string(), cancel });
+    }
+
+    /// The engine is on its way up or down, or being measured with: no other model can start.
     pub fn is_busy(&self) -> bool {
-        matches!(self.run, Run::Starting { .. } | Run::Stopping { .. })
+        matches!(self.run, Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. })
     }
 
     /// Start on a model. A second press while one start is under way does nothing.
@@ -1084,14 +1129,15 @@ impl AppState {
             Run::Running { model: current, .. } if current != model => {
                 self.dialog = Some(Dialog::Switch { from: current.clone(), to: model.to_string() });
             }
-            Run::Running { .. } | Run::Starting { .. } | Run::Stopping { .. } => {}
+            Run::Running { .. } | Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => {}
         }
     }
 
     /// Stops the engine, and whatever comes after it.
     fn begin_stop(&mut self, then: Then) -> bool {
+        let job = if matches!(self.run, Run::Measuring { .. }) { Job::Halt } else { Job::Stop };
         let model = match &self.run {
-            Run::Starting { model, cancel, .. } => {
+            Run::Starting { model, cancel, .. } | Run::Measuring { model, cancel, .. } => {
                 cancel.cancel();
                 model.clone()
             }
@@ -1099,7 +1145,7 @@ impl AppState {
             Run::Idle | Run::Stopping { .. } | Run::Failed { .. } => return false,
         };
         self.run = Run::Stopping { model, then };
-        self.send(Job::Stop);
+        self.send(job);
         true
     }
 
@@ -1145,6 +1191,11 @@ impl AppState {
             }
             Run::Starting { .. } | Run::Running { .. } => {
                 self.dialog = Some(Dialog::CloseWhileRunning);
+                false
+            }
+            // nothing worth a question is lost: the search can be started again
+            Run::Measuring { .. } => {
+                self.begin_stop(Then::Quit);
                 false
             }
             Run::Stopping { then, .. } => {
@@ -1203,7 +1254,7 @@ impl AppState {
     pub fn up_minutes(&self) -> Option<u64> {
         match &self.run {
             Run::Running { state, .. } => Some(self.now_unix.saturating_sub(state.started_unix) / 60),
-            Run::Idle | Run::Starting { .. } | Run::Stopping { .. } | Run::Failed { .. } => None,
+            _ => None,
         }
     }
 

@@ -674,6 +674,11 @@ impl Core for FakeCore {
             None => Err(anyhow!("no result scripted")),
         }
     }
+    fn find_drafter(&self, model: &str, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+        self.call(format!("find drafter {model}"));
+        on(Event::Step(Step::TestingDrafter { at: 1, of: 2 }));
+        if cancel.is_cancelled() { Err(anyhow!("cancelled")) } else { Ok("Found a better drafter.".into()) }
+    }
     fn stop(&self) -> Result<Stopped> {
         self.call("stop");
         Ok(stopped())
@@ -1103,6 +1108,60 @@ fn a_drafter_that_was_left_out_can_be_downloaded_later() {
 }
 
 #[test]
+fn finding_the_best_drafter_holds_the_slot_until_it_is_done() {
+    let (mut s, jobs, now) = app();
+    s.toggle_options();
+    let mut rt = window(s);
+    rt.click("find-drafter");
+    assert!(matches!(&jobs.take()[..], [Job::FindDrafter { model, .. }] if model == "A"));
+    let s = &mut rt.state;
+    assert_eq!((s.over, s.is_busy()), (Over::Nothing, true));
+    s.press_start("A", false);
+    s.find_drafter("A");
+    assert!(jobs.is_empty(), "one thing at a time");
+    s.apply(Msg::Event(Event::Step(Step::TestingDrafter { at: 2, of: 4 })), now);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Testing 2 of 4 on your GPU");
+    rt.state.apply(Msg::DrafterFound(Ok("Found a better drafter.".into())), now);
+    assert!(matches!(rt.state.run, Run::Idle));
+    assert_eq!(rt.state.notice.as_deref(), Some("Found a better drafter."));
+}
+
+#[test]
+fn stop_ends_the_search_for_a_drafter_and_the_search_reports_it() {
+    let (mut s, jobs, _) = app();
+    s.find_drafter("A");
+    let Some(Job::FindDrafter { model, cancel }) = jobs.take().pop() else { panic!("no search") };
+    s.press_stop();
+    assert!(cancel.is_cancelled() && matches!(&jobs.take()[..], [Job::Halt]));
+    let core = FakeCore::default();
+    let sent = Mutex::new(Vec::new());
+    run_job(&core, Job::FindDrafter { model, cancel }, &|msg| sent.lock().unwrap().push(msg));
+    let sent = sent.into_inner().unwrap();
+    assert!(matches!(&sent[..], [Msg::Event(_), Msg::Stopped(_), Msg::Snapshot(_)]), "{sent:?}");
+}
+
+#[test]
+fn closing_the_window_gives_up_the_search_for_a_drafter() {
+    let (mut s, jobs, now) = app();
+    s.find_drafter("A");
+    jobs.take();
+    assert!(!s.close_requested(), "it closes once the engine is gone");
+    assert!(s.dialog.is_none() && matches!(&jobs.take()[..], [Job::Halt]));
+    assert_eq!(s.apply(Msg::Stopped(stopped()), now), Next::Quit);
+}
+
+#[test]
+fn a_running_model_has_to_stop_before_drafters_are_measured() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    jobs.take();
+    s.find_drafter("A");
+    assert!(jobs.is_empty() && matches!(s.run, Run::Running { .. }));
+}
+
+#[test]
 fn remove_is_among_the_options_of_the_model_and_closes_them() {
     let (mut s, jobs, _) = app();
     s.toggle_options();
@@ -1355,7 +1414,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 28);
+    assert_eq!(scenes::ALL.len(), 29);
 }
 
 #[test]
