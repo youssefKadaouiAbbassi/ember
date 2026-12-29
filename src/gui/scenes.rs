@@ -39,6 +39,7 @@ pub const ALL: &[Scene] = &[
     ("versions-drafter", versions_drafter),
     ("versions-experts", versions_experts),
     ("versions-table", versions_table),
+    ("versions-small-card", versions_small_card),
     ("idle-experts", idle_experts),
     ("running-experts", running_experts),
     ("versions-busy", versions_busy),
@@ -403,6 +404,17 @@ fn versions_table(s: &mut AppState) {
     }
     let Listing::Ready(offer) = &s.listing else { return };
     s.choose_version(s.best_of(&offer.versions).unwrap_or(0));
+}
+
+/// The same on a card of 8 GB, with a version chosen that needs more free RAM than there is.
+fn versions_small_card(s: &mut AppState) {
+    versions_table(s);
+    s.gpu = Some(Gpu { name: "NVIDIA GeForce RTX 4060 Ti".into(), total_mib: 8188, ..card(OTHER_MIB) });
+    s.ram_mib = 16_000;
+    s.show_all_versions(true);
+    let Listing::Ready(offer) = &s.listing else { return };
+    let index = offer.versions.iter().position(|v| v.label == "IQ3_S").unwrap_or(0);
+    s.choose_version(index);
 }
 
 /// Puts a model of experts, bigger than the card, in the place of the second model and picks it.

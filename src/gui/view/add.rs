@@ -262,6 +262,15 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
             line("Slow: part of it would run in normal RAM.".into()).color(k.c.danger.fg),
             line("Pick a smaller version.".into()).color(k.c.text_muted),
         ],
+        (Some(Fit::TooBig), Some(room)) if version.experts && room.ram > 0 => vec![
+            line("Too big for the memory that is free right now.".into()).color(k.c.danger.fg),
+            line(format!(
+                "It needs about {} GB of free normal RAM, and you have {}. Close other programs or pick a smaller version.",
+                gb(room.ram_wanted(version.in_memory())),
+                gb(room.ram)
+            ))
+            .color(k.c.text_muted),
+        ],
         (Some(Fit::TooBig), _) => {
             vec![line("Too big: your PC does not have enough free memory for it.".into()).color(k.c.danger.fg)]
         }

@@ -1431,7 +1431,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 33);
+    assert_eq!(scenes::ALL.len(), 34);
 }
 
 #[test]
@@ -1886,6 +1886,24 @@ fn a_version_that_only_fits_alone_is_chosen_without_its_drafter() {
     rt.frame(3.0 / 60.0);
     let Listing::Ready(offer) = &rt.state.listing else { panic!("versions are listed") };
     assert!(offer.drafter, "back on where it fits");
+}
+
+/// A card of 8 GB: the small versions of a model of experts run with normal RAM, and one that is
+/// too big says how much RAM it is about.
+#[test]
+fn a_small_card_offers_what_runs_with_ram_and_says_how_much_is_missing() {
+    let rt = window(scene("versions-small-card").0);
+    let Listing::Ready(offer) = &rt.state.listing else { panic!("versions are listed") };
+    let room = rt.state.room().unwrap();
+    let fits = |label: &str| crate::hf::fit(offer.versions.iter().find(|v| v.label == label).unwrap(), &room);
+    assert_eq!((fits("IQ2_XXS"), fits("IQ2_XS"), fits("IQ3_S")), (Fit::Shared, Fit::Shared, Fit::TooBig));
+    let best = rt.state.best_of(&offer.versions).map(|i| offer.versions[i].label.as_str());
+    assert_eq!(best, Some("IQ2_XS"), "the largest that runs well");
+    let wanted = "of free normal RAM, and you have 15.6. Close other programs or pick a smaller version.";
+    assert!(
+        rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.ends_with(wanted))),
+        "the reason is not shown"
+    );
 }
 
 /// The owner's PC, later the same day: a little less room, and `Q2_K` was called the best fit.

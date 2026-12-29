@@ -110,6 +110,10 @@ another folder of the repository was added to its size (`hf::nearest` keeps the 
 several files: the header of a lone file is too long to read. Split models are named without `-00001-of-00002` (new ones only).
 The picker and the versions show the maker's logo (`src/gui/view/makers.rs`), chosen by `opencode::family`.
 
+After alpha.15, on branch `flyx-engine` (cards of 8 GB): when no version fits on the card alone, the best fit is the largest model
+of experts that runs well with normal RAM (`hf::best_fit`), and one that is too big says how much free RAM it needs and how much
+there is. Tried with 8 GB of the 4060 Ti held by another program: Qwen4 UD-IQ3_XXS at 64K gives 25 to 27 tok/s, with 12.3 GB in RAM.
+
 FLYX 0.4.3 measured on 2026-12-29 (4060 Ti 16 GB, Qwen4-35B-A3B-abliterated UD-IQ3_XXS, 64K, temperature 0; scripts and logs in
 `~/.cache/ember-flyx`), tok/s for code / talk / a question on 18K tokens / reading: llama.cpp as ember starts it 44 / 44 / 42 / 730,
 its best (`--moe-cache-fit --spec-type draft-mtp,ngram-mod`) 63 / 58 / 54 / 1258, FLYX with its own defaults 137 / 97 / 120 / 2597 and

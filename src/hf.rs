@@ -669,6 +669,10 @@ impl Room {
     pub fn ram_for(&self, size: u64) -> u64 {
         if self.holds_all(size) { size >> 20 } else { self.over(size) + SPLIT_MIB }
     }
+    /// Normal RAM (MiB) that has to be free before ember starts a model of experts of `size` bytes.
+    pub fn ram_wanted(&self, size: u64) -> u64 {
+        self.ram_for(size) + RAM_KEPT_MIB
+    }
 }
 
 /// The least the engine needs beyond the file for its context and working memory, and what a
@@ -714,7 +718,10 @@ pub fn best_fit(versions: &[Version], room: &Room) -> Option<usize> {
     let largest = |wanted: &[Fit]| {
         (0..versions.len()).filter(|&i| wanted.contains(&fit(&versions[i], room))).max_by_key(|&i| versions[i].size())
     };
-    let safe = largest(&[Fit::WithDrafter, Fit::Fits])?;
+    let Some(safe) = largest(&[Fit::WithDrafter, Fit::Fits]) else {
+        // none on the card alone: a model of experts still runs well with normal RAM
+        return largest(&[Fit::Shared]);
+    };
     let close = |i: &usize| versions[*i].size() >= versions[safe].size() / 8 * 7;
     largest(&[Fit::WithDrafter]).filter(close).or(Some(safe))
 }
