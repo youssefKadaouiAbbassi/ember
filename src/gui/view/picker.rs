@@ -1,16 +1,16 @@
 //! The model in the launcher: the list it is picked from, and the options beside it.
 
-use super::group::{button, dot, ember, quiet, rows, segments, setting, size};
+use super::group::{button, contexts, dot, ember, label, named_setting, quiet, rows, setting, size};
 use super::makers::logo;
-use crate::gui::core::ModelInfo;
-use crate::gui::state::{AppState, Over, Pace, Run, gb};
+use crate::gui::core::{ModelInfo, Own};
+use crate::gui::state::{AppState, Over, Pace, Page, Run, gb};
 use crate::hf::{self, Fit};
+use crate::paths::AUTO_CTX;
 use crate::server::SHARED_CTX;
-use rune::{El, col, icon, row, text};
+use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::headless::{Select, SelectOption};
 use rune_kit::{
-    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, SegmentedControl, Switch,
-    glyphs,
+    Badge, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Switch, glyphs,
 };
 
 pub const WIDTH: f32 = 400.0;
@@ -99,31 +99,44 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(layer)
 }
 
+/// The name of a setting, and whether it follows the default. A choice of its own can be taken back.
+fn named(words: &str, own: bool, back: Own, m: &ModelInfo, k: &Kit) -> El {
+    let tag = if own {
+        let name = m.name.clone();
+        row()
+            .key(format!("reset:{words}"))
+            .role("button")
+            .label(format!("Use the default for {words}"))
+            .focusable(true)
+            .on_press(move |s: &mut AppState| s.choose(&name, back))
+            .child(quiet("Use default", k).color(k.c.text_accent))
+    } else {
+        Badge::new("Default").build(k)
+    };
+    row().gap(8.0).center_y().child(label(words, k).nowrap()).child(tag)
+}
+
+/// One setting of the model: its name, what it does, and a control on the right.
+fn line(name: El, about: &str, control: El, k: &Kit) -> El {
+    named_setting(name, Some(about), control, k).py(9.0)
+}
+
 /// "Auto" and the sizes this model can have. The user's own size, set elsewhere, marks none.
 fn context(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
-    let sizes = AppState::contexts(m);
-    let labels: Vec<String> =
-        std::iter::once("Auto".to_string()).chain(sizes.iter().map(|n| format!("{}K", n / 1024))).collect();
-    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let chosen = m.ctx.map_or(Some(0), |ctx| sizes.iter().position(|n| *n == ctx).map(|i| i + 1));
     let name = m.name.clone();
-    let mut pick = SegmentedControl::new(&labels, chosen).label("Context").width(Some(WIDTH - 30.0));
-    for i in 0..labels.len() {
-        pick = pick.segment_key(i, format!("ctx:{i}"));
-    }
-    let values = sizes.clone();
-    let pick = pick
-        .on_pick(move |s: &mut AppState, i, _| s.set_context(&name, i.checked_sub(1).map(|i| values[i])))
-        .build(&segments(k));
+    let choose = move |s: &mut AppState, ctx: Option<u32>| {
+        s.choose(&name, Own::Context(Some(ctx.unwrap_or(AUTO_CTX))));
+    };
+    let pick = contexts("ctx", AppState::contexts(m), m.ctx, WIDTH - 30.0, choose, k);
     let shared = s.fit_alone_of(m) == Some(Fit::Shared);
     let auto = match m.auto_ctx {
-        Some(ctx) => format!("is the measured {}K", ctx / 1024),
-        None if shared => format!("is {}K here, which keeps the model fast", SHARED_CTX / 1024),
-        None => "takes as much as fits when it starts, up to 128K".into(),
+        Some(ctx) => format!("the measured {}K", ctx / 1024),
+        None if shared => format!("{}K, which keeps this model fast", SHARED_CTX / 1024),
+        None => "what fits when it starts, up to 128K".into(),
     };
-    let about = format!("How much of a chat the model keeps in mind. More uses more GPU memory. Auto {auto}.");
-    let words = col().w_full().child(text("Context").font(k.ty.ui).color(k.c.text_base)).child(quiet(about, k).wrap());
-    col().w_full().px(12.0).py(8.0).gap(8.0).child(words).child(pick)
+    let about = quiet(format!("How much of a chat it keeps in mind. Auto takes {auto}."), k).wrap();
+    let words = col().w_full().gap(2.0).child(named("Context", m.own.ctx, Own::Context(None), m, k)).child(about);
+    col().w_full().px(12.0).py(9.0).gap(8.0).child(words).child(pick)
 }
 
 /// A companion that was not downloaded with its model.
@@ -136,40 +149,50 @@ fn fetch(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> El {
         .key(if drafter { "fetch:drafter" } else { "fetch:images" })
 }
 
-/// Image projector, drafter, context and Remove. What an engine loads is settled when it starts, so
-/// for a running model they count from its next start.
-fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
+/// A switch for a companion there is, or the way to get it.
+fn companion(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> Option<El> {
     let busy = s.slot(&m.name).is_some() && s.is_busy();
-    let (images, drafter) = (m.images.is_some(), m.drafter.is_some());
-    let switch = |on: bool, key: &str, label: &str| Switch::new(on).key(key).label(label).hide_label().disabled(busy);
-    let more = s.not_downloaded(m);
-    let mut lines = Vec::new();
-    if matches!(s.slot(&m.name), Some(Run::Running { .. })) {
-        let restart =
-            button("Restart now", ButtonVariant::Neutral).on_press(AppState::press_restart).build(k).key("restart");
-        lines.push(setting("Changes count from the next start", None, restart, k));
-    }
-    if m.found_images.is_some() {
+    let (key, words) = if drafter { ("drafter", "Drafter") } else { ("images", "Images") };
+    let does = if drafter { "Makes answers faster" } else { "Lets the model read images" };
+    let (found, on, own) = if drafter {
+        (&m.found_drafter, m.drafter.is_some(), m.own.drafter)
+    } else {
+        (&m.found_images, m.images.is_some(), m.own.images)
+    };
+    let choice = move |on| if drafter { Own::Drafter(on) } else { Own::Images(on) };
+    if found.is_some() {
+        let cost = if drafter {
+            format!("uses about {} GB more", gb((m.drafter_bytes >> 20) + hf::WORK_MIB))
+        } else {
+            "uses normal RAM".into()
+        };
         let name = m.name.clone();
-        let control = switch(images, "images", "Image projector")
-            .on_toggle(move |s: &mut AppState| s.set_companions(&name, !images, drafter))
-            .build(k);
-        lines.push(setting("Image projector", Some("Lets the model read images, uses normal RAM"), control, k));
-    } else if let Some(file) = more.as_ref().and_then(|v| v.images.as_ref()) {
-        let about = format!("Lets the model read images, {} to download", size(file.size));
-        lines.push(setting("Image projector", Some(&about), fetch(s, m, false, k), k));
+        let switch = Switch::new(on).key(key).label(words).hide_label().disabled(busy);
+        let switch = switch.on_toggle(move |s: &mut AppState| s.choose(&name, choice(Some(!on)))).build(k);
+        return Some(line(named(words, own, choice(None), m, k), &format!("{does}, {cost}"), switch, k));
     }
-    if m.found_drafter.is_some() {
-        let name = m.name.clone();
-        let control = switch(drafter, "drafter", "Drafter")
-            .on_toggle(move |s: &mut AppState| s.set_companions(&name, images, !drafter))
-            .build(k);
-        let more = gb((m.drafter_bytes >> 20) + hf::WORK_MIB);
-        lines.push(setting("Drafter", Some(&format!("Makes answers faster, uses about {more} GB more")), control, k));
-    } else if let Some(file) = more.as_ref().and_then(|v| v.drafter.as_ref()) {
-        let about = format!("Makes answers faster, {} to download", size(file.size));
-        lines.push(setting("Drafter", Some(&about), fetch(s, m, true, k), k));
-    }
+    let more = s.not_downloaded(m)?;
+    let file = if drafter { more.drafter } else { more.images }?;
+    Some(line(label(words, k), &format!("{does}, {} to download", size(file.size)), fetch(s, m, drafter, k), k))
+}
+
+/// The model's own settings and Remove. What an engine loads is settled when it starts, so for a
+/// running model they count from its next start.
+fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
+    let title = text("Only for this model").font(TextStyle { weight: 600.0, ..k.ty.ui }).color(k.c.text_base).nowrap();
+    // one line for both, so the menu of a running model fits the smallest window too
+    let head = if matches!(s.slot(&m.name), Some(Run::Running { .. })) {
+        let restart = button("Restart now", ButtonVariant::Neutral).on_press(AppState::press_restart);
+        line(title, "Changes count from the next start.", restart.build(k).key("restart"), k)
+    } else {
+        let defaults =
+            button("Defaults", ButtonVariant::Neutral).on_press(|s: &mut AppState| s.show_page(Page::Settings));
+        line(title, "What says Default follows the settings for all models.", defaults.build(k).key("defaults"), k)
+    };
+    let mut lines = vec![head];
+    lines.push(context(s, m, k));
+    lines.extend(companion(s, m, false, k));
+    lines.extend(companion(s, m, true, k));
     if !m.missing {
         let name = m.name.clone();
         let find = button("Find", ButtonVariant::Neutral)
@@ -182,9 +205,8 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         } else {
             "Tests a few on this GPU, takes some minutes"
         };
-        lines.push(setting("Best drafter", Some(about), find, k));
+        lines.push(line(label("Best drafter", k), about, find, k));
     }
-    lines.push(context(s, m, k));
     let name = m.name.clone();
     let remove = button("Remove", ButtonVariant::Danger)
         .on_press(move |s: &mut AppState| s.remove(&name))

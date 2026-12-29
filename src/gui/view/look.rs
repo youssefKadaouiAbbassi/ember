@@ -77,9 +77,9 @@ fn colours(k: &mut Kit, look: &Colours) {
     c.border_muted = Color::srgb(look.separator);
     let track = Color::srgb(look.track);
     (c.bg_button_neutral, c.layer_02) = (track, track);
-    // the switch that is off, and the rail of a progress bar
-    (c.layer_04, c.surface_base) = (Color::srgb(look.off), Color::srgb(look.off));
-    c.layer_03 = Color::srgb(look.indicator);
+    // the switch that is off, and the rails of a progress bar and a slider
+    let off = Color::srgb(look.off);
+    (c.layer_04, c.surface_base, c.layer_03) = (off, off, off);
     // the part of the memory bar that nothing uses
     c.surface_weak = Color::srgb(look.free);
     let ink = Color::srgb(look.ink);
@@ -140,7 +140,7 @@ fn metrics(k: &mut Kit, look: &Colours) {
     let segments = SegmentedLook {
         track_fill: k.c.layer_02,
         track_border_width: 0.0,
-        indicator_fill: k.c.layer_03,
+        indicator_fill: Color::srgb(look.indicator),
         indicator_border_width: 0.0,
         indicator_elevated: true,
         ..SegmentedLook::recessed(k)

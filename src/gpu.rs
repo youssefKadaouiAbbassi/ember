@@ -18,9 +18,8 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// What a model may take now, with the safety margin kept free (MiB).
-    pub fn avail_mib(&self, safety_mib: u64) -> u64 {
-        self.total_mib.saturating_sub(self.used_mib + safety_mib)
+    pub fn free_mib(&self) -> u64 {
+        self.total_mib.saturating_sub(self.used_mib)
     }
 }
 

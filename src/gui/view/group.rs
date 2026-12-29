@@ -1,7 +1,8 @@
 //! The pieces every screen is made of: cards, rows with a control on the right, and text.
 
+use crate::gui::state::AppState;
 use rune::{Color, El, TextStyle, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
 /// A raised card with a hairline border.
 pub fn panel(k: &Kit) -> El {
@@ -27,9 +28,17 @@ pub fn heading(words: &str, k: &Kit) -> El {
 
 /// A row of 44 points: what it is, a muted second line, and a control.
 pub fn setting(words: &str, about: Option<&str>, control: El, k: &Kit) -> El {
-    let label = text(words).font(k.ty.ui).color(k.c.text_base).truncate().w_full();
+    named_setting(label(words, k).truncate().w_full(), about, control, k)
+}
+
+pub fn label(words: &str, k: &Kit) -> El {
+    text(words).font(k.ty.ui).color(k.c.text_base)
+}
+
+/// The same with more than words for a name.
+pub fn named_setting(name: El, about: Option<&str>, control: El, k: &Kit) -> El {
     let about = about.map(|about| quiet(about, k).wrap().w_full());
-    let names = col().grow(1.0).shrink().min_w(0.0).child(label).children(about);
+    let names = col().grow(1.0).shrink().min_w(0.0).child(name).children(about);
     row().w_full().min_h(44.0).px(12.0).py(4.0).gap(12.0).center_y().child(names).child(control)
 }
 
@@ -85,4 +94,25 @@ pub fn size(bytes: u64) -> String {
     } else {
         format!("{} MB", bytes / MIB)
     }
+}
+
+/// "Auto" and these contexts, in tokens. `None` for `chosen` is Auto; another size marks none.
+/// The parts are keyed `key:0` for Auto, `key:1` for the first size and so on.
+pub fn contexts(
+    key: &str,
+    sizes: Vec<u32>,
+    chosen: Option<u32>,
+    width: f32,
+    on_pick: impl Fn(&mut AppState, Option<u32>) + Clone + 'static,
+    k: &Kit,
+) -> El {
+    let labels: Vec<String> =
+        std::iter::once("Auto".to_string()).chain(sizes.iter().map(|n| format!("{}K", n / 1024))).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let chosen = chosen.map_or(Some(0), |ctx| sizes.iter().position(|n| *n == ctx).map(|i| i + 1));
+    let mut pick = SegmentedControl::new(&labels, chosen).label("Context").width(Some(width));
+    for i in 0..labels.len() {
+        pick = pick.segment_key(i, format!("{key}:{i}"));
+    }
+    pick.on_pick(move |s: &mut AppState, i, _| on_pick(s, i.checked_sub(1).map(|i| sizes[i]))).build(&segments(k))
 }

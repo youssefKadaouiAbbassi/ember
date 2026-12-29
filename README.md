@@ -58,6 +58,9 @@ Start.
   Models that also use normal RAM get 64K, which keeps them fast.
 - **Memory you can see.** A bar shows what the model, its context and your other programs use, and warns when a model
   spills into slow system RAM.
+- **Your limits.** Set the most GPU memory a model may take. What ember recommends, and how much of a big model goes to
+  normal RAM, follow it. A model that cannot run is not started; ember says what is missing.
+- **One default, own choices.** Context, drafter and images are set once for all models, and each model can differ.
 - **Ready for opencode.** A started model shows up in opencode by itself, with an agent that asks before it runs commands
   or edits files.
 - **Images too.** Models that can read images accept them.
@@ -71,7 +74,7 @@ Start.
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/options-dark.png">
-    <img src="docs/img/options-light.png" alt="Model options: images, drafter and context size" width="400">
+    <img src="docs/img/options-light.png" alt="The menu of a model: what follows the defaults, and what is its own" width="400">
   </picture>
 </p>
 

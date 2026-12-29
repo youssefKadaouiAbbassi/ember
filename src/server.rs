@@ -609,7 +609,7 @@ mod tests {
         meta.kv.insert("general.architecture".into(), gguf::Value::Str("m".into()));
         let size = 21_713_462_944;
         let pick = |caps: &Caps, meta: &gguf::Meta, size: u64, ram_gb: u64| {
-            Experts::pick(caps, meta, size, Some(&hf::Room { card: 15_458, keep: 512, ram: ram_gb << 10 }))
+            Experts::pick(caps, meta, size, Some(&hf::Room { card: 15_458, keep: 512, ram: ram_gb << 10, beyond: 0 }))
         };
         assert_eq!(pick(&cuda, &meta, size, 32), Experts::Plain, "no experts");
         meta.kv.insert("m.expert_count".into(), gguf::Value::Int(256));

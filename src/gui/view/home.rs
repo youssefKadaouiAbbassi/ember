@@ -6,7 +6,7 @@ use crate::events::Step;
 use crate::gui::core::ModelInfo;
 use crate::gui::state::{AppState, Pace, Run, gb};
 use crate::hf::{self, Fit};
-use rune::{El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
+use rune::{Align, El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Progress};
 use rune_theme_opencode::icons;
 
@@ -83,7 +83,7 @@ fn empty(k: &Kit) -> El {
 
 /// The state in large letters with a line under it.
 fn state_line(title: El, below: String, k: &Kit) -> El {
-    col().items_center().gap(4.0).child(title).child(muted(below, k).key("status").wrap())
+    col().items_center().gap(4.0).child(title).child(muted(below, k).key("status").wrap().align(Align::Center))
 }
 
 fn title(words: impl Into<String>, k: &Kit) -> El {
@@ -117,15 +117,14 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         let words = format!("{} is on the card. Only one model runs at a time.", hf::split_quant(other).0);
         return state_line(title("Ready to start", k), words, k);
     }
-    let free = s.gpu.as_ref().filter(|g| g.total_mib > 0).map(|g| g.total_mib.saturating_sub(g.used_mib));
+    if let Some(why) = s.cannot_start(m) {
+        return state_line(title("Cannot start", k), why, k);
+    }
+    let free = s.card_free_mib();
     let slow = m.last_tps.filter(|tps| Pace::of(*tps) == Pace::Slow);
     if let Some(tps) = slow {
         let words = format!("Last time: {tps:.0} tok/s, slow. A smaller version will be faster.");
         return state_line(title("Ready to start", k), words, k);
-    }
-    if s.fit_alone_of(m) == Some(Fit::TooBig) {
-        let words = "Your PC does not have enough free memory for this model. Pick a smaller version.";
-        return state_line(title("Ready to start", k), words.into(), k);
     }
     let last = m.last_tps.map_or_default(|tps| format!("Last time: {tps:.0} tok/s, {}. ", Pace::of(tps).word()));
     let words = s.forecast(m).map_or_else(String::new, |f| {
@@ -190,7 +189,7 @@ fn stop_button(k: &Kit) -> El {
 fn start_button(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     let name = m.name.clone();
     let start = large("Start", ButtonVariant::Submit)
-        .disabled(m.missing || s.is_busy())
+        .disabled(m.missing || s.is_busy() || s.cannot_start(m).is_some())
         .on_press(move |s: &mut AppState| s.press_start(&name, false))
         .build(k);
     sized(start).key(format!("start:{}", m.name))

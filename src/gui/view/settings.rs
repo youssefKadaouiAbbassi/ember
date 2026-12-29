@@ -1,0 +1,132 @@
+//! The settings page: what counts for all models, the graphics card, and ember itself.
+
+use super::group::{button, contexts, figures, heading, panel, quiet, rows, segments, setting};
+use super::update_button;
+use crate::gui::state::{AppState, Update, engine_words, gb};
+use crate::paths::Defaults;
+use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{ButtonVariant, Kit, SegmentedControl, Slider, Switch};
+
+/// The contexts offered as the default for all models. A model made for less gets what it can.
+const CONTEXTS: [u32; 4] = [16_384, 32_768, 65_536, 131_072];
+/// What can be kept free on the card, in MiB.
+const KEPT: [(u64, &str); 3] = [(512, "0.5 GB"), (1024, "1 GB"), (2048, "2 GB")];
+/// The least the memory limit goes down to, in GB.
+const LEAST_GB: u64 = 2;
+
+pub fn page(s: &AppState, k: &Kit) -> El {
+    let defaults = "Every model follows these, unless you choose something else in its own menu.";
+    let card = "For all models too. What ember recommends follows it.";
+    let groups = col()
+        .w_full()
+        .max_w(560.0)
+        .gap(24.0)
+        .pb(24.0)
+        .child(group("Defaults for all models", Some(defaults), [context(s, k), drafter(s, k), images(s, k)], k))
+        .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k))
+        .child(group("ember", None, [version(s, k), engine(s, k), folder(s, k)], k));
+    col()
+        .key("settings")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(24.0)
+        .items_center()
+        .child(groups)
+}
+
+fn group(name: &str, about: Option<&str>, lines: impl IntoIterator<Item = El>, k: &Kit) -> El {
+    let head = col().gap(2.0).child(heading(name, k)).children(about.map(|a| quiet(a, k).wrap().ml(12.0)));
+    col().w_full().gap(8.0).child(head).child(panel(k).w_full().py(3.0).child(rows(lines, None, k)))
+}
+
+fn context(s: &AppState, k: &Kit) -> El {
+    let set = |s: &mut AppState, ctx: Option<u32>| s.change_prefs(|p| p.defaults.ctx = ctx, true);
+    let pick = contexts("default-ctx", CONTEXTS.to_vec(), s.prefs.defaults.ctx, 270.0, set, k);
+    setting("Context", Some("How much of a chat is kept in mind. Auto takes what fits."), pick, k)
+}
+
+fn drafter(s: &AppState, k: &Kit) -> El {
+    let about = "Faster answers from models that come with one";
+    switch("default-drafter", "Drafter", about, s.prefs.defaults.drafter, |d, on| d.drafter = on, k)
+}
+
+fn images(s: &AppState, k: &Kit) -> El {
+    let about = "Models that can read images do. Uses normal RAM";
+    switch("default-images", "Images", about, s.prefs.defaults.images, |d, on| d.images = on, k)
+}
+
+fn switch(key: &str, name: &str, about: &str, on: bool, set: fn(&mut Defaults, bool), k: &Kit) -> El {
+    let switch = Switch::new(on).key(key).label(name).hide_label();
+    let switch = switch.on_toggle(move |s: &mut AppState| s.change_prefs(|p| set(&mut p.defaults, !on), true));
+    setting(name, Some(about), switch.build(k), k)
+}
+
+/// The slider ends at the whole card, which is no limit.
+fn limit(s: &AppState, k: &Kit) -> El {
+    let Some(gpu) = s.gpu.as_ref().filter(|g| g.total_mib > LEAST_GB << 10) else {
+        return setting("GPU memory limit", Some("The graphics card cannot be read yet"), col(), k);
+    };
+    let whole = gpu.total_mib.div_ceil(1024);
+    let now = s.prefs.vram_cap_mib.map_or(whole, |mib| mib >> 10).min(whole);
+    let words = if now == whole { "Max".to_string() } else { format!("{now} GB") };
+    let slider = Slider::new("vram-limit", now as f32)
+        .range(LEAST_GB as f32..=whole as f32)
+        .step(1.0)
+        .label("GPU memory limit")
+        .hide_label()
+        .value_text(words.as_str())
+        .width(180.0)
+        .on_change(move |s: &mut AppState, to, done| {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a whole number of GB")]
+            let to = to.round() as u64;
+            s.change_prefs(|p| p.vram_cap_mib = (to < whole).then_some(to << 10), done);
+        })
+        .build(k);
+    let words = text(words).font(figures(k.ty.ui)).color(k.c.text_muted).nowrap();
+    let control = row().gap(12.0).center_y().child(slider).child(row().w(44.0).justify_end().child(words));
+    let about = format!("The most a model may take of your {} GB", gb(gpu.total_mib));
+    setting("GPU memory limit", Some(&about), control, k)
+}
+
+fn kept(s: &AppState, k: &Kit) -> El {
+    let chosen = KEPT.iter().position(|(mib, _)| *mib == s.prefs.safety_mib);
+    let pick = SegmentedControl::new(&KEPT.map(|(_, name)| name), chosen).label("Keep free").width(Some(200.0));
+    let pick = pick.on_pick(|s: &mut AppState, i, _| s.change_prefs(|p| p.safety_mib = KEPT[i].0, true));
+    setting("Keep free", Some("For your desktop, a browser or a game"), pick.build(&segments(k)), k)
+}
+
+fn version(s: &AppState, k: &Kit) -> El {
+    let control = match &s.update {
+        Update::Looking => button("Checking", ButtonVariant::Neutral).disabled(true),
+        Update::None => button("Check for updates", ButtonVariant::Neutral).on_press(AppState::press_look_for_update),
+        Update::Ready(newer) => update_button(s, newer),
+        Update::Fetching { percent, .. } => {
+            button(&format!("Updating, {percent}%"), ButtonVariant::Neutral).disabled(true)
+        }
+    };
+    setting("Version", Some(env!("CARGO_PKG_VERSION")), control.build(k).key("check-update"), k)
+}
+
+fn engine(s: &AppState, k: &Kit) -> El {
+    let now = s.engine.as_deref().map_or_else(|| "Fetched with the first start".to_string(), engine_words);
+    let control = match s.engine_update {
+        Some(percent) => button(&format!("Updating, {percent}%"), ButtonVariant::Neutral).disabled(true),
+        None => button("Update", ButtonVariant::Neutral).on_press(AppState::update_engine),
+    };
+    setting("Engine", Some(&now), control.build(k).key("update-engine"), k)
+}
+
+fn folder(s: &AppState, k: &Kit) -> El {
+    let open = button("Open", ButtonVariant::Neutral).on_press(|s: &mut AppState, tx: &mut Tx| {
+        let dir = s.prefs.models_dir.clone();
+        // it is made with the first download
+        std::fs::create_dir_all(&dir).ok();
+        if let Err(why) = tx.open_path(&dir) {
+            s.say(format!("The folder could not be opened: {why}"));
+        }
+    });
+    let open = open.build(k).key("open-models");
+    setting("Models folder", Some(&s.prefs.models_dir.display().to_string()), open, k)
+}

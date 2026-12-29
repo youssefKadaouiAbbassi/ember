@@ -642,17 +642,37 @@ const SPLIT_MIB: u64 = 1536;
 /// The memory a model can have, in MiB.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
-    /// Free on the card.
+    /// Free on the card, and within the limit the user set.
     pub card: u64,
     /// To keep free of that.
     pub keep: u64,
     /// Free normal RAM; 0 when it is not known, or is the card's memory too, as on a Mac.
     pub ram: u64,
+    /// Free on the card beyond the limit: no model may take it.
+    pub beyond: u64,
 }
 
 impl Room {
-    pub fn now(card: &Gpu, keep: u64) -> Room {
-        Room { card: card.avail_mib(0), keep, ram: gpu::free_ram_mib() }
+    pub fn now(card: &Gpu, cfg: &Config) -> Room {
+        Room::within(card.free_mib(), cfg.vram_cap_mib, cfg.safety_mib, gpu::free_ram_mib())
+    }
+    /// `free` on the card, of which a model may have `cap` and has to leave `safety`.
+    pub fn within(free: u64, cap: Option<u64>, safety: u64, ram: u64) -> Room {
+        let card = cap.map_or(free, |cap| cap.min(free));
+        let beyond = free - card;
+        Room { card, keep: safety.saturating_sub(beyond), ram, beyond }
+    }
+    /// What a model may take on the card.
+    pub fn avail(&self) -> u64 {
+        self.card.saturating_sub(self.keep)
+    }
+    /// What the engine has to leave free on the card.
+    pub fn margin(&self) -> u64 {
+        self.beyond + self.keep
+    }
+    /// The same where the card may not be readable.
+    pub fn margin_on(room: Option<&Room>, cfg: &Config) -> u64 {
+        room.map_or(cfg.safety_mib, Room::margin)
     }
     fn ram(&self) -> u64 {
         self.ram.saturating_sub(RAM_KEPT_MIB)
@@ -709,6 +729,23 @@ pub fn fit_alone(size: u64, experts: bool, room: &Room) -> Fit {
     } else {
         Fit::Slow
     }
+}
+
+/// Why a model that is `Fit::TooBig` cannot run, and what helps.
+pub fn too_big(size: u64, experts: bool, room: &Room) -> String {
+    let gb = |mib| format!("{} GB", http::gb(mib));
+    let limit = if room.beyond > 0 { ", raise the GPU memory limit in Settings" } else { "" };
+    if experts && room.ram > 0 {
+        let (needs, has) = (gb(room.ram_wanted(size)), gb(room.ram));
+        return format!(
+            "It needs about {needs} of free normal RAM, and you have {has}. Close other programs{limit} or pick a smaller version."
+        );
+    }
+    format!(
+        "It needs about {}, and your GPU has {} for it. Close other programs{limit} or pick a smaller version.",
+        gb((size >> 20) + WORK_MIB),
+        gb(room.avail())
+    )
 }
 
 /// The largest version that fits safely. A smaller one that has room for its drafter, and so
@@ -828,6 +865,7 @@ impl Pending {
         let mut entry =
             models::add(&mut Config::load()?, first, None, images.clone(), drafter.clone(), Some(self.repo.clone()))?;
         (entry.mmproj, entry.draft) = (images, drafter);
+        models::keep_off_what_is_off(&mut entry);
         Config::update(|c| {
             if let Some(m) = c.models.iter_mut().find(|m| m.path == entry.path) {
                 m.clone_from(&entry);
@@ -985,7 +1023,7 @@ mod tests {
 
     /// A card with this much free, on a PC with 24 GB of free RAM.
     fn room(card_mib: u64) -> Room {
-        Room { card: card_mib, keep: 512, ram: 24 << 10 }
+        Room { card: card_mib, keep: 512, ram: 24 << 10, beyond: 0 }
     }
 
     #[test]
@@ -1000,6 +1038,32 @@ mod tests {
         assert_eq!(fit_alone(size / 2, true, &pc(24)), Fit::Fits);
         // all of it in RAM when there is room for that, else only what the card cannot take
         assert_eq!((pc(28).ram_for(size), pc(16).ram_for(size)), (20_707, 7_809));
+    }
+
+    #[test]
+    fn a_limit_is_what_a_model_may_take_of_the_card() {
+        let free = 15_458;
+        let whole = Room::within(free, None, 512, 0);
+        assert_eq!((whole.avail(), whole.margin()), (free - 512, 512));
+        // the limit leaves more than enough beside the model: all of it is for the model
+        let half = Room::within(free, Some(8192), 512, 0);
+        assert_eq!((half.avail(), half.margin()), (8192, free - 8192));
+        // a limit just under what is free still keeps the safety margin
+        let near = Room::within(free, Some(free - 100), 512, 0);
+        assert_eq!((near.avail(), near.margin()), (free - 512, 512));
+        // more than there is free
+        assert_eq!(Room::within(free, Some(16_384), 512, 0).avail(), free - 512);
+    }
+
+    #[test]
+    fn what_is_recommended_follows_the_limit() {
+        let all = muse();
+        let (whole, capped) = (Room::within(15_458, None, 512, 0), Room::within(15_458, Some(13 << 10), 512, 0));
+        assert!(all.iter().any(|v| fit(v, &whole).on_card() && !fit(v, &capped).on_card()), "the limit rules one out");
+        let best = &all[best_fit(&all, &capped).unwrap()];
+        assert!(fit(best, &capped).on_card() && (best.size() >> 20) + WORK_MIB <= 13 << 10, "{}", best.label);
+        assert!(too_big(20 << 30, false, &Room::within(15_458, Some(8192), 512, 0)).contains("limit"));
+        assert!(!too_big(20 << 30, false, &Room::within(15_458, None, 512, 0)).contains("limit"));
     }
 
     #[test]

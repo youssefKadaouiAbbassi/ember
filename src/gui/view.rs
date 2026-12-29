@@ -11,14 +11,19 @@ pub mod look;
 mod makers;
 mod memory;
 mod picker;
+mod settings;
 pub mod setup;
 mod transfer;
 
 use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update};
 use crate::hf;
+use crate::update::Release;
 use group::button;
 use rune::{ChromeInsets, Cx, El, FileDialogOptions, TextStyle, Transition, Tx, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeMetrics, ButtonVariant, Kit, Toast, ToastRegion, glyphs};
+use rune_kit::{
+    Badge, BadgeMetrics, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Toast, ToastRegion,
+    glyphs,
+};
 use rune_theme_opencode::icons;
 
 pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -36,6 +41,7 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     page = match s.page {
         Page::Home => page.child(home::page(s, k, &mut layer)).child(memory::band(s, k)),
         Page::Add => page.child(add::page(s, k)),
+        Page::Settings => page.child(settings::page(s, k)),
     };
     if s.over == Over::WindowWithFile {
         page = page.child(drop_overlay(k));
@@ -58,11 +64,20 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     let (left, right) = match s.page {
         Page::Home => {
             let engine = s.engine.as_ref().map_or_else(|| "Engine not fetched yet".into(), |e| format!("Engine {e}"));
+            let gear = IconButton::new(&icons::SETTINGS_GEAR)
+                .label("Settings")
+                .help("Settings")
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .side(28.0)
+                .on_press(|s: &mut AppState| s.show_page(Page::Settings))
+                .build(k)
+                .key("page:settings");
             let add = button("Add a model", ButtonVariant::Neutral).on_press(open_add).build(k).key("page:add");
             let left = row().gap(8.0).center_y().child(pill(engine, k).key("engine")).children(update(s, k));
-            (left, Some(add))
+            (left, Some(row().gap(8.0).center_y().child(gear).child(add)))
         }
-        Page::Add => {
+        Page::Add | Page::Settings => {
             let back = button("Back", ButtonVariant::Neutral)
                 .icon(&glyphs::CHEVRON_LEFT)
                 .on_press(back)
@@ -73,7 +88,8 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     };
     // both sides are as wide as each other, so the name is in the middle
     let half = || row().flex_basis(0.0).grow(1.0);
-    let name = text("ember").font(TextStyle::new(13.0, 600.0).lh(18.0)).color(k.c.text_base);
+    let name = if s.page == Page::Settings { "Settings" } else { "ember" };
+    let name = text(name).font(TextStyle::new(13.0, 600.0).lh(18.0)).color(k.c.text_base);
     row()
         .w_full()
         .h(look::TITLE_BAR)
@@ -88,16 +104,16 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
 /// A newer ember: a button, then how far its download is.
 fn update(s: &AppState, k: &Kit) -> Option<El> {
     match &s.update {
-        Update::None => None,
-        Update::Ready(newer) => Some(
-            button(&format!("Update to {}", newer.version), ButtonVariant::Submit)
-                .disabled(!s.can_update())
-                .on_press(AppState::press_update)
-                .build(k)
-                .key("update"),
-        ),
+        Update::None | Update::Looking => None,
+        Update::Ready(newer) => Some(update_button(s, newer).build(k).key("update")),
         Update::Fetching { percent, .. } => Some(pill(format!("Updating, {percent}%"), k).key("updating")),
     }
+}
+
+fn update_button(s: &AppState, newer: &Release) -> Button {
+    button(&format!("Update to {}", newer.version), ButtonVariant::Submit)
+        .disabled(!s.can_update())
+        .on_press(AppState::press_update)
 }
 
 fn pill(words: String, k: &Kit) -> El {
@@ -128,7 +144,7 @@ fn toasts(s: &AppState, height: f32, k: &Kit) -> Option<El> {
     // above the memory band, unless the window is so low that it would cover a button there
     let bottom = match s.page {
         Page::Home if height >= 600.0 => 140.0,
-        Page::Home | Page::Add => 24.0,
+        Page::Home | Page::Add | Page::Settings => 24.0,
     };
     let region = ToastRegion::new().pin(None, None, Some(24.0), Some(bottom));
     (!toasts.is_empty()).then(|| toasts.into_iter().fold(region, ToastRegion::toast).build(k))

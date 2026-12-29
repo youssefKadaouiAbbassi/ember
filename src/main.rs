@@ -98,6 +98,9 @@ enum Cmd {
         /// Extra llama-server arguments, after `--`
         #[arg(last = true)]
         extra: Vec<String>,
+        /// Start also when ember thinks there is not enough memory
+        #[arg(long)]
+        force: bool,
     },
     /// Stop the model and free all its memory
     Stop,
@@ -266,6 +269,9 @@ fn main() {
         gui::console::hide_if_own();
     }
     install::run_if_asked();
+    if let Err(e) = models::settle_old() {
+        note!("the settings could not be brought up to date: {e:#}");
+    }
     let result = match Cli::parse().cmd {
         None if install::is_setup() => gui::setup::run(false, Vec::new()),
         None => gui::run(Vec::new()),
@@ -298,8 +304,8 @@ fn update_cmd() -> Result<()> {
 
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Start { model, ctx, kv, spec, vision, port, extra } => {
-            start(&StartRequest { model, ctx, kv, spec, vision, port, extra, without_draft: false }).map(|_| ())
+        Cmd::Start { model, ctx, kv, spec, vision, port, extra, force } => {
+            start(&StartRequest { model, ctx, kv, spec, vision, port, extra, force, without_draft: false }).map(|_| ())
         }
         Cmd::Stop => stop(),
         Cmd::Update => update_cmd(),
@@ -323,7 +329,7 @@ fn run(cmd: Cmd) -> Result<()> {
             if default {
                 cfg = Config::update(|c| c.default_model = Some(m.name.clone()))?;
             }
-            print_model(&m, cfg.default_model.as_deref() == Some(&m.name));
+            print_model(&cfg, &m);
             Ok(())
         }
         Cmd::Models => {
@@ -332,7 +338,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 out!("No models yet: `ember add <file.gguf>` or `ember pull <repo> <quant>`.");
             }
             for m in &cfg.models {
-                print_model(m, cfg.default_model.as_deref() == Some(&m.name));
+                print_model(&cfg, m);
             }
             Ok(())
         }
@@ -342,7 +348,7 @@ fn run(cmd: Cmd) -> Result<()> {
             let mut cfg = Config::load()?;
             let o = hf::PullOpts { repo: &repo, quant: quant.as_deref(), file: file.as_deref(), vision, draft, dir };
             let m = hf::pull(&mut cfg, &o)?;
-            print_model(&m, cfg.default_model.as_deref() == Some(&m.name));
+            print_model(&cfg, &m);
             out!("Next: `ember tune {0}` to measure it, or `ember start {0}`.", m.name);
             Ok(())
         }
@@ -357,7 +363,8 @@ fn run(cmd: Cmd) -> Result<()> {
     }
 }
 
-fn print_model(m: &paths::ModelEntry, default: bool) {
+fn print_model(cfg: &Config, m: &paths::ModelEntry) {
+    let (m, default) = (&models::as_set(cfg, m), cfg.default_model.as_deref() == Some(&m.name));
     let size = std::fs::metadata(&m.path).map_or_else(|_| "missing!".into(), |md| http::human_size(md.len()));
     out!("{}{}  ({size})", m.name, if default { "  [default]" } else { "" });
     out!("    file:   {}", m.path.display());
@@ -517,7 +524,8 @@ fn tune_cmd(
         specs.extend([Spec::Draft, Spec::DraftCpu]);
     }
     let gpu = gpu::query(cfg.gpu_index);
-    let avail_mib = gpu.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
+    let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
+    let avail_mib = room.as_ref().map(hf::Room::avail);
     let vision = vision.unwrap_or_else(|| run::default_vision(&m));
     let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
 
@@ -528,20 +536,19 @@ fn tune_cmd(
             g.name,
             g.total_mib,
             g.used_mib,
-            cfg.safety_mib
+            hf::Room::margin_on(room.as_ref(), &cfg)
         );
     } else {
         note!("  GPU memory cannot be measured: only speed and stability are compared");
     }
     note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
-    let room = gpu.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
     let runner = tune::Runner {
         server: &eng.server,
         caps: &caps,
         model: &m,
         port: cfg.port,
-        safety_mib: cfg.safety_mib,
+        safety_mib: hf::Room::margin_on(room.as_ref(), &cfg),
         gpu_index: cfg.gpu_index,
         experts: server::Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()),
         cancel: &Cancel::default(),
@@ -707,7 +714,7 @@ fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<()>
 
 fn files(repo: &str) -> Result<()> {
     let cfg = Config::load()?;
-    let room = gpu::query(cfg.gpu_index).map(|g| hf::Room::now(&g, cfg.safety_mib));
+    let room = gpu::query(cfg.gpu_index).map(|g| hf::Room::now(&g, &cfg));
     let mut list = hf::files(repo)?;
     list.sort_by_key(|f| f.size);
     let mut versions = hf::versions(&list);

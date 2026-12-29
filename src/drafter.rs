@@ -189,8 +189,8 @@ fn measure(
 
     let ctx = u32::try_from(meta.ctx_train().unwrap_or(u64::MAX)).unwrap_or(u32::MAX).min(cfg.min_ctx);
     let card = gpu::query(cfg.gpu_index);
-    let avail = card.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
-    let room = card.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
+    let room = card.as_ref().map(|g| hf::Room::now(g, cfg));
+    let avail = room.as_ref().map(hf::Room::avail);
     let experts = Experts::pick(&caps, meta, hf::in_memory(&model.path), room.as_ref());
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
@@ -204,7 +204,7 @@ fn measure(
             caps: &caps,
             model: &with,
             port: cfg.port,
-            safety_mib: cfg.safety_mib,
+            safety_mib: hf::Room::margin_on(room.as_ref(), cfg),
             gpu_index: cfg.gpu_index,
             experts,
             cancel,
@@ -230,6 +230,8 @@ fn measure(
     Config::update(|c| {
         if let Some(m) = c.models.iter_mut().find(|m| m.path == model.path) {
             (m.draft, m.best_draft) = (Some(kept.path()), Some(kept.path()));
+            // it was looked for to be used
+            m.drafter = models::switched_on(m.drafter, c.defaults.drafter);
         }
     })?;
     let size = http::human_size(kept.file.size);

@@ -4,6 +4,7 @@
 use crate::engine::Caps;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
+use crate::hf::Fit;
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::{engine, gguf, hf, memory, models, opencode, tune};
@@ -24,6 +25,8 @@ pub struct StartRequest {
     pub extra: Vec<String>,
     /// Leave the draft model out even when the measured best uses it.
     pub without_draft: bool,
+    /// Start also when there does not seem to be enough memory.
+    pub force: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +43,21 @@ pub struct Started {
     pub seconds: f64,
     /// The model took far less GPU memory than its size: it is running on the CPU.
     pub on_cpu: bool,
+}
+
+impl Started {
+    /// That the chosen context and drafter pushed part of the model off the card.
+    fn left_out(&self) -> Option<String> {
+        let (on_gpu, all) = self.layers.filter(|(on_gpu, all)| on_gpu < all)?;
+        let drafts = self.settings.spec == Spec::Draft;
+        let (what, off) = if drafts { ("and the drafter do", ", switch the drafter off,") } else { ("does", "") };
+        Some(format!(
+            "A context of {}K {what} not fit on your GPU beside the model: {} of {all} layers were left out. \
+             Choose a smaller context{off} or take Auto.",
+            self.settings.ctx / 1024,
+            all - on_gpu
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,9 +167,54 @@ impl StartRequest {
         }
     }
 
+    /// A drafter or images that are asked for by name are used, also when they are switched off.
+    pub fn with_what_it_names(&self, mut m: ModelEntry) -> ModelEntry {
+        let (images, drafter) = models::companions(&m);
+        if matches!(self.spec, Some(Spec::Draft | Spec::DraftCpu)) {
+            m.draft = m.draft.or(drafter);
+        }
+        if self.vision.is_some_and(|v| v != Vision::Off) {
+            m.mmproj = m.mmproj.or(images);
+        }
+        m
+    }
+
+    /// How the model fits; an error when it cannot run at all.
+    fn fit(&self, m: &ModelEntry, meta: &gguf::Meta, room: &hf::Room) -> Result<Fit> {
+        let (size, experts) = (hf::in_memory(&m.path), meta.has_experts());
+        let fit = hf::fit_alone(size, experts, room);
+        if fit == Fit::TooBig && !self.force {
+            bail!("{} cannot run now. {}", m.name, hf::too_big(size, experts, room));
+        }
+        Ok(fit)
+    }
+
+    /// The settings to start with, and the measured result they came from, if any.
+    fn settings(
+        &self,
+        cfg: &Config,
+        m: &ModelEntry,
+        tuned: Option<&tune::TuneFile>,
+        avail: Option<u64>,
+        train: Option<u64>,
+        note: &dyn Fn(&str),
+    ) -> Result<(Settings, Option<tune::RunResult>)> {
+        if tuned.is_none() {
+            note("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
+        }
+        let (mut settings, measured) = pick_settings(cfg, m, tuned, avail, self.without_draft)?;
+        if measured.as_ref().is_some_and(|r| !r.fits(avail)) {
+            note("warning: other programs hold more GPU memory than when this model was tuned;");
+            note("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
+        }
+        self.change(&mut settings, m, train);
+        let measured = measured.filter(|r| r.settings == settings);
+        Ok((settings, measured))
+    }
+
     /// What was asked for, over what ember picked.
-    fn change(&self, settings: &mut Settings, m: &ModelEntry) {
-        if let Some(v) = self.ctx.or(m.ctx) {
+    fn change(&self, settings: &mut Settings, m: &ModelEntry, train: Option<u64>) {
+        if let Some(v) = self.ctx.or(m.ctx_within(train)) {
             settings.ctx = v;
         }
         if let Some(v) = &self.kv {
@@ -174,7 +237,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     if let Some(st) = server::running() {
         bail!("{} is running; `ember stop` first", st.model);
     }
-    let m = models::resolve(&mut cfg, req.model.as_deref())?;
+    let m = req.with_what_it_names(models::resolve(&mut cfg, req.model.as_deref())?);
     if !m.path.is_file() {
         bail!("model file is missing: {}", m.path.display());
     }
@@ -186,22 +249,16 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     }
 
     let gpu = gpu::query(cfg.gpu_index);
-    let avail = gpu.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
+    let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
+    let avail = room.as_ref().map(hf::Room::avail);
+    let keep = hf::Room::margin_on(room.as_ref(), &cfg);
+    let meta = gguf::read(&m.path)?;
+    let fit = room.as_ref().map(|room| req.fit(&m, &meta, room)).transpose()?;
     let tuned = tune::TuneFile::load(&m);
-    if tuned.is_none() {
-        note("Not tuned yet: starting with safe defaults. Run `ember tune` once to measure the best settings.");
-    }
-    let (mut settings, measured) = pick_settings(&cfg, &m, tuned.as_ref(), avail, req.without_draft)?;
-    if measured.as_ref().is_some_and(|r| !r.fits(avail)) {
-        note("warning: other programs hold more GPU memory than when this model was tuned;");
-        note("         part of it will run on the CPU and be slower. Free GPU memory or run `ember tune` again.");
-    }
-    req.change(&mut settings, &m);
-    let measured = measured.filter(|r| r.settings == settings);
+    let (settings, measured) = req.settings(&cfg, &m, tuned.as_ref(), avail, meta.ctx_train(), &note)?;
 
     let alias = paths::slug(&m.name);
     let log = paths::logs_dir().join("server.log");
-    let meta = gguf::read(&m.path)?;
     let load = |attempt: &Attempt| -> Result<Started> {
         let spec = req.guessing(settings.spec, attempt.drafter, &caps);
         let mut settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
@@ -252,10 +309,9 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     // nobody chose a context and none was measured: it is as large as the card has room for now
     let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
-    let room = gpu.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
     let mut attempt = Attempt {
         drafter: settings.spec == Spec::Draft && req.spec.is_none(),
-        ..Attempt::first(settings.ctx, auto, cfg.safety_mib)
+        ..Attempt::first(settings.ctx, auto, keep)
     }
     .sharing(Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()), &meta);
     let started = loop {
@@ -267,13 +323,19 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
             }
             (other, _) => other?,
         };
-        let Some(next) = attempt.after(&started, size_mib(&m.path), cfg.safety_mib) else {
+        let Some(next) = attempt.after(&started, size_mib(&m.path), keep) else {
             break started;
         };
         note(attempt.said_before(&next));
         stop()?;
         attempt = next;
     };
+    // the model alone has room, so what was chosen beside it is too much
+    let chosen = req.ctx.or(m.ctx).is_some() && fit.is_some_and(Fit::on_card) && !req.force;
+    if let Some(why) = started.left_out().filter(|_| chosen) {
+        stop()?;
+        bail!(why);
+    }
     on(Event::Step(Step::Ready));
     Ok(started)
 }

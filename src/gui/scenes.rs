@@ -1,12 +1,12 @@
 //! Fixed states of the window: what the screenshots show and what the view tests draw.
 
-use super::core::ModelInfo;
+use super::core::{Chosen, ModelInfo, Prefs};
 use super::state::{AppState, Dialog, Listing, Msg, Offer, Over, Page, Phase, Run, Transfer};
 use crate::events::{Cancel, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Pending, RepoFile};
 use crate::memory::MemoryReport;
-use crate::paths::State;
+use crate::paths::{Defaults, State};
 use crate::server::Live;
 use rune::TextEdit;
 
@@ -43,6 +43,10 @@ pub const ALL: &[Scene] = &[
     ("idle-experts", idle_experts),
     ("running-experts", running_experts),
     ("versions-busy", versions_busy),
+    ("settings", settings),
+    ("settings-limit", settings_limit),
+    ("options-own", options_own),
+    ("cannot-start", cannot_start),
     ("downloading", downloading),
     ("download-stopped", download_stopped),
     ("download-done", download_done),
@@ -68,6 +72,7 @@ fn gigabytes(tenths: u64) -> u64 {
 fn models() -> Vec<ModelInfo> {
     vec![
         ModelInfo {
+            own: Chosen::default(),
             name: MUSE.into(),
             file: "C:\\Models\\Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf".into(),
             size_bytes: gigabytes(125),
@@ -90,6 +95,7 @@ fn models() -> Vec<ModelInfo> {
             downloaded: true,
         },
         ModelInfo {
+            own: Chosen::default(),
             name: GEMMA.into(),
             file: "C:\\Models\\gemma-3-4b-it-Q4_K_M.gguf".into(),
             size_bytes: gigabytes(25),
@@ -117,7 +123,8 @@ fn models() -> Vec<ModelInfo> {
 fn empty(s: &mut AppState) {
     s.loaded = true;
     s.gpu = Some(card(OTHER_MIB));
-    s.safety_mib = 512;
+    s.prefs =
+        Prefs { safety_mib: 512, models_dir: r"C:\Users\me\AppData\Local\ember\models".into(), ..Prefs::default() };
     s.ram_mib = 20 << 10;
     s.now_unix = STARTED_UNIX;
 }
@@ -415,6 +422,35 @@ fn versions_small_card(s: &mut AppState) {
     let Listing::Ready(offer) = &s.listing else { return };
     let index = offer.versions.iter().position(|v| v.label == "IQ3_S").unwrap_or(0);
     s.choose_version(index);
+}
+
+fn settings(s: &mut AppState) {
+    idle(s);
+    s.show_page(Page::Settings);
+}
+
+/// Every setting changed, and a newer ember found.
+fn settings_limit(s: &mut AppState) {
+    settings(s);
+    s.prefs.vram_cap_mib = Some(8 << 10);
+    s.prefs.safety_mib = 1024;
+    s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true };
+    s.engine_update = Some(42);
+}
+
+/// A model with a context and a drafter setting of its own.
+fn options_own(s: &mut AppState) {
+    options(s);
+    let model = &mut s.models[0];
+    (model.ctx, model.own.ctx) = (Some(32_768), true);
+    (model.drafter, model.own.drafter) = (None, true);
+}
+
+/// A limit that the selected model does not fit in, with little RAM left.
+fn cannot_start(s: &mut AppState) {
+    idle(s);
+    s.prefs.vram_cap_mib = Some(6 << 10);
+    s.ram_mib = 7_000;
 }
 
 /// Puts a model of experts, bigger than the card, in the place of the second model and picks it.

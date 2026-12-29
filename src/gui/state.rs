@@ -1,7 +1,7 @@
 //! Everything the window knows and every decision it takes. Views read this and call its action
 //! functions; they never call the core. Work goes out as `Job`s and comes back as `Msg`s.
 
-use super::core::{ModelInfo, Reading, Snapshot};
+use super::core::{Chosen, ModelInfo, Own, Prefs, Reading, Snapshot};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Room, Version};
@@ -85,6 +85,8 @@ pub enum Page {
     Home,
     /// Finding a model on Hugging Face and choosing its version.
     Add,
+    /// What counts for all models, and ember itself.
+    Settings,
 }
 
 /// What lies over the window.
@@ -259,15 +261,12 @@ pub enum Job {
         model: String,
         tps: f64,
     },
-    SetContext {
+    Choose {
         model: String,
-        ctx: Option<u32>,
+        own: Own,
     },
-    SetCompanions {
-        model: String,
-        images: bool,
-        drafter: bool,
-    },
+    SetPrefs(Prefs),
+    UpdateEngine,
     Remove {
         model: String,
         delete_files: bool,
@@ -301,7 +300,11 @@ pub enum Job {
 pub enum Msg {
     /// Something to tell, beside what is shown already.
     Say(String),
-    Newer(Release),
+    /// The newer ember there is, if any, or why that is not known.
+    Looked(Result<Option<Release>, String>),
+    FetchingEngine(Event),
+    /// The name of the newest engine, or why it could not be had.
+    EngineUpdated(Result<String, String>),
     Updating(Event),
     /// The setup of the newer ember runs, or why it does not.
     UpdateStarted(Result<(), String>),
@@ -333,8 +336,13 @@ pub enum Msg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
     None,
+    /// "Check for updates" was pressed and the answer is on its way.
+    Looking,
     Ready(Release),
-    Fetching { to: Release, percent: u64 },
+    Fetching {
+        to: Release,
+        percent: u64,
+    },
 }
 
 /// What the app must do after a message or a choice.
@@ -378,7 +386,7 @@ pub struct AppState {
     pub models: Vec<ModelInfo>,
     pub engine: Option<String>,
     pub gpu: Option<Gpu>,
-    pub safety_mib: u64,
+    pub prefs: Prefs,
     /// Normal RAM that programs can still have.
     pub ram_mib: u64,
     pub run: Run,
@@ -393,6 +401,8 @@ pub struct AppState {
     pub now_unix: u64,
     pub ticks: Ticks,
     pub update: Update,
+    /// The newest engine is being fetched: percent of the current file.
+    pub engine_update: Option<u64>,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
@@ -402,6 +412,15 @@ pub struct AppState {
 /// How much of the engine spilled into system RAM, when that can be read.
 fn spilled(shared_mib: Option<u64>, engine: &State) -> Option<u64> {
     shared_mib.map(|mib| memory::overflow(Some(mib), engine.host_mib))
+}
+
+fn percent_of(done: u64, total: u64) -> u64 {
+    (done * 100).checked_div(total).unwrap_or(0)
+}
+
+/// `b13805-cuda13.5` for a person.
+pub fn engine_words(name: &str) -> String {
+    format!("llama.cpp {}", name.split('-').next().unwrap_or(name))
 }
 
 fn first_line(text: &str) -> String {
@@ -425,7 +444,7 @@ impl AppState {
             models: Vec::new(),
             engine: None,
             gpu: None,
-            safety_mib: 0,
+            prefs: Prefs::default(),
             ram_mib: 0,
             run: Run::Idle,
             dialog: None,
@@ -435,6 +454,7 @@ impl AppState {
             now_unix: 0,
             ticks: Ticks::default(),
             update: Update::None,
+            engine_update: None,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -589,6 +609,7 @@ impl AppState {
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
+            own: Chosen::default(),
             auto_ctx: None,
             max_ctx: None,
             missing: false,
@@ -658,10 +679,16 @@ impl AppState {
                     None => words,
                 });
             }
-            Msg::Newer(newer) => self.update = Update::Ready(newer),
+            Msg::Looked(found) => self.looked(found),
+            Msg::FetchingEngine(event) => {
+                if let Event::Progress { done, total } = event {
+                    self.engine_update = Some(percent_of(done, total));
+                }
+            }
+            Msg::EngineUpdated(done) => self.engine_updated(done),
             Msg::Updating(event) => {
                 if let (Update::Fetching { percent, .. }, Event::Progress { done, total }) = (&mut self.update, event) {
-                    *percent = (done * 100).checked_div(total).unwrap_or(0);
+                    *percent = percent_of(done, total);
                 }
             }
             Msg::UpdateStarted(Ok(())) => return Next::Quit,
@@ -736,7 +763,7 @@ impl AppState {
         self.models = snap.models;
         self.engine = snap.engine;
         self.gpu = snap.gpu;
-        self.safety_mib = snap.safety_mib;
+        self.prefs = snap.prefs;
         self.ram_mib = snap.ram_mib;
         self.loaded = true;
         match (&mut self.transfer, snap.pending) {
@@ -765,10 +792,9 @@ impl AppState {
         self.strip().map_or(UNKNOWN, |parts| parts.iter().filter(|s| s.part == Part::Other).map(|s| s.mib).sum())
     }
 
-    /// The card's memory without what other programs hold: what a model can have.
+    /// The card's memory without what other programs hold, up to the limit: what a model can have.
     pub fn card_free_mib(&self) -> Option<u64> {
-        let gpu = self.gpu.as_ref().filter(|g| g.total_mib > 0)?;
-        Some(gpu.total_mib.saturating_sub(self.others_mib()))
+        self.room().map(|room| room.card)
     }
 
     pub fn fit_of(&self, version: &Version) -> Option<Fit> {
@@ -782,7 +808,9 @@ impl AppState {
     /// The memory a model can have once the running one is stopped.
     pub fn room(&self) -> Option<Room> {
         let held = if let Run::Running { state, .. } = &self.run { state.host_mib } else { 0 };
-        Some(Room { card: self.card_free_mib()?, keep: self.safety_mib, ram: self.ram_mib + held })
+        let gpu = self.gpu.as_ref().filter(|g| g.total_mib > 0)?;
+        let free = gpu.total_mib.saturating_sub(self.others_mib());
+        Some(Room::within(free, self.prefs.vram_cap_mib, self.prefs.safety_mib, self.ram_mib + held))
     }
 
     pub fn show_page(&mut self, page: Page) {
@@ -1387,21 +1415,70 @@ impl AppState {
         self.notice = Some(text);
     }
 
-    pub fn set_companions(&mut self, model: &str, images: bool, drafter: bool) {
-        self.send(Job::SetCompanions { model: model.to_string(), images, drafter });
+    /// A choice for one model, or None for the default.
+    pub fn choose(&mut self, model: &str, own: Own) {
+        self.send(Job::Choose { model: model.to_string(), own });
+    }
+
+    /// Changes what counts for all models. `done` is false while a slider is still being dragged.
+    pub fn change_prefs(&mut self, change: impl FnOnce(&mut Prefs), done: bool) {
+        change(&mut self.prefs);
+        if done {
+            self.send(Job::SetPrefs(self.prefs.clone()));
+        }
+    }
+
+    pub fn update_engine(&mut self) {
+        if self.engine_update.is_none() {
+            self.engine_update = Some(0);
+            self.send(Job::UpdateEngine);
+        }
+    }
+
+    fn engine_updated(&mut self, done: Result<String, String>) {
+        self.engine_update = None;
+        self.notice = Some(match done {
+            Ok(name) if self.engine.as_ref() == Some(&name) => "The engine is the newest there is.".into(),
+            Ok(name) if matches!(self.run, Run::Running { .. }) => {
+                format!("The engine is now {}. It counts from the next start.", engine_words(&name))
+            }
+            Ok(name) => format!("The engine is now {}.", engine_words(&name)),
+            Err(why) => format!("The engine could not be updated: {}", first_line(&why)),
+        });
+    }
+
+    /// "Check for updates".
+    pub fn press_look_for_update(&mut self) {
+        if self.update == Update::None {
+            self.update = Update::Looking;
+            self.look_for_update();
+        }
+    }
+
+    fn looked(&mut self, found: Result<Option<Release>, String>) {
+        // ember also asks by itself when it opens; then only a newer version is worth a word
+        let asked = self.update == Update::Looking;
+        if asked {
+            self.update = Update::None;
+        }
+        match found {
+            Ok(Some(newer)) => self.update = Update::Ready(newer),
+            Ok(None) if asked => self.notice = Some("ember is up to date.".into()),
+            Err(why) if asked => self.notice = Some(format!("Could not look for updates: {}", first_line(&why))),
+            Ok(None) | Err(_) => {}
+        }
+    }
+
+    /// Why this model cannot be started now, if it cannot.
+    pub fn cannot_start(&self, m: &ModelInfo) -> Option<String> {
+        let room = self.room()?;
+        (self.fit_alone_of(m) == Some(Fit::TooBig)).then(|| hf::too_big(m.memory_bytes, m.experts, &room))
     }
 
     /// The contexts offered for a model: doublings up to what it was made for.
     pub fn contexts(m: &ModelInfo) -> Vec<u32> {
         let most = m.max_ctx.unwrap_or(131_072);
         (13..=18).map(|n| 1 << n).filter(|ctx| *ctx <= most).collect()
-    }
-
-    pub fn set_context(&mut self, model: &str, ctx: Option<u32>) {
-        self.send(Job::SetContext { model: model.to_string(), ctx });
-        if matches!(self.slot(model), Some(Run::Starting { .. } | Run::Running { .. })) {
-            self.notice = Some("The new context counts from the next Start.".into());
-        }
     }
 
     pub fn refresh(&self) {

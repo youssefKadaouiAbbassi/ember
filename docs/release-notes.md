@@ -16,7 +16,9 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- Qwen4 models are no longer called "too big" when they are not. About 11 GB or more of them stays on your disk and takes no memory; ember counted it as if it did, and says so now.
-- Some repositories hold a second copy of a version in another folder. ember added both together; now it takes one.
-- The logo of the company that made a model is shown beside it, as in opencode.
-- A model that comes in several files gets a clean name, without "-00001-of-00002".
+- **A settings page**, behind the gear at the top. It holds the defaults for all models (context, drafter, images), and every model can still have its own choice in its menu.
+- **A GPU memory limit.** Set the most a model may take. What ember recommends, and how much of a big model goes to normal RAM, follow it. It starts at Max.
+- **A clearer menu for each model.** It says what follows the defaults and what is this model's own, and takes you back to the default in one click.
+- **No more starts that cannot work.** When there is not enough memory, or the context you chose does not fit, ember says what is missing and what helps.
+- **Small cards.** On a card of 8 GB, ember offers the largest version that runs well together with normal RAM.
+- The settings page also shows your version of ember, updates the engine, and opens the folder with your models.

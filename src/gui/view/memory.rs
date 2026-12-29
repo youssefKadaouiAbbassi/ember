@@ -116,7 +116,7 @@ pub fn preview(others_mib: u64, needs_mib: u64, total_mib: u64, k: &Kit) -> El {
 }
 
 /// What there is to say on the right of the band, and whether it is bad news.
-fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(String, bool)> {
+fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64, limited: bool) -> Option<(String, bool)> {
     match &s.run {
         Run::Running { overflow: Some(1..), .. } => Some(("GPU memory overflowed".into(), true)),
         Run::Running { state, .. } if state.shares_ram => {
@@ -128,10 +128,11 @@ fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(S
             let Forecast { mib, grows, .. } = forecast?;
             let name = hf::split_quant(s.selected()?).0;
             let most = if grows { "at most " } else { "" };
-            Some(match free_mib.checked_sub(mib) {
-                Some(left) => (format!("{name} would leave {most}{} GB free", gb(left)), false),
-                None => (format!("{name} would need {} GB more than is free", gb(mib - free_mib)), true),
-            })
+            if let Some(left) = free_mib.checked_sub(mib) {
+                return Some((format!("{name} would leave {most}{} GB free", gb(left)), false));
+            }
+            let than = if limited { "it may take" } else { "is free" };
+            Some((format!("{name} would need {} GB more than {than}", gb(mib - free_mib)), true))
         }
     }
 }
@@ -154,6 +155,7 @@ pub fn band(s: &AppState, k: &Kit) -> El {
     };
     let running = matches!(s.run, Run::Running { .. });
     let free = gpu.total_mib.saturating_sub(gpu.used_mib);
+    let limit = s.prefs.vram_cap_mib.filter(|cap| *cap < gpu.total_mib);
     let forecast = s.next_forecast();
     let mut blocks: Vec<Block> = Vec::new();
     for segment in segments {
@@ -174,10 +176,13 @@ pub fn band(s: &AppState, k: &Kit) -> El {
     }
     let drawn = bar(&blocks, gpu.total_mib, 28.0, 8.0, k).key("strip");
     let names = row().w_full().flex_wrap().gap(4.0).children(names);
-    let said = verdict(s, forecast, free).map(|(words, bad)| {
+    let within = limit.map_or(free, |cap| cap.min(free));
+    let said = verdict(s, forecast, within, within < free).map(|(words, bad)| {
         let line = muted(words, k).key("verdict").truncate().shrink();
         if bad { line.color(k.c.danger.fg) } else { line }
     });
+    let limit = limit.map_or_default(|cap| format!(", limit {} GB", cap >> 10));
+    let of = format!("of {} GB{limit}", gb(gpu.total_mib));
     let line = row()
         .w_full()
         .gap(6.0)
@@ -189,7 +194,7 @@ pub fn band(s: &AppState, k: &Kit) -> El {
                 .color(k.c.text_base)
                 .nowrap(),
         )
-        .child(muted(format!("of {} GB", gb(gpu.total_mib)), k).nowrap())
+        .child(muted(of, k).nowrap())
         .child(spacer())
         .children(said);
     band.child(line).child(drawn).child(names)

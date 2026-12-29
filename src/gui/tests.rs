@@ -1,13 +1,13 @@
 //! Headless tests of the window's logic: a fake core, a recorded job queue, no GPU, no network.
 
-use super::core::{Core, ModelInfo, Reading, RealCore, Snapshot};
+use super::core::{Chosen, Core, ModelInfo, Own, Prefs, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
 use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Pace, Page, Phase, Run, Update};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
 use crate::memory::{MemoryReport, Part};
-use crate::paths::State;
+use crate::paths::{AUTO_CTX, Defaults, State};
 use crate::run::{Started, Stopped};
 use crate::server::{Live, Settings, Spec, Vision};
 use crate::update::Release;
@@ -44,6 +44,7 @@ impl Jobs {
 
 fn info(name: &str) -> ModelInfo {
     ModelInfo {
+        own: Chosen::default(),
         name: name.into(),
         file: format!("/m/{name}.gguf"),
         size_bytes: 12_500_000_000,
@@ -98,7 +99,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         engine: Some("b13681".into()),
         gpu: Some(card(if running.is_some() { 15146 } else { 1057 })),
         running: running.map(engine),
-        safety_mib: 512,
+        prefs: Prefs { safety_mib: 512, ..Prefs::default() },
         ram_mib: 20 << 10,
         pending: None,
     }
@@ -536,10 +537,10 @@ fn the_running_model_cannot_be_removed_and_a_missing_one_can() {
 }
 
 #[test]
-fn companions_are_changed_through_a_job() {
+fn a_choice_for_one_model_goes_through_a_job() {
     let (mut s, jobs, _) = app();
-    s.set_companions("A", true, false);
-    assert!(matches!(&jobs.take()[..], [Job::SetCompanions { model, images: true, drafter: false }] if model == "A"));
+    s.choose("A", Own::Images(Some(true)));
+    assert!(matches!(&jobs.take()[..], [Job::Choose { model, own: Own::Images(Some(true)) }] if model == "A"));
 }
 
 #[test]
@@ -651,13 +652,17 @@ impl Core for FakeCore {
         self.call(format!("speed {model} {tps}"));
         Ok(())
     }
-    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
-        self.call(format!("context {model} {ctx:?}"));
+    fn choose(&self, model: &str, own: Own) -> Result<()> {
+        self.call(format!("choose {model} {own:?}"));
         Ok(())
     }
-    fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()> {
-        self.call(format!("companions {model} {images} {drafter}"));
+    fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
+        self.call(format!("prefs {:?}", prefs.vram_cap_mib));
         Ok(())
+    }
+    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {
+        on(Event::Progress { done: 1, total: 2 });
+        Ok("b2-cuda".into())
     }
     fn remove(&self, model: &str, delete_files: bool) -> Result<()> {
         self.call(format!("remove {model} {delete_files}"));
@@ -765,11 +770,27 @@ fn every_other_job_ends_in_a_message() {
     assert!(matches!(&run(&core, Job::Log)[..], [Msg::Log(l)] if l == "last lines"));
     assert!(matches!(&run(&core, Job::Add("/x.gguf".into()))[..], [Msg::Added(Err(e))] if e == "not a chat model"));
     assert!(matches!(run(&core, Job::Remove { model: "A".into(), delete_files: true })[..], [Msg::Snapshot(_)]));
-    let companions = Job::SetCompanions { model: "A".into(), images: false, drafter: true };
-    assert!(matches!(run(&core, companions)[..], [Msg::Snapshot(_)]));
+    let choice = Job::Choose { model: "A".into(), own: Own::Drafter(None) };
+    assert!(matches!(run(&core, choice)[..], [Msg::Snapshot(_)]));
+    let prefs = Prefs { vram_cap_mib: Some(8192), ..Prefs::default() };
+    assert!(matches!(run(&core, Job::SetPrefs(prefs))[..], [Msg::Snapshot(_)]));
+    let fetched = run(&core, Job::UpdateEngine);
+    assert!(
+        matches!(&fetched[..], [Msg::FetchingEngine(_), Msg::EngineUpdated(Ok(_)), Msg::Snapshot(_)]),
+        "{fetched:?}"
+    );
     assert_eq!(
         core.calls.lock().unwrap()[3..],
-        ["add /x.gguf", "remove A true", "snapshot", "companions A false true", "snapshot"]
+        [
+            "add /x.gguf",
+            "remove A true",
+            "snapshot",
+            "choose A Drafter(None)",
+            "snapshot",
+            "prefs Some(8192)",
+            "snapshot",
+            "snapshot"
+        ]
     );
 }
 
@@ -836,16 +857,18 @@ fn companions_found_next_to_the_model_can_be_turned_off_and_on_again() {
     assert_eq!(first.images.as_deref(), Some("mmproj-Muse-Glimmer-F16.gguf"));
     assert_eq!(first.drafter.as_deref(), Some("dflash-Muse-Glimmer-Q4_0.gguf"));
 
-    RealCore.set_companions("Muse-Glimmer-Q4", false, false).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Images(Some(false))).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(Some(false))).unwrap();
     let off = RealCore.snapshot().unwrap().models.remove(0);
     assert_eq!((off.images, off.drafter), (None, None));
     assert_eq!(off.found_drafter.as_deref(), Some("dflash-Muse-Glimmer-Q4_0.gguf"));
 
     assert_eq!((off.ctx, off.auto_ctx, off.max_ctx), (None, None, Some(8192)));
-    RealCore.set_context("Muse-Glimmer-Q4", Some(4096)).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Context(Some(4096))).unwrap();
     assert_eq!(RealCore.snapshot().unwrap().models[0].ctx, Some(4096));
 
-    RealCore.set_companions("Muse-Glimmer-Q4", true, true).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Images(Some(true))).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(None)).unwrap();
     let on = RealCore.snapshot().unwrap().models.remove(0);
     assert_eq!(on.images.as_deref(), Some("mmproj-Muse-Glimmer-F16.gguf"));
     assert_eq!(on.drafter.as_deref(), Some("dflash-Muse-Glimmer-Q4_0.gguf"));
@@ -912,7 +935,7 @@ fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
 #[test]
 fn the_title_bar_leaves_room_for_the_buttons_of_the_window() {
     let (mut s, _, now) = app();
-    s.apply(Msg::Newer(Release::sample("9.0.0-alpha.10")), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0-alpha.10")))), now);
     // the smallest window, where it is tightest
     let mut rt = window_of(s, super::MIN_SIZE);
     let at = |rt: &Runtime<AppState>, key| rt.find(key).unwrap().0;
@@ -941,9 +964,9 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     // Auto, 8K, 16K, 32K, 64K, 128K: as far as this model goes
     assert!(rt.find("ctx:5").is_some() && rt.find("ctx:6").is_none());
     rt.click("ctx:5");
-    assert!(matches!(&jobs.take()[..], [Job::SetContext { model, ctx: Some(131_072) }] if model == "A"));
+    assert!(matches!(&jobs.take()[..], [Job::Choose { model, own: Own::Context(Some(131_072)) }] if model == "A"));
     rt.click("ctx:0");
-    assert!(matches!(&jobs.take()[..], [Job::SetContext { ctx: None, .. }]));
+    assert!(matches!(&jobs.take()[..], [Job::Choose { own: Own::Context(Some(AUTO_CTX)), .. }]));
     // twice the context: its 929 MiB once more
     rt.state.models[0].ctx = Some(131_072);
     assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true, grows: false, ram_mib: 0 }));
@@ -954,8 +977,9 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     fresh.ctx = Some(8192);
     assert!(!rt.state.forecast(&fresh).unwrap().grows);
     running(&mut rt.state, "A", now);
-    rt.state.set_context("A", None);
-    assert!(rt.state.notice.as_deref().is_some_and(|n| n.contains("next Start")));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Changes count from the next start.");
 }
 
 #[test]
@@ -963,7 +987,7 @@ fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
     let (s, jobs, now) = app();
     let mut rt = window(s);
     assert!(rt.find("update").is_none());
-    rt.state.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    rt.state.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert!(jobs.is_empty());
@@ -1000,7 +1024,7 @@ fn an_update_waits_for_a_download_to_end() {
     let (mut s, jobs, now) = listed(REPO);
     s.press_download();
     jobs.take();
-    s.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     s.press_update();
     assert!(jobs.is_empty() && !s.can_update());
 }
@@ -1075,7 +1099,7 @@ fn the_switches_change_the_companions_but_not_during_a_start() {
     rt.click("options");
     rt.frame(1.0 / 60.0);
     rt.click("drafter");
-    assert!(matches!(&jobs.take()[..], [Job::SetCompanions { model, images: false, drafter: false }] if model == "A"));
+    assert!(matches!(&jobs.take()[..], [Job::Choose { model, own: Own::Drafter(Some(false)) }] if model == "A"));
     let (mut s, jobs) = scene("loading");
     s.toggle_options();
     let mut rt = window(s);
@@ -1091,7 +1115,7 @@ fn a_running_model_takes_new_options_and_restarts_with_them() {
     s.toggle_options();
     let mut rt = window(s);
     rt.click("drafter");
-    assert!(matches!(&jobs.take()[..], [Job::SetCompanions { drafter: false, .. }]));
+    assert!(matches!(&jobs.take()[..], [Job::Choose { own: Own::Drafter(Some(false)), .. }]));
     rt.click("restart");
     assert!(matches!(&jobs.take()[..], [Job::Stop]) && rt.state.over == Over::Nothing);
     rt.state.apply(Msg::Stopped(stopped()), now);
@@ -1415,10 +1439,6 @@ fn a_download_fits_the_smallest_window_beside_start() {
     }
 }
 
-fn s_adds(rt: &Runtime<AppState>) -> bool {
-    rt.state.page == Page::Add && rt.find("add").is_some()
-}
-
 #[test]
 fn every_scene_draws_in_both_themes_and_sizes() {
     for (name, _) in scenes::ALL {
@@ -1427,11 +1447,11 @@ fn every_scene_draws_in_both_themes_and_sizes() {
                 let (s, _) = scene(name);
                 let mut rt = Runtime::new(s, view::root, size, Env::new(dark, 1.0));
                 rt.frame(0.0);
-                assert!(rt.find("strip").is_some() || s_adds(&rt), "{name}");
+                assert!(["strip", "add", "settings"].iter().any(|key| rt.find(key).is_some()), "{name}");
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 34);
+    assert_eq!(scenes::ALL.len(), 38);
 }
 
 #[test]
@@ -1620,7 +1640,7 @@ fn a_stopped_download_is_not_dropped_for_another_one() {
 #[test]
 fn nothing_new_begins_while_ember_updates_itself() {
     let (mut s, jobs, now) = listed(REPO);
-    s.apply(Msg::Newer(Release::sample("9.0.0")), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     s.press_update();
     jobs.take();
     s.press_start("A", false);
@@ -1808,7 +1828,7 @@ fn the_main_screen_says_what_to_expect_of_a_model() {
         assert_shows(&rt, words);
     };
     says("Last time: 4 tok/s, slow. A smaller version will be faster.", &|s| s.models[1].last_tps = Some(4.0));
-    says("Your PC does not have enough free memory for this model.", &|s| {
+    says("Close other programs or pick a smaller version.", &|s| {
         s.models[1].last_tps = None;
         s.ram_mib = 6 << 10;
     });
@@ -1899,7 +1919,7 @@ fn a_small_card_offers_what_runs_with_ram_and_says_how_much_is_missing() {
     assert_eq!((fits("IQ2_XXS"), fits("IQ2_XS"), fits("IQ3_S")), (Fit::Shared, Fit::Shared, Fit::TooBig));
     let best = rt.state.best_of(&offer.versions).map(|i| offer.versions[i].label.as_str());
     assert_eq!(best, Some("IQ2_XS"), "the largest that runs well");
-    let wanted = "of free normal RAM, and you have 15.6. Close other programs or pick a smaller version.";
+    let wanted = "of free normal RAM, and you have 15.6 GB. Close other programs or pick a smaller version.";
     assert!(
         rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.ends_with(wanted))),
         "the reason is not shown"
@@ -2068,4 +2088,153 @@ fn a_link_copied_in_the_browser_is_picked_up_when_the_window_comes_back() {
     rt.click("page:add");
     hold_on_the_clipboard(&mut rt, link, 7.0);
     assert_eq!(jobs.take().len(), 1);
+}
+
+// ---- the settings page, and what a model follows
+
+#[test]
+fn a_model_follows_the_defaults_until_it_has_a_choice_of_its_own() {
+    let home = TempHome::new("defaults");
+    let file = home.model("models", "Muse-Glimmer-Q4.gguf");
+    home.model("models", "dflash-Muse-Glimmer-Q4_0.gguf");
+    RealCore.add(&file).unwrap();
+    let shown = || RealCore.snapshot().unwrap().models.remove(0);
+    let started = || crate::models::resolve(&mut crate::paths::Config::load().unwrap(), None).unwrap();
+    assert!(shown().drafter.is_some() && started().draft.is_some());
+
+    let defaults = Defaults { ctx: Some(4096), images: true, drafter: false };
+    RealCore.set_prefs(&Prefs { defaults, vram_cap_mib: Some(8192), safety_mib: 1024, ..Prefs::default() }).unwrap();
+    let prefs = RealCore.snapshot().unwrap().prefs;
+    assert_eq!((prefs.vram_cap_mib, prefs.safety_mib), (Some(8192), 1024));
+    assert_eq!((shown().ctx, shown().own.ctx, shown().drafter, shown().own.drafter), (Some(4096), false, None, false));
+    assert_eq!((started().ctx, started().draft), (Some(4096), None));
+
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(Some(true))).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Context(Some(AUTO_CTX))).unwrap();
+    assert!(shown().drafter.is_some() && shown().own.drafter && started().draft.is_some());
+    assert_eq!((shown().ctx, shown().own.ctx, started().ctx), (None, true, None));
+
+    // added again, as after a second download: what was chosen stays
+    RealCore.add(&file).unwrap();
+    assert!(shown().own.ctx && shown().own.drafter);
+    RealCore.choose("Muse-Glimmer-Q4", Own::Context(None)).unwrap();
+    assert_eq!((shown().ctx, shown().own.ctx), (Some(4096), false));
+}
+
+#[test]
+fn a_start_that_names_the_drafter_uses_it_although_it_is_off() {
+    let home = TempHome::new("named");
+    let file = home.model("models", "Muse-Glimmer-Q4.gguf");
+    home.model("models", "dflash-Muse-Glimmer-Q4_0.gguf");
+    RealCore.add(&file).unwrap();
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(Some(false))).unwrap();
+    let off = || crate::models::resolve(&mut crate::paths::Config::load().unwrap(), None).unwrap();
+    let plain = crate::run::StartRequest::default();
+    assert!(plain.with_what_it_names(off()).draft.is_none());
+    let named = crate::run::StartRequest { spec: Some(Spec::Draft), ..plain };
+    assert!(named.with_what_it_names(off()).draft.is_some());
+}
+
+/// `ember add model.gguf --draft file`, which the start with `--spec draft` recommends.
+#[test]
+fn a_drafter_that_is_asked_for_is_switched_on() {
+    let home = TempHome::new("asked-for");
+    let file = home.model("models", "Muse-Glimmer-Q4.gguf");
+    let drafter = home.model("models", "dflash-Muse-Glimmer-Q4_0.gguf");
+    RealCore.add(&file).unwrap();
+    let add = |drafter: Option<PathBuf>| {
+        let mut cfg = crate::paths::Config::load().unwrap();
+        crate::models::add(&mut cfg, &file, None, None, drafter, None).unwrap().drafter
+    };
+    assert_eq!(add(Some(drafter.clone())), None, "the default does it");
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(Some(false))).unwrap();
+    assert_eq!(add(None), Some(false));
+    assert_eq!(add(Some(drafter.clone())), Some(true));
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(None)).unwrap();
+    let defaults = Defaults { drafter: false, ..Defaults::default() };
+    RealCore.set_prefs(&Prefs { defaults, ..Prefs::default() }).unwrap();
+    assert_eq!(add(Some(drafter)), Some(true), "the default is off");
+}
+
+#[test]
+fn what_was_switched_off_before_there_were_defaults_stays_off() {
+    let home = TempHome::new("old-config");
+    let file = home.model("models", "Muse-Glimmer-Q4.gguf");
+    home.model("models", "dflash-Muse-Glimmer-Q4_0.gguf");
+    home.model("models", "mmproj-Muse-Glimmer-F16.gguf");
+    RealCore.add(&file).unwrap();
+    // as ember up to 0.2.0-alpha.15 wrote it, with the drafter off
+    let path = crate::paths::config_file();
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("settled");
+    old["models"][0]["draft"] = serde_json::Value::Null;
+    std::fs::write(&path, old.to_string()).unwrap();
+    crate::models::settle_old().unwrap();
+    let m = RealCore.snapshot().unwrap().models.remove(0);
+    assert_eq!((m.drafter, m.own.drafter), (None, true));
+    assert!(m.images.is_some() && !m.own.images);
+    // once only: a later choice is not undone
+    RealCore.choose("Muse-Glimmer-Q4", Own::Drafter(None)).unwrap();
+    crate::models::settle_old().unwrap();
+    assert!(RealCore.snapshot().unwrap().models[0].drafter.is_some());
+}
+
+#[test]
+fn the_settings_page_changes_what_counts_for_all_models() {
+    let (s, jobs, _) = app();
+    let mut rt = window(s);
+    rt.click("page:settings");
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Defaults for all models");
+    assert_shows(&rt, env!("CARGO_PKG_VERSION"));
+    rt.click("default-drafter");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if !p.defaults.drafter && p.defaults.images));
+    rt.click("default-ctx:2");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.defaults.ctx == Some(32_768)));
+    rt.click("default-ctx:0");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.defaults.ctx.is_none()));
+    // while the slider moves nothing is written
+    rt.state.change_prefs(|p| p.vram_cap_mib = Some(8192), false);
+    assert!(jobs.is_empty());
+    rt.state.change_prefs(|p| p.vram_cap_mib = Some(8192), true);
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.vram_cap_mib == Some(8192)));
+    rt.state.prefs.models_dir = std::env::temp_dir();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.click("open-models");
+    assert_eq!(rt.take_path_requests().len(), 1);
+    rt.click("update-engine");
+    rt.click("check-update");
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine, Job::LookForUpdate]));
+}
+
+#[test]
+fn only_a_look_that_was_asked_for_says_that_there_is_nothing_newer() {
+    let (mut s, _, now) = app();
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    s.apply(Msg::Looked(Ok(None)), now);
+    assert_eq!(s.notice, None, "ember looked by itself");
+    s.press_look_for_update();
+    s.apply(Msg::Looked(Ok(None)), now);
+    assert_eq!(s.notice.as_deref(), Some("ember is up to date."));
+}
+
+#[test]
+fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
+    let (mut s, jobs, _) = app();
+    let mut rt = window({
+        s.ram_mib = 2_000;
+        s.prefs.vram_cap_mib = Some(4 << 10);
+        s
+    });
+    assert_shows(&rt, "Cannot start");
+    assert!(is_disabled(&rt, "start:A"));
+    rt.click("start:A");
+    assert_eq!(jobs.starts(), Vec::<String>::new());
+    assert_shows(&rt, "more than it may take");
+    // without the limit there is room
+    rt.state.prefs.vram_cap_mib = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!is_disabled(&rt, "start:A"));
 }

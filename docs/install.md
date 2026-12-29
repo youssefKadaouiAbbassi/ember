@@ -49,6 +49,8 @@ The environment variable `EMBER_HOME` puts it somewhere else.
 | --- | --- | --- |
 | `port` | 9931 | Port of the local API |
 | `safety_mib` | 512 | GPU memory that must stay free after the model is loaded |
+| `vram_cap_mib` | `null` | The most GPU memory a model may take ("GPU memory limit" on the settings page); `null` is all that is free |
+| `defaults` | Auto, on, on | Context, images and drafter for every model without a choice of its own |
 | `min_ctx` | 16384 | Smallest context ember will pick |
 | `gpu_index` | 0 | Which NVIDIA card to use, as numbered by `nvidia-smi`; with 0, llama.cpp may spread a model over all of them |
 | `models[].extra_args` | `[]` | Extra `llama-server` arguments always used for that model |

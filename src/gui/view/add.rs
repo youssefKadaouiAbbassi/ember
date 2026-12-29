@@ -5,7 +5,7 @@ use super::group::{button, figures, heading, muted, panel, quiet, rows, segments
 use super::makers::logo;
 use super::{change_model, choose_file, memory};
 use crate::gui::state::{AppState, Listing, Offer, gb};
-use crate::hf::{Fit, Version};
+use crate::hf::{self, Fit, Version};
 use crate::opencode;
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, Switch, TextInput};
@@ -176,7 +176,7 @@ fn leaves(s: &AppState, version: &Version, drafter: bool, k: &Kit) -> Option<(St
         // only the chosen one, with its drafter switched on by hand
         (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("too much".into(), k.c.danger.fg),
         (Fit::WithDrafter | Fit::Fits | Fit::Tight, Some(left)) => {
-            let ink = if left < s.safety_mib { k.c.warning.fg } else { k.c.text_base };
+            let ink = if s.room().is_some_and(|room| left < room.keep) { k.c.warning.fg } else { k.c.text_base };
             (format!("leaves {} GB", gb(left)), ink)
         }
     })
@@ -262,18 +262,10 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
             line("Slow: part of it would run in normal RAM.".into()).color(k.c.danger.fg),
             line("Pick a smaller version.".into()).color(k.c.text_muted),
         ],
-        (Some(Fit::TooBig), Some(room)) if version.experts && room.ram > 0 => vec![
+        (Some(Fit::TooBig), Some(room)) => vec![
             line("Too big for the memory that is free right now.".into()).color(k.c.danger.fg),
-            line(format!(
-                "It needs about {} GB of free normal RAM, and you have {}. Close other programs or pick a smaller version.",
-                gb(room.ram_wanted(version.in_memory())),
-                gb(room.ram)
-            ))
-            .color(k.c.text_muted),
+            line(hf::too_big(version.in_memory(), version.experts, &room)).color(k.c.text_muted),
         ],
-        (Some(Fit::TooBig), _) => {
-            vec![line("Too big: your PC does not have enough free memory for it.".into()).color(k.c.danger.fg)]
-        }
         (Some(_), _) if s.card_free_mib().is_some_and(|free| needs <= free) => {
             vec![line(format!("Runs fully on your GPU, at full speed. Uses about {} GB of it.", gb(needs)))]
         }
@@ -296,13 +288,18 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         card = card.child(memory::preview(s.others_mib(), if off_card { free } else { needs }, gpu.total_mib, k));
     }
     if let Some((gpu, free)) = on_gpu.filter(|_| !off_card) {
-        let whole = gb(gpu.total_mib);
+        // `free` is what the limit leaves of the card, when there is one
+        let (whole, than) = if s.room().is_some_and(|room| room.beyond > 0) {
+            (format!("your limit of {} GB", gb(free)), "your GPU memory limit")
+        } else {
+            (format!("{} GB", gb(gpu.total_mib)), "your card has free")
+        };
         let after = if let Some(left) = free.checked_sub(needs) {
-            line(format!("Leaves {} GB free of {whole} GB.", gb(left))).color(k.c.text_muted)
+            line(format!("Leaves {} GB free of {whole}.", gb(left))).color(k.c.text_muted)
         } else {
             let way_out = if offer.drafter && alone_fits { " It fits without the drafter." } else { "" };
             let over = gb(needs - free);
-            line(format!("That is {over} GB more than your card has free.{way_out}")).color(k.c.danger.fg)
+            line(format!("That is {over} GB more than {than}.{way_out}")).color(k.c.danger.fg)
         };
         card = card.child(after.key("leaves"));
         if alone_fits && !offer.drafter {

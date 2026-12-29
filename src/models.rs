@@ -1,7 +1,7 @@
 //! The models ember knows about: files it downloaded and files registered from anywhere on disk.
 
 use crate::gguf;
-use crate::paths::{self, Config, ModelEntry};
+use crate::paths::{self, AUTO_CTX, Config, ModelEntry};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
@@ -85,6 +85,53 @@ pub fn companions(model: &ModelEntry) -> (Option<PathBuf>, Option<PathBuf>) {
     (model.mmproj.clone().or(images), model.draft.clone().or(best).or(drafter))
 }
 
+/// The model as it is started: with its own choices, and the defaults where it has none.
+pub fn as_set(cfg: &Config, model: &ModelEntry) -> ModelEntry {
+    with_companions(cfg, model, companions(model))
+}
+
+/// The same for who knows its `companions` already.
+pub fn with_companions(
+    cfg: &Config,
+    model: &ModelEntry,
+    (images, drafter): (Option<PathBuf>, Option<PathBuf>),
+) -> ModelEntry {
+    ModelEntry {
+        mmproj: images.filter(|_| model.images.unwrap_or(cfg.defaults.images)),
+        draft: drafter.filter(|_| model.drafter.unwrap_or(cfg.defaults.drafter)),
+        ctx: model.ctx.or(cfg.defaults.ctx).filter(|ctx| *ctx != AUTO_CTX),
+        ..model.clone()
+    }
+}
+
+/// The choice of a model whose companion was asked for: on, by the default where that does it.
+pub fn switched_on(own: Option<bool>, default: bool) -> Option<bool> {
+    if own.unwrap_or(default) { own } else { Some(true) }
+}
+
+/// A companion that is in the folder and not in use was switched off, or left out of the download.
+pub fn keep_off_what_is_off(model: &mut ModelEntry) {
+    let (images, drafter) = companions(model);
+    if model.mmproj.is_none() && images.is_some() {
+        model.images = Some(false);
+    }
+    if model.draft.is_none() && drafter.is_some() {
+        model.drafter = Some(false);
+    }
+}
+
+/// Once, for a config of an ember up to 0.2.0-alpha.15: what was switched off then stays off.
+pub fn settle_old() -> Result<()> {
+    if !paths::config_file().is_file() || Config::load()?.settled {
+        return Ok(());
+    }
+    Config::update(|c| {
+        c.models.iter_mut().for_each(keep_off_what_is_off);
+        c.settled = true;
+    })?;
+    Ok(())
+}
+
 /// Deletes those of `files` that ember downloaded and that none of `models` uses or could switch on.
 pub fn delete_unused<'a>(files: impl IntoIterator<Item = &'a PathBuf>, models: &[ModelEntry]) -> Result<()> {
     let kept: Vec<PathBuf> = models
@@ -146,6 +193,10 @@ pub fn add(
             free_name(&crate::hf::stem(&path.file_name().unwrap_or_default().to_string_lossy()), &path, &c.models)
         });
         let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
+        let choice = |asked: bool, own: Option<bool>, default| if asked { switched_on(own, default) } else { own };
+        let (own_images, own_drafter) = old.as_ref().map_or((None, None), |m| (m.images, m.drafter));
+        let images = choice(mmproj.is_some(), own_images, c.defaults.images);
+        let drafter = choice(draft.is_some(), own_drafter, c.defaults.drafter);
         let best_draft = old.as_ref().and_then(|m| m.best_draft.clone()).filter(|f| f.is_file());
         let entry = ModelEntry {
             name: name.clone(),
@@ -155,6 +206,8 @@ pub fn add(
             best_draft,
             repo: repo.or_else(|| old.as_ref().and_then(|m| m.repo.clone())),
             ctx: old.as_ref().and_then(|m| m.ctx),
+            images,
+            drafter,
             last_tps: old.as_ref().and_then(|m| m.last_tps),
             extra_args: old.map_or_default(|m| m.extra_args),
         };
@@ -168,8 +221,13 @@ pub fn add(
     made.context("the model was not saved")
 }
 
-/// Find a model by name (exact, then unique partial match) or by file path.
+/// Find a model by name (exact, then unique partial match) or by file path, as it is started.
 pub fn resolve(cfg: &mut Config, query: Option<&str>) -> Result<ModelEntry> {
+    let entry = find(cfg, query)?;
+    Ok(as_set(cfg, &entry))
+}
+
+fn find(cfg: &mut Config, query: Option<&str>) -> Result<ModelEntry> {
     let list = || cfg.models.iter().map(|m| format!("  {}", m.name)).collect::<Vec<_>>().join("\n");
     let Some(q) = query else {
         if let Some(d) = &cfg.default_model

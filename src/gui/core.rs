@@ -5,17 +5,18 @@ use crate::events::{Cancel, Event};
 use crate::gguf;
 use crate::gpu::{self, Gpu};
 use crate::hf::{self, Pending, Version};
-use crate::paths::{self, Config, ModelEntry, State};
+use crate::paths::{self, Config, Defaults, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
 use crate::{drafter, engine, install, models, opencode, tune};
 use anyhow::{Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One registered model, as a row shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelInfo {
+    pub own: Chosen,
     pub name: String,
     /// Full path of the model file.
     pub file: String,
@@ -55,6 +56,35 @@ pub struct ModelInfo {
     pub downloaded: bool,
 }
 
+/// What the settings page holds: what counts for all models.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prefs {
+    pub defaults: Defaults,
+    /// The most GPU memory a model may take. None: all that is free.
+    pub vram_cap_mib: Option<u64>,
+    /// What stays free on the card for other programs.
+    pub safety_mib: u64,
+    /// Where downloads go. Only shown.
+    pub models_dir: PathBuf,
+}
+
+/// Which settings of a model are its own and not the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub ctx: bool,
+    pub images: bool,
+    pub drafter: bool,
+}
+
+/// A model's own choice; None goes back to the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// In tokens, or `AUTO_CTX`.
+    Context(Option<u32>),
+    Images(Option<bool>),
+    Drafter(Option<bool>),
+}
+
 /// Everything the window shows that changes rarely.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -62,7 +92,7 @@ pub struct Snapshot {
     pub engine: Option<String>,
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
-    pub safety_mib: u64,
+    pub prefs: Prefs,
     /// See `gpu::free_ram_mib`.
     pub ram_mib: u64,
     /// A download that was started and never finished, with the bytes that already arrived.
@@ -91,9 +121,12 @@ pub trait Core: Send + Sync {
     fn fetch_engine_to_see_gpu(&self) -> bool;
     /// Registers a model file and returns the model's name.
     fn add(&self, path: &Path) -> Result<String>;
-    fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()>;
-    /// The context to start with, in tokens. None: ember chooses.
-    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()>;
+    /// A choice for one model.
+    fn choose(&self, model: &str, own: Own) -> Result<()>;
+    /// What counts for all models.
+    fn set_prefs(&self, prefs: &Prefs) -> Result<()>;
+    /// Fetches the newest engine and returns its name.
+    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String>;
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()>;
     /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
     fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
@@ -122,14 +155,16 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
-    let (found_images, found_drafter) = models::companions(model);
+fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
+    let (found_images, found_drafter) = models::companions(own);
+    let model = &models::with_companions(cfg, own, (found_images.clone(), found_drafter.clone()));
     let measured = tune::TuneFile::load(model);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
     let meta = gguf::read(&model.path).ok();
     let max_ctx = meta.as_ref().and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
-        ctx: model.ctx,
+        ctx: model.ctx.map(|ctx| ctx.min(max_ctx.unwrap_or(ctx))),
+        own: Chosen { ctx: own.ctx.is_some(), images: own.images.is_some(), drafter: own.drafter.is_some() },
         auto_ctx: best.map(|r| r.settings.ctx),
         max_ctx,
         name: model.name.clone(),
@@ -179,7 +214,12 @@ impl Core for RealCore {
             models: cfg.models.iter().map(|m| info(&cfg, m)).collect(),
             gpu: gpu::query(cfg.gpu_index),
             running: server::running(),
-            safety_mib: cfg.safety_mib,
+            prefs: Prefs {
+                defaults: cfg.defaults,
+                vram_cap_mib: cfg.vram_cap_mib,
+                safety_mib: cfg.safety_mib,
+                models_dir: paths::models_dir(),
+            },
             ram_mib: gpu::free_ram_mib(),
             pending: Pending::load().map(|p| {
                 let arrived = p.arrived();
@@ -218,24 +258,28 @@ impl Core for RealCore {
         Ok(models::add(&mut cfg, path, None, None, None, None)?.name)
     }
 
-    fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()> {
-        let cfg = Config::load()?;
-        let Some(entry) = cfg.models.iter().find(|m| m.name == model) else {
-            bail!("no model named {model}");
-        };
-        let (found_images, found_drafter) = models::companions(entry);
-        edit_model(model, |m| {
-            m.mmproj = found_images.filter(|_| images);
-            m.draft = found_drafter.filter(|_| drafter);
+    fn choose(&self, model: &str, own: Own) -> Result<()> {
+        edit_model(model, |m| match own {
+            Own::Context(ctx) => m.ctx = ctx,
+            Own::Images(on) => m.images = on,
+            Own::Drafter(on) => m.drafter = on,
         })
+    }
+
+    fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
+        Config::update(|c| {
+            c.defaults = prefs.defaults.clone();
+            (c.vram_cap_mib, c.safety_mib) = (prefs.vram_cap_mib, prefs.safety_mib);
+        })?;
+        Ok(())
+    }
+
+    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {
+        engine::install(&mut Config::load()?, &engine::InstallOpts::default(), &Cancel::default(), on)
     }
 
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {
         edit_model(model, |m| m.last_tps = Some(tps))
-    }
-
-    fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
-        edit_model(model, |m| m.ctx = ctx)
     }
 
     fn remove(&self, model: &str, delete: bool) -> Result<()> {
@@ -300,7 +344,10 @@ impl Core for RealCore {
     }
 
     fn newer(&self) -> Result<Option<Release>> {
-        if install::runs_installed() { update::check() } else { Ok(None) }
+        if !install::runs_installed() {
+            bail!("this copy of ember was not installed, so it does not update itself");
+        }
+        update::check()
     }
 
     fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {

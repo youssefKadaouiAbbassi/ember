@@ -132,6 +132,19 @@ Next after that: measuring inside Start, engine update button, settings dialog, 
 Known: `src/proc.rs` has one `allow(unused_mut)` for non-Windows builds. With a 65,536 context on a card with
 1.1 GB taken, one of 53 layers runs on the CPU and the window says so.
 
+alpha.16 (branch `settings`): the settings page (`src/gui/view/settings.rs`, the gear) holds what counts for all models:
+`Config::defaults`, `vram_cap_mib` (None is Max), `safety_mib`, and shows ember's version, the engine and the models folder.
+A model's `ctx`, `images` and `drafter` are None while it follows the defaults (`paths::AUTO_CTX` is its own "Auto");
+`models::as_set` is the one place that merges them, and `models::resolve` returns the merged entry. `models::settle_old`
+runs once for a config of alpha.15 or older, so what was switched off stays off. The limit lives in `hf::Room::within`:
+`avail()` is what a model may take, `margin()` what the engine must leave free. `run::start` refuses `Fit::TooBig`, and a
+chosen context that pushed layers off the card although the model alone has room; `--force` starts anyway. Tried on the
+4060 Ti: limit 8 GB, Muse IQ3_S took 7.7 GB (32 of 53 layers, 3.5 tok/s) and Qwen4 IQ3_XXS 7.9 GB (16.8 tok/s); limit
+2 GB, Qwen4 refused; default context 128K, Muse with its drafter refused.
+
+Next is alpha.17: FLYX beside llama.cpp, `docs/superpowers/plans/2026-12-29-flyx-engine.md` (approved), with an engine row
+on the settings page and in the menu of a model.
+
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.
 `release_gpu_when_closed` stays off (crash in the tray at the pinned Rune). Sizes are GiB written "GB".
 Remove deletes files only when asked, only under ember's `models/`, never a file another model uses.

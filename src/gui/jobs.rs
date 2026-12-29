@@ -50,12 +50,17 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::Watch => send(if core.is_running() { Msg::StillRunning } else { Msg::Reading(Box::new(core.reading())) }),
         Job::Log => send(Msg::Log(core.log_tail(LOG_LINES))),
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
-        Job::SetCompanions { model, images, drafter } => changed(core.set_companions(&model, images, drafter)),
+        Job::Choose { model, own } => changed(core.choose(&model, own)),
+        Job::SetPrefs(prefs) => changed(core.set_prefs(&prefs)),
+        Job::UpdateEngine => {
+            let forward = paced(|event| send(Msg::FetchingEngine(event)));
+            send(Msg::EngineUpdated(core.update_engine(&forward).map_err(|e| format!("{e:#}"))));
+            snapshot();
+        }
         Job::RememberSpeed { model, tps } => {
             // only a note for later: not worth a word when it cannot be written
             core.remember_speed(&model, tps).ok();
         }
-        Job::SetContext { model, ctx } => changed(core.set_context(&model, ctx)),
         Job::Remove { model, delete_files } => changed(core.remove(&model, delete_files)),
         Job::Start { model, without_draft, cancel } => {
             let forward = paced(|event| send(Msg::Event(event)));
@@ -99,12 +104,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             snapshot();
         }
         Job::Discard(what) => changed(core.discard(&what)),
-        // offline, or GitHub is busy: the next opening asks again
-        Job::LookForUpdate => {
-            if let Ok(Some(newer)) = core.newer() {
-                send(Msg::Newer(newer));
-            }
-        }
+        Job::LookForUpdate => send(Msg::Looked(core.newer().map_err(|e| format!("{e:#}")))),
         Job::Update(to) => {
             let forward = paced(|event| send(Msg::Updating(event)));
             send(Msg::UpdateStarted(core.update(&to, &forward).map_err(|e| format!("{e:#}"))));

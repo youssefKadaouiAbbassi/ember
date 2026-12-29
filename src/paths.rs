@@ -65,7 +65,7 @@ pub fn logs_dir() -> PathBuf {
 pub fn tune_file(model: &str) -> PathBuf {
     home().join("tune").join(format!("{}.json", slug(model)))
 }
-fn config_file() -> PathBuf {
+pub fn config_file() -> PathBuf {
     home().join("config.json")
 }
 fn state_file() -> PathBuf {
@@ -109,12 +109,44 @@ pub struct ModelEntry {
     /// The drafter that won on this GPU: what switching the drafter on uses, before any beside the model.
     pub best_draft: Option<PathBuf>,
     pub repo: Option<String>,
-    /// Context to start with, in tokens. None: the measured best, else `Config::min_ctx`.
+    /// This model's own choices. None: it follows `Config::defaults`.
+    /// Context to start with, in tokens; `AUTO_CTX` for as much as fits.
     pub ctx: Option<u32>,
+    /// Read images, with the projector there is for it.
+    pub images: Option<bool>,
+    /// Use the drafter there is for it.
+    pub drafter: Option<bool>,
     /// How fast it answered last in the window, in tokens a second.
     pub last_tps: Option<f64>,
     /// Extra llama-server arguments always added for this model.
     pub extra_args: Vec<String>,
+}
+
+impl ModelEntry {
+    /// The context to start with, no more than the model was made for: a default can be.
+    pub fn ctx_within(&self, train: Option<u64>) -> Option<u32> {
+        let most = train.and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
+        self.ctx.map(|ctx| ctx.min(most))
+    }
+}
+
+/// A model's own choice of "Auto" where the default is a size.
+pub const AUTO_CTX: u32 = 0;
+
+/// What every model uses that has no choice of its own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Defaults {
+    /// In tokens. None: as much as fits.
+    pub ctx: Option<u32>,
+    pub images: bool,
+    pub drafter: bool,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Defaults { ctx: None, images: true, drafter: true }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -127,6 +159,12 @@ pub struct Config {
     pub port: u16,
     /// GPU memory (MiB) that must stay free after the model is loaded.
     pub safety_mib: u64,
+    /// The most GPU memory (MiB) a model may take. None: all that is free.
+    pub vram_cap_mib: Option<u64>,
+    pub defaults: Defaults,
+    /// False in a config from before models had defaults to follow: see `models::settle_old`.
+    #[serde(default)]
+    pub settled: bool,
     /// Smallest context ember accepts when picking settings.
     pub min_ctx: u32,
     pub gpu_index: u32,
@@ -141,6 +179,9 @@ impl Default for Config {
             default_model: None,
             port: 9931,
             safety_mib: 512,
+            vram_cap_mib: None,
+            defaults: Defaults::default(),
+            settled: true,
             min_ctx: 16384,
             gpu_index: 0,
         }
