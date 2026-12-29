@@ -96,6 +96,13 @@ makes the memory band say "as planned". The window keeps the speed of finished a
 fast (25 up), usable (8 up) or slow (`gui::state::Pace`); a model used only from the command line gets none. Not measured:
 Windows (how much pinned RAM it allows), AMD and Intel, MoE with a drafter.
 
+Research of 2026-12-29, second round, not limited to llama.cpp (published figures, nothing run here): the new thing is the
+model Qwen4-35B-A3B with an engine made for it. On an RTX 4080 SUPER (Somnius/Local-LLM-Coding-Benchmark) Strata wrote 217-253
+tok/s (154-171 without its drafter) and llama.cpp 57-68, with another 3-bit file, no drafter and no expert cache; both solved
+the coding tasks. Strata took 52 GB of RAM. FLYX (one Windows .exe, Apache-2.0) reports 255 on a 5070 Ti 16 GB. For Muse no
+engine stands out. The Qwen4 files have a second part, an n-gram table that stays in RAM; `hf::fit_alone` counts it as part
+of the model. Strata was measured here on Muse only. Next, if the owner wants it: FLYX, Strata and llama.cpp on Qwen4 here.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
