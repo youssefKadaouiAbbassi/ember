@@ -43,6 +43,24 @@ The smaller `IQ3_S` file of the same model, same card and engine:
 | ctx 65536, f16, draft on GPU (kept) | 40.1 | 14780 |
 | ctx 131072, f16, draft on CPU | 7.0 | 14067 |
 
+### Models bigger than the GPU
+
+Some models are a *mixture of experts* (MoE): they use only a few of their parts for each word. ember reads this from the
+model's file. When such a model does not fit, the parts that are not busy wait in normal RAM and it stays fast. Any other
+model would be slow that way, and ember says so before you download it.
+
+Qwen3.8 35B-A3B on an RTX 4060 Ti 16 GB with Linux and engine b13805, 64K context, started by ember:
+
+| File | GPU memory it could use | How ember ran it | Normal RAM | Tokens per second |
+| --- | --- | --- | --- | --- |
+| `Q4_K_M`, 21.7 GB | about 15 GB | what does not fit is computed in RAM | 8.1 GB | 56 to 61 |
+| `IQ2_M`, 12.6 GB | about 9 GB | all experts in RAM, copies of the busy ones on the GPU | 11.2 GB | 80 to 82 |
+
+The first one gave only 26 and 35 when the PC had just been busy with other work. The second way is used on NVIDIA cards when
+the free RAM holds the whole file and 4 GB more, and the engine has `--moe-cache-fit`. The smaller file read a long prompt
+at about 2,200 tokens per second that way, against about 770 without. When no context is chosen, these models get 64K: more
+would push experts off the GPU. Not measured on Windows, nor with AMD or Intel graphics.
+
 ## How `ember tune` decides
 
 Each line of `ember tune` is one real load of the model followed by a fixed test (a code-writing answer and a

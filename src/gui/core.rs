@@ -29,6 +29,10 @@ pub struct ModelInfo {
     pub found_drafter: Option<String>,
     /// Speed of the best measured result, when the model was measured.
     pub measured_tps: Option<f64>,
+    /// How fast it answered last.
+    pub last_tps: Option<f64>,
+    /// See `gguf::Meta::has_experts`.
+    pub experts: bool,
     /// What the model took of the card in that result (MiB), and whether its drafter was on.
     pub measured_mib: Option<(bool, u64)>,
     /// Size of the drafter that is in use or would be used.
@@ -55,6 +59,8 @@ pub struct Snapshot {
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
     pub safety_mib: u64,
+    /// See `gpu::free_ram_mib`.
+    pub ram_mib: u64,
     /// A download that was started and never finished, with the bytes that already arrived.
     pub pending: Option<(Pending, u64)>,
 }
@@ -63,6 +69,7 @@ pub struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub gpu: Option<Gpu>,
+    pub ram_mib: u64,
     pub running: Option<State>,
     pub live: Option<Live>,
     /// Speed of the last finished answer, by the engine's own clock.
@@ -83,6 +90,7 @@ pub trait Core: Send + Sync {
     fn set_companions(&self, model: &str, images: bool, drafter: bool) -> Result<()>;
     /// The context to start with, in tokens. None: ember chooses.
     fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()>;
+    fn remember_speed(&self, model: &str, tps: f64) -> Result<()>;
     /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
     fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
     /// The versions of a model on Hugging Face, largest first.
@@ -114,7 +122,8 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
     let (found_images, found_drafter) = models::companions(model);
     let measured = tune::TuneFile::load(model);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
-    let max_ctx = gguf::read(&model.path).ok().and_then(|g| g.ctx_train()).and_then(|n| u32::try_from(n).ok());
+    let meta = gguf::read(&model.path).ok();
+    let max_ctx = meta.as_ref().and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
         ctx: model.ctx,
         auto_ctx: best.map(|r| r.settings.ctx),
@@ -127,6 +136,8 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
         measured_tps: best.map(|r| r.gen_tps),
+        last_tps: model.last_tps,
+        experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
         drafter_bytes: found_drafter.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         missing: !model.path.is_file(),
@@ -146,6 +157,15 @@ fn delete_files(model: &ModelEntry, others: &[ModelEntry]) -> Result<()> {
     models::delete_unused(parts.iter().chain(&model.mmproj).chain(&model.draft).chain(&model.best_draft), others)
 }
 
+fn edit_model(name: &str, edit: impl FnOnce(&mut ModelEntry)) -> Result<()> {
+    Config::update(|c| {
+        if let Some(m) = c.models.iter_mut().find(|m| m.name == name) {
+            edit(m);
+        }
+    })?;
+    Ok(())
+}
+
 impl Core for RealCore {
     fn snapshot(&self) -> Result<Snapshot> {
         let cfg = Config::load()?;
@@ -154,6 +174,7 @@ impl Core for RealCore {
             gpu: gpu::query(cfg.gpu_index),
             running: server::running(),
             safety_mib: cfg.safety_mib,
+            ram_mib: gpu::free_ram_mib(),
             pending: Pending::load().map(|p| {
                 let arrived = p.arrived();
                 (p, arrived)
@@ -167,6 +188,7 @@ impl Core for RealCore {
         let running = server::running();
         Reading {
             gpu: gpu::glance(gpu_index),
+            ram_mib: gpu::free_ram_mib(),
             live: running.as_ref().and_then(|st| server::live(st.port)),
             answered_tps: running.as_ref().and_then(|st| server::last_speed(&st.log)),
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),
@@ -196,22 +218,18 @@ impl Core for RealCore {
             bail!("no model named {model}");
         };
         let (found_images, found_drafter) = models::companions(entry);
-        Config::update(|c| {
-            if let Some(m) = c.models.iter_mut().find(|m| m.name == model) {
-                m.mmproj = found_images.filter(|_| images);
-                m.draft = found_drafter.filter(|_| drafter);
-            }
-        })?;
-        Ok(())
+        edit_model(model, |m| {
+            m.mmproj = found_images.filter(|_| images);
+            m.draft = found_drafter.filter(|_| drafter);
+        })
+    }
+
+    fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {
+        edit_model(model, |m| m.last_tps = Some(tps))
     }
 
     fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
-        Config::update(|c| {
-            if let Some(m) = c.models.iter_mut().find(|m| m.name == model) {
-                m.ctx = ctx;
-            }
-        })?;
-        Ok(())
+        edit_model(model, |m| m.ctx = ctx)
     }
 
     fn remove(&self, model: &str, delete: bool) -> Result<()> {

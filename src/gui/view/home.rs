@@ -4,8 +4,8 @@ use super::group::{button, dot, ember, figures, muted, panel, quiet};
 use super::{choose_file, look, open_add, picker, transfer};
 use crate::events::Step;
 use crate::gui::core::ModelInfo;
-use crate::gui::state::{AppState, Run, gb};
-use crate::hf;
+use crate::gui::state::{AppState, Pace, Run, gb};
+use crate::hf::{self, Fit};
 use rune::{El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Progress};
 use rune_theme_opencode::icons;
@@ -118,18 +118,35 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         return state_line(title("Ready to start", k), words, k);
     }
     let free = s.gpu.as_ref().filter(|g| g.total_mib > 0).map(|g| g.total_mib.saturating_sub(g.used_mib));
+    let slow = m.last_tps.filter(|tps| Pace::of(*tps) == Pace::Slow);
+    if let Some(tps) = slow {
+        let words = format!("Last time: {tps:.0} tok/s, slow. A smaller version will be faster.");
+        return state_line(title("Ready to start", k), words, k);
+    }
+    if s.fit_alone_of(m) == Some(Fit::TooBig) {
+        let words = "Your PC does not have enough free memory for this model. Pick a smaller version.";
+        return state_line(title("Ready to start", k), words.into(), k);
+    }
+    let last = m.last_tps.map_or_default(|tps| format!("Last time: {tps:.0} tok/s, {}. ", Pace::of(tps).word()));
     let words = s.forecast(m).map_or_else(String::new, |f| {
+        if f.ram_mib > 0 {
+            let hope = if m.last_tps.is_none() { ". It should still be fast" } else { "" };
+            return format!("Uses your GPU and about {} GB of normal RAM{hope}", gb(f.ram_mib));
+        }
         if f.grows && free.is_none_or(|free| free >= f.mib) {
             return format!("Uses at least {} GB of GPU memory, and more for a longer context", gb(f.mib));
         }
         let guess = if f.estimate { " (estimate)" } else { "" };
-        let after = free.map_or_else(String::new, |free| match free.checked_sub(f.mib) {
-            Some(left) => format!(", leaves {} GB free", gb(left)),
-            None => format!(", {} GB more than is free", gb(f.mib - free)),
+        let after = free.map_or_else(String::new, |free| {
+            if let Some(left) = free.checked_sub(f.mib) {
+                return format!(", leaves {} GB free", gb(left));
+            }
+            let slow = if s.fit_alone_of(m) == Some(Fit::Slow) { ": it would be slow" } else { "" };
+            format!(", {} GB more than is free{slow}", gb(f.mib - free))
         });
         format!("Uses about {} GB of GPU memory{guess}{after}", gb(f.mib))
     });
-    state_line(title("Ready to start", k), words, k)
+    state_line(title("Ready to start", k), format!("{last}{words}"), k)
 }
 
 fn running(s: &AppState, tps: Option<f64>, k: &Kit) -> El {
@@ -144,7 +161,13 @@ fn running(s: &AppState, tps: Option<f64>, k: &Kit) -> El {
     };
     let unit = text("tok/s").font(TextStyle::new(17.0, 600.0).lh(24.0)).color(k.c.text_muted).nowrap();
     let speed = row().gap(8.0).items_baseline().child(title(format!("{tps:.1}"), k)).child(unit);
-    state_line(row().gap(8.0).center_y().child(mark).child(speed).key("speed"), up, k)
+    let pace = match Pace::of(tps) {
+        Pace::Fast => "Fast",
+        Pace::Usable => "Usable",
+        Pace::Slow => "Slow, a smaller version will be faster",
+    };
+    let below = format!("{pace}. {up}");
+    state_line(row().gap(8.0).center_y().child(mark).child(speed).key("speed"), below, k)
 }
 
 /// The page's one large button.

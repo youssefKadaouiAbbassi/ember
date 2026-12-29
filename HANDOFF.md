@@ -87,6 +87,15 @@ embedding, the projector, saved prompts and the experts of MoE models. To check 
 counts memory of other programs as free). llama.cpp issue 36051 (Muse with a drafter crashes on 74K to 190K prompts) did not
 happen here with one prompt of 76K and one of 90K.
 
+alpha.14: models of experts (MoE) bigger than the card. `gguf::Meta::has_experts` reads it from the file, before a download
+from its first 64 KiB (`hf::has_experts`). `hf::Room` is the memory there is (card, margin, free RAM), `hf::fit_alone` gives
+Shared, Slow or TooBig, `server::Experts` how it runs: `Cached` (`--moe-cache-fit`; only CUDA engines, and free RAM for the
+whole file plus 4 GB, else the engine falls back to reading from the disk and is slow), `Split` (`--load-mode none`), and a
+failed start tries the next simpler one. Auto context is 64K for them. Speeds in `docs/performance.md`. `State::shares_ram`
+makes the memory band say "as planned". The window keeps the speed of finished answers (`ModelEntry::last_tps`) and names it
+fast (25 up), usable (8 up) or slow (`gui::state::Pace`); a model used only from the command line gets none. Not measured:
+Windows (how much pinned RAM it allows), AMD and Intel, MoE with a drafter.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release

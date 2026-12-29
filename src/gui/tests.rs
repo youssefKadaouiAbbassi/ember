@@ -2,7 +2,7 @@
 
 use super::core::{Core, ModelInfo, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
-use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Page, Phase, Run, Update};
+use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Pace, Page, Phase, Run, Update};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
@@ -52,6 +52,8 @@ fn info(name: &str) -> ModelInfo {
         found_images: None,
         found_drafter: Some("dflash.gguf".into()),
         measured_tps: Some(40.0),
+        last_tps: None,
+        experts: false,
         measured_mib: None,
         drafter_bytes: 1_500_000_000,
         ctx: None,
@@ -84,6 +86,7 @@ fn engine(model: &str) -> State {
         own_mib: Some(14089),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        shares_ram: false,
     }
 }
 
@@ -94,12 +97,20 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         gpu: Some(card(if running.is_some() { 15146 } else { 1057 })),
         running: running.map(engine),
         safety_mib: 512,
+        ram_mib: 20 << 10,
         pending: None,
     }
 }
 
 fn reading(running: Option<&str>, live: Option<Live>, shared_mib: Option<u64>) -> Reading {
-    Reading { gpu: Some(card(15146)), running: running.map(engine), live, answered_tps: None, shared_mib }
+    Reading {
+        gpu: Some(card(15146)),
+        ram_mib: 20 << 10,
+        running: running.map(engine),
+        live,
+        answered_tps: None,
+        shared_mib,
+    }
 }
 
 fn started(model: &str) -> Box<Started> {
@@ -634,6 +645,10 @@ impl Core for FakeCore {
         self.call(format!("add {}", path.display()));
         Err(anyhow!("not a chat model"))
     }
+    fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {
+        self.call(format!("speed {model} {tps}"));
+        Ok(())
+    }
     fn set_context(&self, model: &str, ctx: Option<u32>) -> Result<()> {
         self.call(format!("context {model} {ctx:?}"));
         Ok(())
@@ -916,7 +931,7 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
     s.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false }));
+    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0 }));
     jobs.take();
     let mut rt = window(s);
     rt.click("options");
@@ -929,7 +944,7 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     assert!(matches!(&jobs.take()[..], [Job::SetContext { ctx: None, .. }]));
     // twice the context: its 929 MiB once more
     rt.state.models[0].ctx = Some(131_072);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true, grows: false }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true, grows: false, ram_mib: 0 }));
     // never measured: Auto fills what is left, and says so until it has run
     let mut fresh = info("C");
     fresh.auto_ctx = None;
@@ -1224,7 +1239,7 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     let mut rt = window(s);
     // 12.5 and 1.5 billion bytes, and 512 MiB of working memory for each
     let mib = (12_500_000_000_u64 >> 20) + (1_500_000_000 >> 20) + 1024;
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true, grows: false }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true, grows: false, ram_mib: 0 }));
     assert_shows(&rt, "(estimate)");
     let share = rect(&rt, "seg:forecast")[2] / rect(&rt, "strip")[2];
     assert!((share - mib as f32 / 16380.0).abs() < 0.01, "{share}");
@@ -1233,7 +1248,7 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     assert_eq!(rt.state.next_forecast(), None);
     rt.state.press_stop();
     rt.state.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false }));
+    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0 }));
     // without its drafter it takes something else, which is not known yet
     rt.state.models[0].drafter = None;
     assert!(rt.state.next_forecast().is_some_and(|f| f.estimate));
@@ -1414,7 +1429,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 29);
+    assert_eq!(scenes::ALL.len(), 32);
 }
 
 #[test]
@@ -1441,6 +1456,7 @@ fn offered() -> Vec<Version> {
             files: vec![file(&format!("Muse-{label}.gguf"), mib)],
             images: Some(file("mmproj-Muse.gguf", 1024)),
             drafter: Some(file("dflash-Muse.gguf", 1536)),
+            experts: false,
         })
         .into()
 }
@@ -1468,7 +1484,7 @@ fn a_pasted_model_lists_its_versions_with_the_best_fit_chosen() {
     let (s, _, _) = listed(REPO);
     assert_eq!(chosen(&s), "IQ3_S");
     let fits: Vec<_> = offered().iter().map(|v| s.fit_of(v).unwrap()).collect();
-    assert_eq!(fits, [Fit::TooBig, Fit::Fits, Fit::WithDrafter]);
+    assert_eq!(fits, [Fit::Slow, Fit::Fits, Fit::WithDrafter]);
 }
 
 #[test]
@@ -1751,13 +1767,74 @@ fn the_download_page_lists_marks_ticks_and_downloads() {
     assert!(rt.find("version:Q8_0").is_none(), "too big, so only under All");
     rt.click("show:all");
     rt.frame(0.5 / 60.0);
-    assert_shows(&rt, "too big");
+    assert_shows(&rt, "slow");
     assert!(rect(&rt, "version:IQ3_S")[1] < rect(&rt, "version:Q8_0")[1], "the best fit comes first");
     rt.click("with:images");
     rt.frame(1.0 / 60.0);
     assert_shows(&rt, "12.5 GB to download");
     rt.click("download-start");
     assert!(matches!(&jobs.take()[..], [Job::Download { what, .. }] if what.version.images.is_none()));
+}
+
+#[test]
+fn a_model_of_experts_bigger_than_the_card_is_offered_and_explained() {
+    let mut rt = window_of(scene("versions-experts").0, SMALLEST);
+    assert_shows(&rt, "good, uses RAM");
+    assert!(rt.find("version:Q8_0").is_none(), "more than this PC has: only under All");
+    rt.click("version:Q4_K_M");
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Bigger than your GPU, but made for this: it should still be fast.");
+    assert_shows(&rt, "of normal RAM.");
+    // the same sizes of a model that is not made of experts
+    let Listing::Ready(offer) = &mut rt.state.listing else { panic!("versions are listed") };
+    offer.versions.iter_mut().for_each(|v| v.experts = false);
+    offer.all = true;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert_shows(&rt, "Slow: part of it would run in normal RAM.");
+}
+
+#[test]
+fn the_main_screen_says_what_to_expect_of_a_model() {
+    let mut rt = window_of(scene("idle-experts").0, SMALLEST);
+    assert_shows(&rt, "of normal RAM. It should still be fast");
+    let mut says = |words: &str, change: &dyn Fn(&mut AppState)| {
+        change(&mut rt.state);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_shows(&rt, words);
+    };
+    says("Last time: 4 tok/s, slow. A smaller version will be faster.", &|s| s.models[1].last_tps = Some(4.0));
+    says("Your PC does not have enough free memory for this model.", &|s| {
+        s.models[1].last_tps = None;
+        s.ram_mib = 6 << 10;
+    });
+    says("GB more than is free: it would be slow", &|s| {
+        s.models[1].experts = false;
+        s.ram_mib = 20 << 10;
+    });
+}
+
+#[test]
+fn the_speed_of_an_answer_is_kept_and_said_in_words() {
+    let (mut s, jobs, now) = app();
+    s.apply(Msg::Snapshot(Box::new(snapshot(Some("A")))), now);
+    jobs.take();
+    let answered = |tps| Msg::Reading(Box::new(Reading { answered_tps: Some(tps), ..reading(Some("A"), None, None) }));
+    s.apply(answered(50.0), now);
+    assert!(matches!(&jobs.take()[..], [Job::RememberSpeed { model, tps: 50.0 }] if model == "A"));
+    s.apply(answered(52.0), now);
+    assert!(jobs.take().is_empty(), "about the same");
+    s.apply(answered(14.0), now);
+    assert_eq!(jobs.take().len(), 1);
+    // B was started from the command line: its speed is not A's
+    let mut other = reading(Some("B"), None, None);
+    other.answered_tps = Some(90.0);
+    other.running.as_mut().unwrap().pid += 1;
+    s.apply(Msg::Reading(Box::new(other)), now);
+    assert!(!jobs.take().iter().any(|job| matches!(job, Job::RememberSpeed { .. })));
+    assert_eq!(s.models[0].last_tps, Some(14.0));
+    assert_eq!([24.6, 14.0, 7.4].map(Pace::of), [Pace::Fast, Pace::Usable, Pace::Slow]);
 }
 
 #[test]
@@ -1784,6 +1861,7 @@ fn versions_beside_busy_programs() -> AppState {
         label,
         images: Some(file("mmproj-Muse.gguf", 3671)),
         drafter: Some(file("dflash-Muse.gguf", 1501)),
+        experts: false,
     });
     s.apply(Msg::Listed { repo: REPO.into(), found: Ok(versions.collect()) }, now);
     s
@@ -1824,7 +1902,7 @@ fn the_best_fit_is_not_a_much_smaller_version_for_the_sake_of_the_drafter() {
 #[test]
 fn the_versions_switch_shows_its_words_whole_with_twenty_versions() {
     let rt = window_of(versions_beside_busy_programs(), SMALLEST);
-    for words in ["Fits your card", "All 20"] {
+    for words in ["Runs well", "All 20"] {
         let cut = rt.elements().iter().filter(|e| e.text.as_deref() == Some(words)).any(|e| e.text_cut);
         assert_shows(&rt, words);
         assert!(!cut, "{words}");

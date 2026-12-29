@@ -49,10 +49,13 @@ Start.
 
 ## Features
 
-- **Knows what fits.** ember reads your GPU memory, hides the versions of a model that are too big and marks the best one.
+- **Knows what fits.** ember reads your GPU memory, hides the versions of a model that would be slow and marks the best one.
+- **Runs some models bigger than your GPU.** Models made of "experts" (MoE) can keep part of themselves in normal RAM and
+  stay fast. ember sees which ones can, tells you before you download, and sets it up by itself.
 - **Fast without setup.** It guesses text that is already in the chat, and uses a small helper model (a drafter) where
   one exists. ember can test the drafters there are and keep the best one for your GPU. [Editing code ran up to 10 times faster](docs/performance.md) in our measurements.
 - **As much context as you have room for.** Auto picks the largest context that fits at that moment, from 16K to 128K.
+  Models that also use normal RAM get 64K, which keeps them fast.
 - **Memory you can see.** A bar shows what the model, its context and your other programs use, and warns when a model
   spills into slow system RAM.
 - **Ready for opencode.** A started model shows up in opencode by itself, with an agent that asks before it runs commands

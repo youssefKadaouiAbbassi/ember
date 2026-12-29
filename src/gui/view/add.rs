@@ -108,10 +108,10 @@ fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
     let model = offer.repo.rsplit('/').next().unwrap_or(&offer.repo).trim_end_matches("-GGUF");
     let best = s.best_of(&offer.versions);
     let order = s.version_order(&offer.versions);
-    let too_big = |i: usize| s.fit_of(&offer.versions[i]) == Some(Fit::TooBig);
-    let some_fit = s.card_free_mib().is_some() && !order.iter().all(|&i| too_big(i));
+    let hidden = |i: usize| s.fit_of(&offer.versions[i]).is_some_and(|fit| !fit.runs_well());
+    let some_fit = s.card_free_mib().is_some() && !order.iter().all(|&i| hidden(i));
     let shown = some_fit.then(|| which(offer, k));
-    let listed: Vec<usize> = order.into_iter().filter(|&i| offer.all || !too_big(i)).collect();
+    let listed: Vec<usize> = order.into_iter().filter(|&i| offer.all || !hidden(i)).collect();
     let filled = listed.iter().position(|&i| i == offer.chosen);
     let lines = listed.into_iter().map(|i| version_row(s, offer, i, best == Some(i), k));
     let head =
@@ -145,10 +145,10 @@ fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
         .children(choice)
 }
 
-/// "Fits your card" or all of them.
+/// Those that run well here, or all of them.
 fn which(offer: &Offer, k: &Kit) -> El {
     let all = format!("All {}", offer.versions.len());
-    SegmentedControl::new(&["Fits your card", all.as_str()], Some(usize::from(offer.all)))
+    SegmentedControl::new(&["Runs well", all.as_str()], Some(usize::from(offer.all)))
         .label("Versions shown")
         .segment_key(0, "show:fit")
         .segment_key(1, "show:all")
@@ -157,10 +157,12 @@ fn which(offer: &Offer, k: &Kit) -> El {
         .build(&segments(k))
 }
 
-/// What the card would have left with this version on it, in few words.
+/// What this version is like on this PC, in few words: what the card would have left when it fits.
 fn leaves(s: &AppState, version: &Version, drafter: bool, k: &Kit) -> Option<(String, Color)> {
     let (fit, free) = (s.fit_of(version)?, s.card_free_mib()?);
     Some(match (fit, free.checked_sub(AppState::version_mib(version, drafter))) {
+        (Fit::Shared, _) => ("good, uses RAM".into(), k.c.text_base),
+        (Fit::Slow, _) => ("slow".into(), k.c.text_muted),
         (Fit::TooBig, _) => ("too big".into(), k.c.text_muted),
         // only the chosen one, with its drafter switched on by hand
         (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("too much".into(), k.c.danger.fg),
@@ -177,9 +179,10 @@ fn version_row(s: &AppState, offer: &Offer, index: usize, best: bool, k: &Kit) -
     let chosen = index == offer.chosen;
     let drafter = if chosen { offer.drafter } else { s.takes_drafter(version) };
     let left = leaves(s, version, drafter, k);
-    let too_big = s.fit_of(version) == Some(Fit::TooBig);
-    let alone = version.drafter.is_some() && !drafter && !too_big;
-    let ink = |rest: Color| if too_big { k.c.text_muted } else { rest };
+    let fit = s.fit_of(version);
+    let poor = fit.is_some_and(|fit| !fit.runs_well());
+    let alone = version.drafter.is_some() && !drafter && fit.is_none_or(Fit::on_card);
+    let ink = |rest: Color| if poor { k.c.text_muted } else { rest };
     let font = figures(k.ty.ui);
     let mut bright = k.clone();
     bright.c.text_muted = k.c.text_base;
@@ -238,6 +241,26 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
     let needs = AppState::version_mib(version, offer.drafter);
     let alone_fits = version.drafter.is_some() && matches!(s.fit_of(version), Some(Fit::Fits | Fit::Tight));
     let line = |words: String| text(words).font(figures(k.ty.ui.lh(18.0))).color(k.c.text_base).wrap();
+    let fit = s.fit_of(version);
+    let off_card = fit.is_some_and(|fit| !fit.on_card());
+    let said = match (fit, s.room()) {
+        (Some(Fit::Shared), Some(room)) => vec![
+            line("Bigger than your GPU, but made for this: it should still be fast.".into()),
+            line(format!("Uses your GPU and about {} GB of normal RAM.", gb(room.ram_for(version.size()))))
+                .color(k.c.text_muted),
+        ],
+        (Some(Fit::Slow), _) => vec![
+            line("Slow: part of it would run in normal RAM.".into()).color(k.c.danger.fg),
+            line("Pick a smaller version.".into()).color(k.c.text_muted),
+        ],
+        (Some(Fit::TooBig), _) => {
+            vec![line("Too big: your PC does not have enough free memory for it.".into()).color(k.c.danger.fg)]
+        }
+        (Some(_), _) if s.card_free_mib().is_some_and(|free| needs <= free) => {
+            vec![line(format!("Runs fully on your GPU, at full speed. Uses about {} GB of it.", gb(needs)))]
+        }
+        _ => vec![line(format!("Uses about {} GB of GPU memory.", gb(needs)))],
+    };
     let mut card = panel(k)
         .w_full()
         .px(16.0)
@@ -245,8 +268,12 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         .gap(12.0)
         .child(col().child(title).child(bytes.key("download-holds")))
         .children(switches)
-        .child(line(format!("Uses about {} GB of GPU memory.", gb(needs))));
-    if let Some((gpu, free)) = s.gpu.as_ref().zip(s.card_free_mib()) {
+        .children(said);
+    let on_gpu = s.gpu.as_ref().zip(s.card_free_mib());
+    if let Some((gpu, free)) = on_gpu {
+        card = card.child(memory::preview(s.others_mib(), if off_card { free } else { needs }, gpu.total_mib, k));
+    }
+    if let Some((gpu, free)) = on_gpu.filter(|_| !off_card) {
         let whole = gb(gpu.total_mib);
         let after = if let Some(left) = free.checked_sub(needs) {
             line(format!("Leaves {} GB free of {whole} GB.", gb(left))).color(k.c.text_muted)
@@ -255,7 +282,7 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
             let over = gb(needs - free);
             line(format!("That is {over} GB more than your card has free.{way_out}")).color(k.c.danger.fg)
         };
-        card = card.child(memory::preview(s.others_mib(), needs, gpu.total_mib, k)).child(after.key("leaves"));
+        card = card.child(after.key("leaves"));
         if alone_fits && !offer.drafter {
             card =
                 card.child(line("Without the drafter: there is no safe room for both.".into()).color(k.c.text_muted));

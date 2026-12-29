@@ -2,8 +2,8 @@
 
 use crate::engine::Caps;
 use crate::events::Cancel;
-use crate::gguf;
 use crate::paths::{self, ModelEntry, State};
+use crate::{gguf, hf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +75,53 @@ pub fn grow_context(args: &mut Vec<String>, caps: &Caps, model: &gguf::Meta) -> 
     true
 }
 
+/// The context ember gives by itself to a model of experts that is bigger than the card. More would
+/// push out experts: 64K costs `Qwen3.8-35B-A3B` a tenth of its speed.
+pub const SHARED_CTX: u32 = 65_536;
+
+/// How a model of experts that is bigger than the card is run. Measured with `Qwen3.8-35B-A3B` as
+/// `IQ2_M` on an RTX 4060 Ti with 9 GB free, at 64K of context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Experts {
+    /// Nothing special: it is no such model, or it fits.
+    Plain,
+    /// The experts that the card has no room for are computed in normal RAM: 61 tok/s.
+    Split,
+    /// All experts are in normal RAM and the card keeps copies of the busy ones: 79 tok/s, and long
+    /// prompts are read three times as fast. Without RAM for all of them it is slower than `Split`.
+    Cached,
+}
+
+impl Experts {
+    /// `room` is `None` when the memory of the card is not known.
+    pub fn pick(caps: &Caps, meta: &gguf::Meta, size: u64, room: Option<&hf::Room>) -> Experts {
+        let shared = |room: &&hf::Room| hf::fit_alone(size, meta.has_experts(), room) == hf::Fit::Shared;
+        let Some(room) = room.filter(shared) else { return Experts::Plain };
+        // the copies were only measured on an NVIDIA card
+        if caps.cuda && caps.has("--moe-cache-fit") && room.holds_all(size) { Experts::Cached } else { Experts::Split }
+    }
+
+    /// What to try when the engine would not start this way.
+    pub fn simpler(self, caps: &Caps) -> Option<Experts> {
+        match self {
+            Experts::Cached => Some(Experts::Split),
+            Experts::Split if caps.has("--load-mode") => Some(Experts::Plain),
+            Experts::Plain | Experts::Split => None,
+        }
+    }
+
+    fn args(self, caps: &Caps) -> &'static [&'static str] {
+        match self {
+            // read into memory the card can reach, not left in the file: steadier
+            Experts::Split if caps.has("--load-mode") => &["--load-mode", "none"],
+            Experts::Plain | Experts::Split => &[],
+            // the engine would keep up to 8 GB of old prompts beside the experts
+            Experts::Cached if caps.has("--cache-ram") => &["--moe-cache-fit", "--cache-ram", "2048"],
+            Experts::Cached => &["--moe-cache-fit"],
+        }
+    }
+}
+
 /// A drafter guesses new text; repeats of what is already in the chat, as when code is edited, are
 /// guessed better, and for free, by looking them up. An engine that can does both. Muse `IQ3_S` on an
 /// RTX 4060 Ti: 350 tok/s instead of 185 on a file printed again with a change, 50 on new text.
@@ -90,6 +137,7 @@ pub fn build_args(
     port: u16,
     alias: &str,
     safety_mib: u64,
+    experts: Experts,
 ) -> Result<Vec<String>> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(std::string::ToString::to_string));
@@ -170,6 +218,7 @@ pub fn build_args(
             }
         }
     }
+    push(experts.args(caps));
     a.extend(model.extra_args.iter().cloned());
     Ok(a)
 }
@@ -490,7 +539,7 @@ mod tests {
     }
 
     fn args(caps: &Caps, s: &Settings) -> String {
-        build_args(caps, &model(), s, 9931, "m", 512).unwrap().join(" ")
+        build_args(caps, &model(), s, 9931, "m", 512, Experts::Plain).unwrap().join(" ")
     }
 
     #[test]
@@ -516,6 +565,7 @@ mod tests {
             own_mib: None,
             report: None,
             host_mib: 0,
+            shares_ram: false,
         };
         state(Some(1)).save().unwrap();
         assert!(running().is_none(), "a later process with the same number");
@@ -552,12 +602,37 @@ mod tests {
     }
 
     #[test]
+    fn a_model_of_experts_uses_the_ram_there_is() {
+        let caps = Caps::from_help("--moe-cache-fit\n--cache-ram N\n-lm, --load-mode MODE\n");
+        let cuda = Caps { cuda: true, ..caps.clone() };
+        let mut meta = gguf::Meta::default();
+        meta.kv.insert("general.architecture".into(), gguf::Value::Str("m".into()));
+        let size = 21_713_462_944;
+        let pick = |caps: &Caps, meta: &gguf::Meta, size: u64, ram_gb: u64| {
+            Experts::pick(caps, meta, size, Some(&hf::Room { card: 15_458, keep: 512, ram: ram_gb << 10 }))
+        };
+        assert_eq!(pick(&cuda, &meta, size, 32), Experts::Plain, "no experts");
+        meta.kv.insert("m.expert_count".into(), gguf::Value::Int(256));
+        assert_eq!(pick(&cuda, &meta, size, 32), Experts::Cached);
+        assert_eq!(pick(&cuda, &meta, size, 16), Experts::Split);
+        assert_eq!(pick(&caps, &meta, size, 32), Experts::Split, "not an NVIDIA card");
+        assert_eq!(pick(&Caps { cuda: true, ..Caps::default() }, &meta, size, 32), Experts::Split, "an older engine");
+        assert_eq!(pick(&cuda, &meta, size / 2, 32), Experts::Plain, "it fits");
+        assert_eq!(Experts::pick(&cuda, &meta, size, None), Experts::Plain, "a card nothing is known about");
+        assert_eq!(Experts::Cached.args(&caps), ["--moe-cache-fit", "--cache-ram", "2048"]);
+        assert_eq!(Experts::Split.args(&caps), ["--load-mode", "none"]);
+        assert_eq!(Experts::Cached.simpler(&caps), Some(Experts::Split));
+        assert_eq!(Experts::Split.simpler(&caps), Some(Experts::Plain));
+        assert_eq!(Experts::Split.simpler(&Caps::default()), None, "it would start the same way again");
+    }
+
+    #[test]
     fn a_drafter_is_known_by_its_header_whatever_its_name() {
         let file = std::env::temp_dir().join(format!("ember-draft-{}.gguf", std::process::id()));
         std::fs::write(&file, crate::gguf::tests::sample("dflash", 4096)).unwrap();
         let s = Settings { ctx: 8192, kv: "f16".into(), spec: Spec::Draft, vision: Vision::Off };
         let with = ModelEntry { draft: Some(file.clone()), ..model() };
-        let line = build_args(&Caps::from_help(HELP), &with, &s, 1, "m", 0).unwrap().join(" ");
+        let line = build_args(&Caps::from_help(HELP), &with, &s, 1, "m", 0, Experts::Plain).unwrap().join(" ");
         std::fs::remove_file(&file).ok();
         assert!(line.contains("--spec-type draft-dflash"), "{line}");
     }
@@ -587,10 +662,14 @@ mod tests {
         bare.mmproj = None;
         bare.draft = None;
         let s = |spec, vision| Settings { ctx: 8192, kv: "f16".into(), spec, vision };
-        assert!(build_args(&caps, &bare, &s(Spec::None, Vision::Cpu), 1, "m", 0).is_err());
-        assert!(build_args(&caps, &bare, &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
-        assert!(build_args(&Caps::default(), &model(), &s(Spec::Ngram, Vision::Off), 1, "m", 0).is_err());
-        assert!(build_args(&Caps::default(), &model(), &s(Spec::Draft, Vision::Off), 1, "m", 0).is_err());
+        assert!(build_args(&caps, &bare, &s(Spec::None, Vision::Cpu), 1, "m", 0, Experts::Plain).is_err());
+        assert!(build_args(&caps, &bare, &s(Spec::Draft, Vision::Off), 1, "m", 0, Experts::Plain).is_err());
+        assert!(
+            build_args(&Caps::default(), &model(), &s(Spec::Ngram, Vision::Off), 1, "m", 0, Experts::Plain).is_err()
+        );
+        assert!(
+            build_args(&Caps::default(), &model(), &s(Spec::Draft, Vision::Off), 1, "m", 0, Experts::Plain).is_err()
+        );
     }
 
     #[test]
@@ -598,7 +677,7 @@ mod tests {
         let s = Settings { ctx: 16384, kv: "f16".into(), spec: Spec::None, vision: Vision::Off };
         let able = Caps::from_help(format!("{HELP}-fitc, --fit-ctx N\n"));
         let meta = |train| gguf::parse(std::io::Cursor::new(gguf::tests::sample("muse", train))).unwrap();
-        let fixed = build_args(&able, &model(), &s, 1, "m", 512).unwrap();
+        let fixed = build_args(&able, &model(), &s, 1, "m", 512, Experts::Plain).unwrap();
         let grown = |caps: &Caps, train| {
             let mut args = fixed.clone();
             (grow_context(&mut args, caps, &meta(train)), args.join(" "))
@@ -615,7 +694,7 @@ mod tests {
         let mut m = model();
         m.path = "C:/Users/Zoé/My Models/x.gguf".into();
         let s = Settings { ctx: 8192, kv: "f16".into(), spec: Spec::None, vision: Vision::Off };
-        let a = build_args(&Caps::from_help(HELP), &m, &s, 9931, "m", 512).unwrap();
+        let a = build_args(&Caps::from_help(HELP), &m, &s, 9931, "m", 512, Experts::Plain).unwrap();
         assert_eq!(a[0..2], ["-m", "C:/Users/Zoé/My Models/x.gguf"]);
     }
 

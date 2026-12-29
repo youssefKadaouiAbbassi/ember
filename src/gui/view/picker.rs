@@ -2,8 +2,9 @@
 
 use super::group::{button, dot, ember, quiet, rows, segments, setting, size};
 use crate::gui::core::ModelInfo;
-use crate::gui::state::{AppState, Over, Run, gb};
-use crate::hf;
+use crate::gui::state::{AppState, Over, Pace, Run, gb};
+use crate::hf::{self, Fit};
+use crate::server::SHARED_CTX;
 use rune::{El, col, icon, row, text};
 use rune_kit::headless::{Select, SelectOption};
 use rune_kit::{
@@ -23,7 +24,8 @@ fn about(s: &AppState, m: &ModelInfo) -> String {
         None | Some(Run::Idle | Run::Failed { .. }) if m.missing => "file missing".into(),
         None | Some(Run::Idle | Run::Failed { .. }) => size(m.size_bytes),
     };
-    let speed = m.measured_tps.map_or_else(String::new, |tps| format!(" · measured {tps:.1} tok/s"));
+    let speed = m.last_tps.or(m.measured_tps);
+    let speed = speed.map_or_else(String::new, |tps| format!(" · {tps:.0} tok/s, {}", Pace::of(tps).word()));
     let version = hf::split_quant(&m.name).1.map_or_else(String::new, |v| format!("{v} · "));
     format!("{version}{doing}{speed}")
 }
@@ -89,7 +91,7 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// "Auto" and the sizes this model can have. The user's own size, set elsewhere, marks none.
-fn context(m: &ModelInfo, k: &Kit) -> El {
+fn context(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     let sizes = AppState::contexts(m);
     let labels: Vec<String> =
         std::iter::once("Auto".to_string()).chain(sizes.iter().map(|n| format!("{}K", n / 1024))).collect();
@@ -104,10 +106,12 @@ fn context(m: &ModelInfo, k: &Kit) -> El {
     let pick = pick
         .on_pick(move |s: &mut AppState, i, _| s.set_context(&name, i.checked_sub(1).map(|i| values[i])))
         .build(&segments(k));
-    let auto = m.auto_ctx.map_or_else(
-        || "takes as much as fits when it starts, up to 128K".to_string(),
-        |ctx| format!("is the measured {}K", ctx / 1024),
-    );
+    let shared = s.fit_alone_of(m) == Some(Fit::Shared);
+    let auto = match m.auto_ctx {
+        Some(ctx) => format!("is the measured {}K", ctx / 1024),
+        None if shared => format!("is {}K here, which keeps the model fast", SHARED_CTX / 1024),
+        None => "takes as much as fits when it starts, up to 128K".into(),
+    };
     let about = format!("How much of a chat the model keeps in mind. More uses more GPU memory. Auto {auto}.");
     let words = col().w_full().child(text("Context").font(k.ty.ui).color(k.c.text_base)).child(quiet(about, k).wrap());
     col().w_full().px(12.0).py(8.0).gap(8.0).child(words).child(pick)
@@ -171,7 +175,7 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         };
         lines.push(setting("Best drafter", Some(about), find, k));
     }
-    lines.push(context(m, k));
+    lines.push(context(s, m, k));
     let name = m.name.clone();
     let remove = button("Remove", ButtonVariant::Danger)
         .on_press(move |s: &mut AppState| s.remove(&name))

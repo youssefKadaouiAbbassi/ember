@@ -5,7 +5,7 @@ use crate::events::{Cancel, Event, Step};
 use crate::hf::{self, RepoFile};
 use crate::models::{self, Kind};
 use crate::paths::{Config, ModelEntry};
-use crate::server::{self, Settings, Spec, Vision};
+use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::tune::{NEAR, RunResult, Runner};
 use crate::{engine, gguf, gpu, http, run};
 use anyhow::{Result, bail};
@@ -188,7 +188,10 @@ fn measure(
     let found = fetch(found, cancel, on)?;
 
     let ctx = u32::try_from(meta.ctx_train().unwrap_or(u64::MAX)).unwrap_or(u32::MAX).min(cfg.min_ctx);
-    let avail = gpu::query(cfg.gpu_index).map(|g| g.avail_mib(cfg.safety_mib));
+    let card = gpu::query(cfg.gpu_index);
+    let avail = card.as_ref().map(|g| g.avail_mib(cfg.safety_mib));
+    let room = card.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
+    let experts = Experts::pick(&caps, meta, hf::size_of(&model.path), room.as_ref());
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
     let mut runs = Vec::new();
@@ -203,6 +206,7 @@ fn measure(
             port: cfg.port,
             safety_mib: cfg.safety_mib,
             gpu_index: cfg.gpu_index,
+            experts,
             cancel,
             short: true,
         };

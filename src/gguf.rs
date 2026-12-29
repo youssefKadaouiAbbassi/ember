@@ -45,6 +45,10 @@ impl Meta {
     pub fn width(&self) -> Option<u64> {
         self.int(&format!("{}.embedding_length", self.arch()))
     }
+    /// A mixture of experts: it uses a few of its parts for each word, so the others can wait in normal RAM.
+    pub fn has_experts(&self) -> bool {
+        self.int(&format!("{}.expert_count", self.arch())).is_some_and(|n| n > 0)
+    }
     pub fn is_projector(&self) -> bool {
         matches!(self.str("general.type"), Some("mmproj" | "projector")) || self.arch() == "clip"
     }

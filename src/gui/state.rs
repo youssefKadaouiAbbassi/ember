@@ -4,7 +4,7 @@
 use super::core::{ModelInfo, Reading, Snapshot};
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
-use crate::hf::{self, Fit, Pending, Version};
+use crate::hf::{self, Fit, Pending, Room, Version};
 pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
 use crate::paths::State;
@@ -104,6 +104,34 @@ pub struct Forecast {
     pub estimate: bool,
     /// The context takes what is left, so this is the least.
     pub grows: bool,
+    /// Normal RAM it takes beside the card, by design. 0 for a model that fits.
+    pub ram_mib: u64,
+}
+
+/// What a speed is like to work with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Fast,
+    Usable,
+    Slow,
+}
+
+impl Pace {
+    /// Of the speed as it is shown, without decimals.
+    pub fn of(tps: f64) -> Pace {
+        match tps.round() {
+            25.0.. => Pace::Fast,
+            8.0.. => Pace::Usable,
+            _ => Pace::Slow,
+        }
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Pace::Fast => "fast",
+            Pace::Usable => "usable",
+            Pace::Slow => "slow",
+        }
+    }
 }
 
 /// What a model took of the card the last time it ran, with or without its drafter.
@@ -150,6 +178,7 @@ impl Offer {
             files: v.files.clone(),
             images: v.images.clone().filter(|_| self.images),
             drafter: v.drafter.clone().filter(|_| self.drafter),
+            experts: v.experts,
         };
         Some(Pending { repo: self.repo.clone(), version })
     }
@@ -223,6 +252,11 @@ pub enum Job {
     /// Read the end of the engine's log.
     Log,
     Add(PathBuf),
+    /// How fast a model answered, for the next time it is shown.
+    RememberSpeed {
+        model: String,
+        tps: f64,
+    },
     SetContext {
         model: String,
         ctx: Option<u32>,
@@ -343,6 +377,8 @@ pub struct AppState {
     pub engine: Option<String>,
     pub gpu: Option<Gpu>,
     pub safety_mib: u64,
+    /// Normal RAM that programs can still have.
+    pub ram_mib: u64,
     pub run: Run,
     pub dialog: Option<Dialog>,
     /// One line about the last thing that happened.
@@ -388,6 +424,7 @@ impl AppState {
             engine: None,
             gpu: None,
             safety_mib: 0,
+            ram_mib: 0,
             run: Run::Idle,
             dialog: None,
             notice: None,
@@ -543,6 +580,8 @@ impl AppState {
             found_images: None,
             found_drafter: None,
             measured_tps: None,
+            last_tps: None,
+            experts: false,
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
@@ -694,6 +733,7 @@ impl AppState {
         self.engine = snap.engine;
         self.gpu = snap.gpu;
         self.safety_mib = snap.safety_mib;
+        self.ram_mib = snap.ram_mib;
         self.loaded = true;
         match (&mut self.transfer, snap.pending) {
             (None, Some((what, arrived))) => {
@@ -728,11 +768,17 @@ impl AppState {
     }
 
     pub fn fit_of(&self, version: &Version) -> Option<Fit> {
-        Some(hf::fit(version, self.card_free_mib()?, self.safety_mib))
+        Some(hf::fit(version, &self.room()?))
     }
 
     pub fn best_of(&self, versions: &[Version]) -> Option<usize> {
-        hf::best_fit(versions, self.card_free_mib()?, self.safety_mib)
+        hf::best_fit(versions, &self.room()?)
+    }
+
+    /// The memory a model can have once the running one is stopped.
+    pub fn room(&self) -> Option<Room> {
+        let held = if let Run::Running { state, .. } = &self.run { state.host_mib } else { 0 };
+        Some(Room { card: self.card_free_mib()?, keep: self.safety_mib, ram: self.ram_mib + held })
     }
 
     pub fn show_page(&mut self, page: Page) {
@@ -816,7 +862,7 @@ impl AppState {
                 // versions come largest first: with nothing that fits, the last one is closest to it
                 let chosen = linked.or_else(|| self.best_of(&versions)).unwrap_or(versions.len().saturating_sub(1));
                 // the version that is chosen is always among those listed
-                let all = versions.get(chosen).and_then(|v| self.fit_of(v)).is_none_or(|fit| fit == Fit::TooBig);
+                let all = versions.get(chosen).and_then(|v| self.fit_of(v)).is_none_or(|fit| !fit.runs_well());
                 let drafter = versions.get(chosen).is_none_or(|v| self.takes_drafter(v));
                 Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter, all })
             }
@@ -838,8 +884,8 @@ impl AppState {
         self.models.iter().find(|m| m.name == name)
     }
 
-    /// The order the versions are shown in: the best fit, the others that fit, then those that are
-    /// too big, each from large to small.
+    /// The order the versions are shown in: the best fit, the others that fit, those that run well with
+    /// help from normal RAM, the slow ones and those that are too big, each from large to small.
     pub fn version_order(&self, versions: &[Version]) -> Vec<usize> {
         let best = self.best_of(versions);
         let mut order: Vec<usize> = (0..versions.len()).collect();
@@ -847,7 +893,9 @@ impl AppState {
         order.sort_by_key(|&i| match self.fit_of(&versions[i]) {
             _ if best == Some(i) => 0,
             Some(Fit::WithDrafter | Fit::Fits | Fit::Tight) | None => 1,
-            Some(Fit::TooBig) => 2,
+            Some(Fit::Shared) => 2,
+            Some(Fit::Slow) => 3,
+            Some(Fit::TooBig) => 4,
         });
         order
     }
@@ -869,10 +917,10 @@ impl AppState {
         }
     }
 
-    /// "Fits your card" or "All". A chosen version that is no longer listed gives way to the best one.
+    /// "Runs well" or "All". A chosen version that is no longer listed gives way to the best one.
     pub fn show_all_versions(&mut self, all: bool) {
         let Listing::Ready(offer) = &self.listing else { return };
-        let hidden = !all && offer.version().and_then(|v| self.fit_of(v)) == Some(Fit::TooBig);
+        let hidden = !all && offer.version().and_then(|v| self.fit_of(v)).is_some_and(|fit| !fit.runs_well());
         let first = self.version_order(&offer.versions).first().copied();
         let chosen = first.filter(|_| hidden).unwrap_or(offer.chosen);
         self.choose_version(chosen);
@@ -913,23 +961,35 @@ impl AppState {
     }
 
     /// What a model will take once it is started: what it took before, else an estimate.
+    /// How a model on the disk fits, without its drafter.
+    pub fn fit_alone_of(&self, m: &ModelInfo) -> Option<Fit> {
+        Some(hf::fit_alone(m.size_bytes, m.experts, &self.room()?))
+    }
+
     pub fn forecast(&self, m: &ModelInfo) -> Option<Forecast> {
         if m.missing || m.file.is_empty() {
             return None;
         }
         let drafter = m.drafter.is_some();
         let ctx = m.ctx.or(m.auto_ctx);
+        let room = self.room().filter(|_| self.fit_alone_of(m) == Some(Fit::Shared));
+        let ram_mib = room.map_or(0, |room| room.ram_for(m.size_bytes));
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays
             let context = t.context_mib * u64::from(ctx.unwrap_or(t.ctx)) / u64::from(t.ctx.max(1));
             let mib = t.mib.saturating_sub(t.context_mib) + context;
-            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false }
+            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false, ram_mib }
         });
         let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
-        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false });
+        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false, ram_mib });
         Some(taken.or(tuned).unwrap_or_else(|| {
+            if let Some(room) = room {
+                // the engine fills the card up to the margin
+                let mib = room.card.saturating_sub(room.keep);
+                return Forecast { mib, estimate: true, grows: false, ram_mib };
+            }
             let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
-            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true, grows: ctx.is_none() }
+            Forecast { mib: (m.size_bytes >> 20) + hf::WORK_MIB + extra, estimate: true, grows: ctx.is_none(), ram_mib }
         }))
     }
 
@@ -1010,12 +1070,30 @@ impl AppState {
         }
     }
 
+    /// Keeps the speed of a finished answer, unless it is about what is known already.
+    fn remember_speed(&mut self, busy: bool, answered_tps: Option<f64>) {
+        let Some(tps) = answered_tps.filter(|_| !busy) else { return };
+        let Run::Running { model, .. } = &self.run else { return };
+        let model = model.clone();
+        let Some(known) = self.models.iter_mut().find(|m| m.name == model) else { return };
+        if known.last_tps.is_none_or(|last| (tps - last).abs() > last / 10.0) {
+            known.last_tps = Some(tps);
+            self.send(Job::RememberSpeed { model, tps });
+        }
+    }
+
     fn read(&mut self, reading: Reading, now: Instant) {
         self.ticks.pending = false;
         if std::mem::take(&mut self.ticks.stale) {
             return;
         }
         self.gpu = reading.gpu;
+        self.ram_mib = reading.ram_mib;
+        // another engine may have taken the place of the one that is shown
+        let same = |now: &State| matches!(&self.run, Run::Running { state, .. } if state.pid == now.pid);
+        if reading.running.as_ref().is_some_and(same) {
+            self.remember_speed(reading.live.as_ref().is_some_and(|l| l.busy), reading.answered_tps);
+        }
         match (&mut self.run, reading.running) {
             // stopped and started from the command line, or it was still loading when it was seen
             (Run::Running { state, .. }, Some(now)) if now.pid != state.pid || now.own_mib != state.own_mib => {

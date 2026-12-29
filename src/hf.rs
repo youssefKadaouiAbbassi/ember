@@ -1,10 +1,10 @@
 //! Hugging Face: find GGUF models, list a repository's files, download with resume and checksum.
 
 use crate::events::{Cancel, Event};
-use crate::gguf;
-use crate::http;
+use crate::gpu::{self, Gpu};
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
+use crate::{gguf, http};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,6 +220,11 @@ pub fn of_architecture(query: &str, architectures: &[&str]) -> Result<Vec<Found>
 /// The start of a file's header, read without downloading the file.
 pub fn header(repo: &str, f: &RepoFile) -> Result<gguf::Meta> {
     Ok(gguf::parse_start(&http::first_bytes(&url_of(repo, f), 64 << 10, token().as_deref())?))
+}
+
+/// Is it a mixture of experts? When its file cannot be read, it counts as none.
+pub fn has_experts(repo: &str, f: &RepoFile) -> bool {
+    header(repo, f).is_ok_and(|h| h.has_experts())
 }
 
 /// File name without `.gguf` and without a `-00001-of-00003` part suffix.
@@ -467,6 +472,9 @@ pub struct Version {
     pub files: Vec<RepoFile>,
     pub images: Option<RepoFile>,
     pub drafter: Option<RepoFile>,
+    /// See `gguf::Meta::has_experts`.
+    #[serde(default)]
+    pub experts: bool,
 }
 
 impl Version {
@@ -503,7 +511,13 @@ pub fn versions(files: &[RepoFile]) -> Vec<Version> {
         .map(|(name, mut parts)| {
             parts.sort_by(|a, b| a.path.cmp(&b.path));
             let (images, drafter) = models::pick_companions(name.as_str(), &names);
-            Version { label: name[shared..].to_string(), files: parts, images: find(images), drafter: find(drafter) }
+            Version {
+                label: name[shared..].to_string(),
+                files: parts,
+                images: find(images),
+                drafter: find(drafter),
+                experts: false,
+            }
         })
         .collect();
     out.sort_by_key(|v| std::cmp::Reverse(v.size()));
@@ -550,7 +564,61 @@ pub enum Fit {
     Fits,
     /// Only without the safety margin.
     Tight,
+    /// Bigger than the card, but made of experts: part of it waits in normal RAM and it stays fast.
+    Shared,
+    /// Bigger than the card: part of it would be computed in normal RAM, which is slow.
+    Slow,
+    /// Bigger than the card and the free RAM together.
     TooBig,
+}
+
+impl Fit {
+    /// Worth offering: it answers at a good speed.
+    pub fn runs_well(self) -> bool {
+        !matches!(self, Fit::Slow | Fit::TooBig)
+    }
+    pub fn on_card(self) -> bool {
+        matches!(self, Fit::WithDrafter | Fit::Fits | Fit::Tight)
+    }
+}
+
+/// Normal RAM (MiB) that stays free for everything else on the PC.
+const RAM_KEPT_MIB: u64 = 4096;
+
+/// What a split model leaves to normal RAM beyond its overhang (MiB): the card also holds 64K of context
+/// and a wider margin. `Qwen3.8-35B-A3B` as `Q4_K_M` took 8,300 where 6,800 did not fit.
+const SPLIT_MIB: u64 = 1536;
+
+/// The memory a model can have, in MiB.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Free on the card.
+    pub card: u64,
+    /// To keep free of that.
+    pub keep: u64,
+    /// Free normal RAM; 0 when it is not known, or is the card's memory too, as on a Mac.
+    pub ram: u64,
+}
+
+impl Room {
+    pub fn now(card: &Gpu, keep: u64) -> Room {
+        Room { card: card.avail_mib(0), keep, ram: gpu::free_ram_mib() }
+    }
+    fn ram(&self) -> u64 {
+        self.ram.saturating_sub(RAM_KEPT_MIB)
+    }
+    /// What a model of `size` bytes does not find on the card, in MiB.
+    fn over(&self, size: u64) -> u64 {
+        ((size >> 20) + WORK_MIB + self.keep).saturating_sub(self.card)
+    }
+    /// There is RAM for all experts, and the card can keep copies of the busy ones.
+    pub fn holds_all(&self, size: u64) -> bool {
+        size >> 20 <= self.ram()
+    }
+    /// Normal RAM (MiB) that a model of experts takes.
+    pub fn ram_for(&self, size: u64) -> u64 {
+        if self.holds_all(size) { size >> 20 } else { self.over(size) + SPLIT_MIB }
+    }
 }
 
 /// The least the engine needs beyond the file for its context and working memory, and what a
@@ -564,34 +632,37 @@ pub fn needs_mib(version: &Version) -> u64 {
 
 /// `free_mib` is the card minus what other programs hold. The image projector is not counted:
 /// ember runs it on the CPU.
-pub fn fit(version: &Version, free_mib: u64, safety_mib: u64) -> Fit {
+pub fn fit(version: &Version, room: &Room) -> Fit {
     let drafter = version.drafter.as_ref().map(|d| (d.size >> 20) + WORK_MIB);
-    if drafter.is_some_and(|d| needs_mib(version) + d + safety_mib <= free_mib) {
+    if drafter.is_some_and(|d| needs_mib(version) + d + room.keep <= room.card) {
         return Fit::WithDrafter;
     }
-    fit_alone(version.size(), free_mib, safety_mib)
+    fit_alone(version.size(), version.experts, room)
 }
 
 /// The same for the model without its drafter, from the size of its file.
-pub fn fit_alone(size: u64, free_mib: u64, safety_mib: u64) -> Fit {
+pub fn fit_alone(size: u64, experts: bool, room: &Room) -> Fit {
     let alone = (size >> 20) + WORK_MIB;
-    if alone + safety_mib <= free_mib {
+    let ram = if experts { room.ram_for(size) } else { room.over(size) };
+    if room.over(size) == 0 {
         Fit::Fits
-    } else if alone <= free_mib {
+    } else if alone <= room.card {
         Fit::Tight
-    } else {
+    } else if ram > room.ram() {
         Fit::TooBig
+    } else if experts {
+        Fit::Shared
+    } else {
+        Fit::Slow
     }
 }
 
 /// The largest version that fits safely. A smaller one that has room for its drafter, and so
 /// answers faster, is better only while it is at most an eighth smaller: speed is not worth more
 /// quality than that.
-pub fn best_fit(versions: &[Version], free_mib: u64, safety_mib: u64) -> Option<usize> {
+pub fn best_fit(versions: &[Version], room: &Room) -> Option<usize> {
     let largest = |wanted: &[Fit]| {
-        (0..versions.len())
-            .filter(|&i| wanted.contains(&fit(&versions[i], free_mib, safety_mib)))
-            .max_by_key(|&i| versions[i].size())
+        (0..versions.len()).filter(|&i| wanted.contains(&fit(&versions[i], room))).max_by_key(|&i| versions[i].size())
     };
     let safe = largest(&[Fit::WithDrafter, Fit::Fits])?;
     let close = |i: &usize| versions[*i].size() >= versions[safe].size() / 8 * 7;
@@ -621,9 +692,14 @@ pub fn list_versions(repo: &str) -> Result<Vec<Version>> {
     let tree = http::get_json_or_status(&format!("{url}/tree/main"), &[("recursive", "true")], token().as_deref())
         .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
         .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
-    let found = versions(&parse_tree(&tree));
+    let mut found = versions(&parse_tree(&tree));
     if found.is_empty() {
         bail!("{repo} has no GGUF model files. Look for a repository of the same model with GGUF in its name.");
+    }
+    // every version is the same model
+    let experts = found[0].files.first().is_some_and(|f| has_experts(repo, f));
+    for version in &mut found {
+        version.experts = experts;
     }
     Ok(found)
 }
@@ -828,16 +904,35 @@ mod tests {
         assert!(nested.iter().all(|v| !v.label.is_empty()), "{nested:?}");
     }
 
+    /// A card with this much free, on a PC with 24 GB of free RAM.
+    fn room(card_mib: u64) -> Room {
+        Room { card: card_mib, keep: 512, ram: 24 << 10 }
+    }
+
+    #[test]
+    fn a_model_of_experts_may_be_bigger_than_the_card() {
+        let size = 21_713_462_944; // Qwen3.8-35B-A3B Q4_K_M
+        let pc = |ram_gb: u64| Room { ram: ram_gb << 10, ..room(15_458) };
+        assert_eq!(fit_alone(size, true, &pc(24)), Fit::Shared);
+        assert_eq!(fit_alone(size, false, &pc(24)), Fit::Slow);
+        assert_eq!(fit_alone(size, true, &pc(12)), Fit::Shared);
+        assert_eq!(fit_alone(size, true, &pc(11)), Fit::TooBig, "it would take 7.6 GB and leave less than 4");
+        assert_eq!(fit_alone(size, true, &pc(0)), Fit::TooBig, "a Mac, or not known");
+        assert_eq!(fit_alone(size / 2, true, &pc(24)), Fit::Fits);
+        // all of it in RAM when there is room for that, else only what the card cannot take
+        assert_eq!((pc(28).ram_for(size), pc(16).ram_for(size)), (20_707, 7_809));
+    }
+
     #[test]
     fn the_fit_labels_and_the_best_fit_follow_the_card() {
         let all = muse();
         // a 16 GB card with 0.9 GB held by other programs
         let free = 16380 - 922;
         assert_eq!(
-            all.iter().map(|v| fit(v, free, 512)).collect::<Vec<_>>(),
-            [Fit::TooBig, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
+            all.iter().map(|v| fit(v, &room(free))).collect::<Vec<_>>(),
+            [Fit::Slow, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
         );
-        let best = |free| best_fit(&all, free, 512).map(|i| all[i].label.as_str());
+        let best = |free| best_fit(&all, &room(free)).map(|i| all[i].label.as_str());
         assert_eq!(best(free), Some("IQ3_S"));
         // less room: the largest alone, not a much smaller one with its drafter; then nothing
         assert_eq!(best(16380 - 2048), Some("Q3_K_M"));
@@ -847,7 +942,7 @@ mod tests {
         assert_eq!(best(6000), None);
         // no drafter in the repository: the largest that fits alone
         let plain: Vec<Version> = all.iter().cloned().map(|v| Version { drafter: None, ..v }).collect();
-        assert_eq!(best_fit(&plain, free, 512).map(|i| plain[i].label.as_str()), Some("Q3_K_M"));
+        assert_eq!(best_fit(&plain, &room(free)).map(|i| plain[i].label.as_str()), Some("Q3_K_M"));
     }
 
     #[test]
@@ -867,6 +962,7 @@ mod tests {
             files: vec![sized("a.gguf", 10)],
             images: Some(sized("mmproj.gguf", 4)),
             drafter: None,
+            experts: false,
         };
         let pending = Pending { repo: "o/n".into(), version };
         assert_eq!((pending.total(), pending.arrived()), (14, 0));

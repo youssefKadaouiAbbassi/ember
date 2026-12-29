@@ -118,11 +118,11 @@ pub fn preview(others_mib: u64, needs_mib: u64, total_mib: u64, k: &Kit) -> El {
 /// What there is to say on the right of the band, and whether it is bad news.
 fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64) -> Option<(String, bool)> {
     match &s.run {
-        Run::Running { overflow, .. } => overflow.map(|mib| {
-            let spilled = mib > 0;
-            let words = if spilled { "GPU memory overflowed" } else { "Nothing spilled into system RAM" };
-            (words.to_string(), spilled)
-        }),
+        Run::Running { overflow: Some(1..), .. } => Some(("GPU memory overflowed".into(), true)),
+        Run::Running { state, .. } if state.shares_ram => {
+            Some((format!("{} GB more in normal RAM, as planned", gb(state.host_mib)), false))
+        }
+        Run::Running { overflow, .. } => overflow.map(|_| ("Nothing spilled into system RAM".into(), false)),
         Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => None,
         Run::Idle | Run::Failed { .. } => {
             let Forecast { mib, grows, .. } = forecast?;

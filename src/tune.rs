@@ -6,7 +6,7 @@ use crate::events::Cancel;
 use crate::gpu;
 use crate::memory;
 use crate::paths::{self, ModelEntry};
-use crate::server::{self, Settings, Spec, Vision};
+use crate::server::{self, Experts, Settings, Spec, Vision};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -350,6 +350,7 @@ pub struct Runner<'a> {
     pub port: u16,
     pub safety_mib: u64,
     pub gpu_index: u32,
+    pub experts: Experts,
     pub cancel: &'a Cancel,
     /// Only the short measurement, to hold drafters against each other.
     pub short: bool,
@@ -372,7 +373,8 @@ impl Runner<'_> {
         };
         note_part!("  {:<34}", s.label());
         let alias = paths::slug(&self.model.name);
-        let args = match server::build_args(self.caps, self.model, s, self.port, &alias, self.safety_mib) {
+        let args = match server::build_args(self.caps, self.model, s, self.port, &alias, self.safety_mib, self.experts)
+        {
             Ok(a) => a,
             Err(e) => {
                 note!("skipped: {e}");

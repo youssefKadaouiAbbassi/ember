@@ -37,6 +37,9 @@ pub const ALL: &[Scene] = &[
     ("download-loading", download_loading),
     ("versions", versions),
     ("versions-drafter", versions_drafter),
+    ("versions-experts", versions_experts),
+    ("idle-experts", idle_experts),
+    ("running-experts", running_experts),
     ("versions-busy", versions_busy),
     ("downloading", downloading),
     ("download-stopped", download_stopped),
@@ -71,6 +74,8 @@ fn models() -> Vec<ModelInfo> {
             found_images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
             found_drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
             measured_tps: Some(40.0),
+            last_tps: Some(56.0),
+            experts: false,
             measured_mib: Some((true, ENGINE_MIB)),
             drafter_bytes: 1434 << 20,
             ctx: None,
@@ -89,6 +94,8 @@ fn models() -> Vec<ModelInfo> {
             found_images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
             found_drafter: None,
             measured_tps: None,
+            last_tps: None,
+            experts: false,
             measured_mib: None,
             drafter_bytes: 0,
             ctx: None,
@@ -105,6 +112,7 @@ fn empty(s: &mut AppState) {
     s.loaded = true;
     s.gpu = Some(card(OTHER_MIB));
     s.safety_mib = 512;
+    s.ram_mib = 20 << 10;
     s.now_unix = STARTED_UNIX;
 }
 
@@ -170,6 +178,7 @@ fn engine() -> State {
         own_mib: Some(ENGINE_MIB),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        shares_ram: false,
     }
 }
 
@@ -339,6 +348,58 @@ fn versions(s: &mut AppState) {
 fn versions_drafter(s: &mut AppState) {
     offer(s, MUSE_REPO, &repo_files());
     s.show_all_versions(true);
+}
+
+const EXPERTS: &str = "Qwen3.8-35B-A3B";
+
+/// A model of experts: most of its versions are bigger than the card.
+fn versions_experts(s: &mut AppState) {
+    let files = [("Q8_0", 378), ("Q5_K_M", 253), ("Q4_K_M", 217), ("Q3_K_M", 177), ("Q2_K", 138), ("IQ2_M", 126)].map(
+        |(label, tenths)| RepoFile {
+            path: format!("{EXPERTS}-{label}.gguf"),
+            size: tenths * 100_000_000,
+            sha256: None,
+        },
+    );
+    offer(s, "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF", &files);
+    if let Listing::Ready(offer) = &mut s.listing {
+        offer.versions.iter_mut().for_each(|v| v.experts = true);
+    }
+    let Listing::Ready(offer) = &s.listing else { return };
+    let index = offer.versions.iter().position(|v| v.label == "Q4_K_M").unwrap_or(0);
+    s.choose_version(index);
+}
+
+/// Puts a model of experts, bigger than the card, in the place of the second model and picks it.
+fn hold_experts(s: &mut AppState) -> String {
+    let name = format!("{EXPERTS}-Q4_K_M");
+    s.models[1] = ModelInfo {
+        name: name.clone(),
+        size_bytes: 21_713_462_944,
+        images: None,
+        found_images: None,
+        experts: true,
+        ..s.models[1].clone()
+    };
+    s.select(&name);
+    name
+}
+
+fn idle_experts(s: &mut AppState) {
+    idle(s);
+    hold_experts(s);
+}
+
+fn running_experts(s: &mut AppState) {
+    running(s);
+    let name = hold_experts(s);
+    if let Run::Running { model, state, .. } = &mut s.run {
+        model.clone_from(&name);
+        state.model = name;
+        state.host_mib = 9_100;
+        state.shares_ram = true;
+        state.report = None;
+    }
 }
 
 /// Other programs hold 2.5 GB, and the chosen version fits only without its drafter.

@@ -105,12 +105,14 @@ pub fn pick_assets(names: &[String], os: Os, backend: &str, cuda: Option<&str>) 
 /// What a build of llama-server supports, read from its `--help` text.
 #[derive(Clone, Debug, Default)]
 pub struct Caps {
-    help: String,
+    pub help: String,
+    /// Made for NVIDIA cards.
+    pub cuda: bool,
 }
 
 impl Caps {
     pub fn from_help(help: impl Into<String>) -> Caps {
-        Caps { help: help.into() }
+        Caps { help: help.into(), cuda: false }
     }
 
     pub fn contains(&self, text: &str) -> bool {
@@ -228,10 +230,11 @@ fn probe(server: &Path) -> Result<Caps> {
 }
 
 pub fn caps(entry: &EngineEntry) -> Result<Caps> {
-    match std::fs::read_to_string(help_file(&entry.server)) {
-        Ok(text) if text.contains("--port") => Ok(Caps::from_help(text)),
-        _ => probe(&entry.server),
-    }
+    let caps = match std::fs::read_to_string(help_file(&entry.server)) {
+        Ok(text) if text.contains("--port") => Caps::from_help(text),
+        _ => probe(&entry.server)?,
+    };
+    Ok(Caps { cuda: entry.server.to_string_lossy().contains("cuda"), ..caps })
 }
 
 pub struct InstallOpts {

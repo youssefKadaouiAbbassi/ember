@@ -111,6 +111,8 @@ pub struct ModelEntry {
     pub repo: Option<String>,
     /// Context to start with, in tokens. None: the measured best, else `Config::min_ctx`.
     pub ctx: Option<u32>,
+    /// How fast it answered last in the window, in tokens a second.
+    pub last_tps: Option<f64>,
     /// Extra llama-server arguments always added for this model.
     pub extra_args: Vec<String>,
 }
@@ -173,6 +175,9 @@ pub struct State {
     /// Working memory the engine keeps in system RAM on purpose. Windows counts it as shared too.
     #[serde(default)]
     pub host_mib: u64,
+    /// It is bigger than the card and part of it is in normal RAM by design.
+    #[serde(default)]
+    pub shares_ram: bool,
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

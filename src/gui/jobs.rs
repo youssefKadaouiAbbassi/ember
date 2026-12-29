@@ -51,6 +51,10 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::Log => send(Msg::Log(core.log_tail(LOG_LINES))),
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
         Job::SetCompanions { model, images, drafter } => changed(core.set_companions(&model, images, drafter)),
+        Job::RememberSpeed { model, tps } => {
+            // only a note for later: not worth a word when it cannot be written
+            core.remember_speed(&model, tps).ok();
+        }
         Job::SetContext { model, ctx } => changed(core.set_context(&model, ctx)),
         Job::Remove { model, delete_files } => changed(core.remove(&model, delete_files)),
         Job::Start { model, without_draft, cancel } => {

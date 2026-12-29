@@ -5,8 +5,8 @@ use crate::engine::Caps;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
 use crate::paths::{self, Config, ModelEntry, State};
-use crate::server::{self, Settings, Spec, Vision};
-use crate::{engine, gguf, memory, models, opencode, tune};
+use crate::server::{self, Experts, Settings, Spec, Vision};
+use crate::{engine, gguf, hf, memory, models, opencode, tune};
 use anyhow::{Result, bail};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -205,7 +205,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let load = |attempt: &Attempt| -> Result<Started> {
         let spec = req.guessing(settings.spec, attempt.drafter, &caps);
         let mut settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
-        let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib)?;
+        let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib, attempt.experts)?;
         let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
         args.extend(req.extra.iter().cloned());
         if cancel.is_cancelled() {
@@ -224,6 +224,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
             alias: alias.clone(),
             engine: engine_name.clone(),
             ctx: settings.ctx,
+            shares_ram: attempt.experts != Experts::Plain,
             label: settings.label(),
             vision: settings.vision != Vision::Off,
             family: opencode::family(&m.name, meta.arch()),
@@ -251,25 +252,25 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 
     // nobody chose a context and none was measured: it is as large as the card has room for now
     let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
+    let room = gpu.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
     let mut attempt = Attempt {
         drafter: settings.spec == Spec::Draft && req.spec.is_none(),
         ..Attempt::first(settings.ctx, auto, cfg.safety_mib)
-    };
-    let model_mib = size_mib(&m.path);
+    }
+    .sharing(Experts::pick(&caps, &meta, hf::size_of(&m.path), room.as_ref()), &meta);
     let started = loop {
-        let started = load(&attempt)?;
-        let overflow = memory::overflow(started.shared_mib, started.state.host_mib);
-        let left_out = started
-            .layers
-            .map_or(0, |(on_gpu, all)| model_mib * u64::from(all.saturating_sub(on_gpu)) / u64::from(all.max(1)));
-        let Some(next) = attempt.next(started.state.ctx, left_out, overflow, cfg.safety_mib) else {
+        let started = match (load(&attempt), attempt.experts.simpler(&caps)) {
+            (Err(_), Some(simpler)) if !cancel.is_cancelled() => {
+                note("The engine did not start that way. Trying once more with simpler settings.");
+                attempt.experts = simpler;
+                continue;
+            }
+            (other, _) => other?,
+        };
+        let Some(next) = attempt.after(&started, size_mib(&m.path), cfg.safety_mib) else {
             break started;
         };
-        note(if attempt.drafter && !next.drafter {
-            "The model does not fit beside its drafter. Starting once more without the drafter."
-        } else {
-            "That did not fit well. Starting once more with other settings."
-        });
+        note(attempt.said_before(&next));
         stop()?;
         attempt = next;
     };
@@ -322,6 +323,7 @@ struct Attempt {
     margin_mib: u64,
     /// The drafter is on, and ember may switch it off.
     drafter: bool,
+    experts: Experts,
 }
 
 impl Attempt {
@@ -331,7 +333,34 @@ impl Attempt {
             grows,
             margin_mib: if grows { AUTO_MARGIN_MIB.max(safety_mib) } else { safety_mib },
             drafter: false,
+            experts: Experts::Plain,
         }
+    }
+
+    /// A model of experts that is bigger than the card gets a context by itself that leaves it fast.
+    fn sharing(self, experts: Experts, model: &gguf::Meta) -> Attempt {
+        if !self.grows || experts == Experts::Plain {
+            return Attempt { experts, ..self };
+        }
+        let train = model.ctx_train().and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
+        Attempt { ctx: server::SHARED_CTX.min(train).max(self.ctx), grows: false, experts, ..self }
+    }
+
+    fn said_before(&self, next: &Attempt) -> &'static str {
+        if self.drafter && !next.drafter {
+            "The model does not fit beside its drafter. Starting once more without the drafter."
+        } else {
+            "That did not fit well. Starting once more with other settings."
+        }
+    }
+
+    /// What to try after `started`, if anything.
+    fn after(&self, started: &Started, model_mib: u64, safety_mib: u64) -> Option<Attempt> {
+        let overflow = memory::overflow(started.shared_mib, started.state.host_mib);
+        let left_out = started
+            .layers
+            .map_or(0, |(on_gpu, all)| model_mib * u64::from(all.saturating_sub(on_gpu)) / u64::from(all.max(1)));
+        self.next(started.state.ctx, left_out, overflow, safety_mib)
     }
 
     /// What to try after a start that got `ctx` and left `left_out_mib` of the model to the CPU.
@@ -416,6 +445,19 @@ mod tests {
 
     fn entry(path: &std::path::Path) -> ModelEntry {
         ModelEntry { name: "m".into(), path: path.into(), draft: Some("/m/draft.gguf".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_model_of_experts_gets_a_context_that_leaves_it_fast() {
+        let mut meta = gguf::Meta::default();
+        meta.kv.insert("general.architecture".into(), gguf::Value::Str("m".into()));
+        meta.kv.insert("m.context_length".into(), gguf::Value::Int(262_144));
+        let auto = Attempt::first(16_384, true, 512);
+        let shared = auto.clone().sharing(Experts::Cached, &meta);
+        assert_eq!((shared.ctx, shared.grows, shared.margin_mib), (65_536, false, 1024));
+        assert_eq!(auto.clone().sharing(Experts::Plain, &meta), auto);
+        let chosen = Attempt::first(32_768, false, 512).sharing(Experts::Split, &meta);
+        assert_eq!(chosen.ctx, 32_768, "the user's own choice");
     }
 
     #[test]

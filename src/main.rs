@@ -407,6 +407,12 @@ fn start(req: &StartRequest) -> Result<State> {
         out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
     out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
+    if state.shares_ram {
+        out!(
+            "  RAM:      {} MiB of the model is in normal RAM: it is bigger than the GPU, and made for this",
+            state.host_mib
+        );
+    }
     if let Some((on_gpu, all)) = s.layers
         && on_gpu < all
     {
@@ -529,6 +535,7 @@ fn tune_cmd(
     }
     note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
+    let room = gpu.as_ref().map(|g| hf::Room::now(g, cfg.safety_mib));
     let runner = tune::Runner {
         server: &eng.server,
         caps: &caps,
@@ -536,6 +543,7 @@ fn tune_cmd(
         port: cfg.port,
         safety_mib: cfg.safety_mib,
         gpu_index: cfg.gpu_index,
+        experts: server::Experts::pick(&caps, &meta, hf::size_of(&m.path), room.as_ref()),
         cancel: &Cancel::default(),
         short: false,
     };
@@ -699,16 +707,23 @@ fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<()>
 
 fn files(repo: &str) -> Result<()> {
     let cfg = Config::load()?;
-    let free = gpu::query(cfg.gpu_index).map(|g| g.total_mib.saturating_sub(g.used_mib));
+    let room = gpu::query(cfg.gpu_index).map(|g| hf::Room::now(&g, cfg.safety_mib));
     let mut list = hf::files(repo)?;
     list.sort_by_key(|f| f.size);
+    let bigger = |f: &&hf::RepoFile| {
+        models::classify(&f.path) == models::Kind::Model
+            && room.is_some_and(|room| !hf::fit_alone(f.size, true, &room).on_card())
+    };
+    let experts = list.iter().find(bigger).is_some_and(|f| hf::has_experts(repo, f));
     for f in &list {
         let kind = match models::classify(&f.path) {
-            models::Kind::Model => match free.map(|free| hf::fit_alone(f.size, free, cfg.safety_mib)) {
+            models::Kind::Model => match room.map(|room| hf::fit_alone(f.size, experts, &room)) {
                 None => "",
                 Some(hf::Fit::WithDrafter | hf::Fit::Fits) => "fits the GPU right now",
                 Some(hf::Fit::Tight) => "tight: leaves almost no GPU memory free",
-                Some(hf::Fit::TooBig) => "too big: part would run on the CPU",
+                Some(hf::Fit::Shared) => "good: bigger than the GPU, uses normal RAM too",
+                Some(hf::Fit::Slow) => "slow: part of it would run on the CPU",
+                Some(hf::Fit::TooBig) => "too big for the memory that is free right now",
             },
             models::Kind::Projector => "image projector (--vision)",
             models::Kind::Draft => "draft model (--draft)",

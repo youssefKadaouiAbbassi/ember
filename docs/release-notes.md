@@ -16,5 +16,6 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- "Best drafter" in the options of a model ("..." beside its name): ember looks on Hugging Face for drafters made for that model, tests them on your GPU and keeps the best one. It works for any model somebody made a drafter for.
-- If you used `ember tune` on a model with a drafter, run it once more: measurements now belong to one drafter.
+- Models bigger than your GPU: a model made of "experts" (MoE, for example Qwen3.8 35B-A3B) now runs with part of it in normal RAM and stays fast. ember sees it in the model's file and sets it up by itself.
+- Clearer words before you download: "leaves 2.1 GB", "good, uses RAM", "slow" or "too big", with a sentence that says what to expect.
+- After a model has answered once, ember shows its real speed on your PC and whether that is fast, usable or slow.
