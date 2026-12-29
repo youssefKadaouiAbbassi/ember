@@ -140,8 +140,12 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
             if let Some(left) = free.checked_sub(f.mib) {
                 return format!(", leaves {} GB free", gb(left));
             }
-            let slow = if s.fit_alone_of(m) == Some(Fit::Slow) { ": it would be slow" } else { "" };
-            format!(", {} GB more than is free{slow}", gb(f.mib - free))
+            let then = match s.fit_alone_of(m) {
+                Some(Fit::Slow) => ": it would be slow",
+                Some(fit) if fit.on_card() && m.ctx.is_some() => ". Choose a smaller context, or Auto",
+                _ => "",
+            };
+            format!(", {} GB more than is free{then}", gb(f.mib - free))
         });
         format!("Uses about {} GB of GPU memory{guess}{after}", gb(f.mib))
     });

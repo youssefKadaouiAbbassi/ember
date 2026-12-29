@@ -896,7 +896,8 @@ impl AppState {
                 // the version that is chosen is always among those listed
                 let all = versions.get(chosen).and_then(|v| self.fit_of(v)).is_none_or(|fit| !fit.runs_well());
                 let drafter = versions.get(chosen).is_none_or(|v| self.takes_drafter(v));
-                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images: true, drafter, all })
+                let images = self.prefs.defaults.images;
+                Listing::Ready(Offer { repo: repo.to_string(), versions, chosen, images, drafter, all })
             }
             Err(why) => Listing::Failed(why),
         };
@@ -932,9 +933,10 @@ impl AppState {
         order
     }
 
-    /// A version comes with its drafter when the card holds both, or when the card cannot be read.
+    /// A version comes with its drafter when the card holds both, or when the card cannot be read;
+    /// not when drafters are off for all models.
     pub fn takes_drafter(&self, version: &Version) -> bool {
-        self.fit_of(version).is_none_or(|fit| fit == Fit::WithDrafter)
+        self.prefs.defaults.drafter && self.fit_of(version).is_none_or(|fit| fit == Fit::WithDrafter)
     }
 
     pub fn choose_version(&mut self, index: usize) {
@@ -1272,9 +1274,15 @@ impl AppState {
     /// Stops the running model and starts it again with the options it has now.
     pub fn press_restart(&mut self) {
         if let Run::Running { model, .. } = &self.run {
-            let again = Then::Start(model.clone());
+            let model = model.clone();
             self.over = Over::Nothing;
-            self.begin_stop(again);
+            // a model that works is not stopped for one that would be refused
+            match self.models.iter().find(|m| m.name == model).and_then(|m| self.cannot_start(m)) {
+                Some(why) => self.notice = Some(format!("It keeps running: it could not start again. {why}")),
+                None => {
+                    self.begin_stop(Then::Start(model));
+                }
+            }
         }
     }
 
@@ -1475,10 +1483,11 @@ impl AppState {
         (self.fit_alone_of(m) == Some(Fit::TooBig)).then(|| hf::too_big(m.memory_bytes, m.experts, &room))
     }
 
-    /// The contexts offered for a model: doublings up to what it was made for.
+    /// The contexts offered for a model: doublings up to what it was made for, and that itself.
     pub fn contexts(m: &ModelInfo) -> Vec<u32> {
-        let most = m.max_ctx.unwrap_or(131_072);
-        (13..=18).map(|n| 1 << n).filter(|ctx| *ctx <= most).collect()
+        const MOST: u32 = 1 << 18;
+        let most = m.max_ctx.unwrap_or(131_072).min(MOST);
+        (13..=18).map(|n| 1 << n).filter(|ctx| *ctx < most).chain([most]).collect()
     }
 
     pub fn refresh(&self) {

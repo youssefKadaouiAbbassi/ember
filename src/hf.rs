@@ -741,8 +741,17 @@ pub fn too_big(size: u64, experts: bool, room: &Room) -> String {
             "It needs about {needs} of free normal RAM, and you have {has}. Close other programs{limit} or pick a smaller version."
         );
     }
+    let ram = if room.ram > 0 {
+        format!(
+            " The rest would need {} of free normal RAM, and you have {}.",
+            gb(room.over(size) + RAM_KEPT_MIB),
+            gb(room.ram)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "It needs about {}, and your GPU has {} for it. Close other programs{limit} or pick a smaller version.",
+        "It needs about {}, and your GPU has {} for it.{ram} Close other programs{limit} or pick a smaller version.",
         gb((size >> 20) + WORK_MIB),
         gb(room.avail())
     )

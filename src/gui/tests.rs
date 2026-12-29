@@ -2238,3 +2238,39 @@ fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
     rt.frame(1.0 / 60.0);
     assert!(!is_disabled(&rt, "start:A"));
 }
+
+#[test]
+fn a_download_starts_from_the_defaults() {
+    let (mut s, _, now) = app();
+    s.prefs.defaults = Defaults { ctx: None, images: false, drafter: false };
+    s.show_page(Page::Add);
+    s.link = rune::TextEdit::new(REPO);
+    s.look_up();
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    let Listing::Ready(offer) = &s.listing else { panic!("versions are listed") };
+    assert!(!offer.images && !offer.drafter);
+    s.choose_version(2);
+    let Listing::Ready(offer) = &s.listing else { panic!("versions are listed") };
+    assert!(!offer.drafter, "it fits, and drafters are off");
+}
+
+#[test]
+fn a_running_model_is_not_stopped_for_a_start_that_would_be_refused() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.ram_mib = 2_000;
+    s.prefs.vram_cap_mib = Some(4 << 10);
+    s.press_restart();
+    assert!(jobs.is_empty() && matches!(s.run, Run::Running { .. }));
+    let why = s.notice.unwrap();
+    assert!(why.contains("keeps running") && why.contains("of free normal RAM, and you have 2.0 GB"), "{why}");
+}
+
+#[test]
+fn a_context_that_is_the_most_a_model_can_have_is_among_those_offered() {
+    let mut m = info("A");
+    m.max_ctx = Some(40_960);
+    assert_eq!(AppState::contexts(&m), [8192, 16_384, 32_768, 40_960]);
+    m.max_ctx = Some(1 << 20);
+    assert_eq!(AppState::contexts(&m).last(), Some(&262_144));
+}

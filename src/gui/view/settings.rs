@@ -15,8 +15,8 @@ const KEPT: [(u64, &str); 3] = [(512, "0.5 GB"), (1024, "1 GB"), (2048, "2 GB")]
 const LEAST_GB: u64 = 2;
 
 pub fn page(s: &AppState, k: &Kit) -> El {
-    let defaults = "Every model follows these, unless you choose something else in its own menu.";
-    let card = "For all models too. What ember recommends follows it.";
+    let defaults = "Every model follows these from its next start, unless you choose something else in its own menu.";
+    let card = "For all models, from their next start. What ember recommends follows it.";
     let groups = col()
         .w_full()
         .max_w(560.0)
