@@ -39,8 +39,8 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
     };
     match job {
         Job::Refresh => snapshot(),
-        Job::Tick => send(Msg::Reading(core.reading())),
-        Job::Watch => send(if core.is_running() { Msg::StillRunning } else { Msg::Reading(core.reading()) }),
+        Job::Tick => send(Msg::Reading(Box::new(core.reading()))),
+        Job::Watch => send(if core.is_running() { Msg::StillRunning } else { Msg::Reading(Box::new(core.reading())) }),
         Job::Log => send(Msg::Log(core.log_tail(LOG_LINES))),
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
         Job::SetCompanions { model, images, drafter } => changed(core.set_companions(&model, images, drafter)),

@@ -144,7 +144,7 @@ impl Default for Config {
 }
 
 /// The server ember started, if any.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct State {
     pub pid: u32,
     /// When that process started. None: written by an ember up to 0.2.0-alpha.10.
@@ -157,6 +157,9 @@ pub struct State {
     pub ctx: u32,
     pub label: String,
     pub vision: bool,
+    /// The model's family, for its logo in opencode.
+    #[serde(default)]
+    pub family: Option<String>,
     pub started_unix: u64,
     pub log: PathBuf,
     /// GPU memory the engine took when it loaded (MiB), other programs excluded.

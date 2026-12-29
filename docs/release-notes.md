@@ -16,13 +16,8 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- About 50% more context with a drafter, at the same speed: 52K instead of 35K tokens for Muse Glimmer 30B on a 16 GB card.
-- On AMD and Intel cards, ember no longer starts the engine every two seconds to read the memory.
-- Works behind a proxy. Before, a start waited 15 minutes and failed.
-- A model that was tuned starts again after its images are switched on or off.
-- An opencode config that cannot be read is left alone, and the first backup of it is never overwritten.
-- Stop also stops an engine you added yourself, whatever its file is called.
-- On Linux, updating never touches another AppImage that ember was started from.
-- Two embers can no longer damage one download, and a resumed download shows its progress at once.
-- With several NVIDIA cards, `gpu_index` in the settings now also chooses the card the model runs on.
-- Models and engines with names in other alphabets, and models that come in several files, are handled correctly.
+- A drafter or image projector you left out can be downloaded later, in the options of the model ("..." beside its name).
+- Drafter, images and context can be changed while the model runs. "Restart now" applies them.
+- "Back" goes from a model's versions to the search page, and from there to the main screen.
+- The model picker of opencode's desktop app shows the logo of the model's maker. Start the model once to get it.
+- A drafter or projector you leave out of a download stays off, also when its file is already in the folder.

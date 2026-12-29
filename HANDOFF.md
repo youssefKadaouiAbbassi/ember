@@ -66,6 +66,13 @@ the context, quality not measured: the owner's call); shorter `ngram-mod` matche
 `--checkpoint-min-step 1024` (12 s instead of 19 s after an old message changes, up to 3.8 GB of system RAM). Scripts and logs:
 `/home/izno/.cache/ember-smoke/moved/agent-speed`. `cargo test` does not rebuild `target/debug/ember`: run `cargo build`.
 
+alpha.12, all asked by the owner: Back goes one step (`back` in `src/gui/view.rs`); a companion that was left out is offered in the
+options (`AppState::not_downloaded`, asks Hugging Face once per repository, only for models ember downloaded); options work
+while the model runs, with "Restart now". opencode picks a logo from its own set by the model's `family`, which ember now
+writes (`opencode::family`); ember's own logo cannot be shown there. 2.6.7 does not know "muse", so Muse is sent as "llama"
+(both are Meta's); the next opencode knows it. Seen in opencode 2.6.7 on Linux. Images take 0 MiB of GPU memory: 13,853 MiB
+with and without the projector, Muse IQ3_S at 16K with its drafter.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release

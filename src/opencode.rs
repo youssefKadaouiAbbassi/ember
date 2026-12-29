@@ -65,12 +65,52 @@ pub struct Link<'a> {
     pub port: u16,
     pub ctx: u32,
     pub vision: bool,
+    /// Whose model it is: opencode shows that maker's logo beside it.
+    pub family: Option<&'a str>,
+}
+
+/// The model families whose maker's logo opencode 2.6.7 knows.
+const FAMILIES: [&str; 17] = [
+    "gemma",
+    "qwen",
+    "qwq",
+    "llama",
+    "mistral",
+    "ministral",
+    "devstral",
+    "codestral",
+    "magistral",
+    "pixtral",
+    "deepseek",
+    "glm",
+    "kimi",
+    "minimax",
+    "gpt",
+    "grok",
+    "command",
+];
+
+/// The family a model belongs to: the first one its name mentions, else the one its file format is
+/// made for. None when neither says.
+pub fn family(name: &str, arch: &str) -> Option<String> {
+    let find = |text: &str| {
+        let text = text.to_lowercase();
+        text.split(|c: char| !c.is_alphanumeric()).find_map(|word| {
+            // Meta's too, but opencode knows that only after 2.6.7
+            if word == "muse" {
+                return Some("llama");
+            }
+            FAMILIES.into_iter().find(|family| word.starts_with(family))
+        })
+    };
+    // many makers use llama's format, so it says nothing
+    find(name).or_else(|| find(arch).filter(|_| arch != "llama")).map(str::to_string)
 }
 
 impl<'a> Link<'a> {
     pub fn to(running: &'a State) -> Link<'a> {
-        let State { alias, model, port, ctx, vision, .. } = running;
-        Link { alias, display: model, port: *port, ctx: *ctx, vision: *vision }
+        let State { alias, model, port, ctx, vision, family, .. } = running;
+        Link { alias, display: model, port: *port, ctx: *ctx, vision: *vision, family: family.as_deref() }
     }
 }
 
@@ -111,6 +151,23 @@ pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
     let limit = json!({ "context": link.ctx, "output": (link.ctx / 4).clamp(1024, 16384) });
     let base_url = format!("http://127.0.0.1:{}/v1", link.port);
     let model_ref = format!("ember/{}", link.alias);
+    let mut model = match format {
+        Format::V2 => json!({
+            "name": link.display,
+            "capabilities": { "tools": true, "input": input, "output": ["text"] },
+            "limit": limit,
+        }),
+        Format::V1 => json!({
+            "name": link.display,
+            "tool_call": true,
+            "attachment": link.vision,
+            "modalities": { "input": input, "output": ["text"] },
+            "limit": limit,
+        }),
+    };
+    if let Some(family) = link.family {
+        model["family"] = json!(family);
+    }
     match format {
         Format::V2 => {
             section(obj, "providers")?.insert(
@@ -119,13 +176,7 @@ pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
                     "name": "ember (local)",
                     "package": "@opencode/ai/providers/openai-compatible",
                     "settings": { "baseURL": base_url },
-                    "models": {
-                        link.alias: {
-                            "name": link.display,
-                            "capabilities": { "tools": true, "input": input, "output": ["text"] },
-                            "limit": limit,
-                        },
-                    },
+                    "models": { link.alias: model },
                 }),
             );
             let rule = |action: &str, resource: &str, effect: &str| json!({ "action": action, "resource": resource, "effect": effect });
@@ -157,15 +208,7 @@ pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
                     "npm": "@ai-sdk/openai-compatible",
                     "name": "ember (local)",
                     "options": { "baseURL": base_url },
-                    "models": {
-                        link.alias: {
-                            "name": link.display,
-                            "tool_call": true,
-                            "attachment": link.vision,
-                            "modalities": { "input": input, "output": ["text"] },
-                            "limit": limit,
-                        },
-                    },
+                    "models": { link.alias: model },
                 }),
             );
             section(obj, "agent")?.insert(
@@ -339,7 +382,27 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
 mod tests {
     use super::*;
 
-    const LINK: Link = Link { alias: "muse-q3", display: "Muse Q3", port: 9931, ctx: 32768, vision: true };
+    const LINK: Link =
+        Link { alias: "muse-q3", display: "Muse Q3", port: 9931, ctx: 32768, vision: true, family: None };
+
+    #[test]
+    fn opencode_is_told_the_family_whose_logo_it_shows() {
+        let family = |name, arch| family(name, arch);
+        assert_eq!(family("Muse-Glimmer-1.5-30B-Uncensored-IQ3_S", "muse-glimmer").as_deref(), Some("llama"));
+        assert_eq!(family("Dolphin3.0-Qwen3-8B-Q4_K_M", "qwen3").as_deref(), Some("qwen"));
+        assert_eq!(family("DeepSeek-R1-Distill-Llama-8B", "llama").as_deref(), Some("deepseek"));
+        // a fine-tune that does not say what it was made from
+        assert_eq!(family("Tiger-12B-v3", "gemma3").as_deref(), Some("gemma"));
+        // many makers use llama's architecture
+        assert_eq!(family("SmolLM2-135M-Instruct", "llama"), None);
+        let link = Link { family: Some("llama"), ..LINK };
+        let v2 = merge(json!({}), &link, Format::V2).unwrap();
+        assert_eq!(v2["providers"]["ember"]["models"]["muse-q3"]["family"], "llama");
+        let v1 = merge(json!({}), &link, Format::V1).unwrap();
+        assert_eq!(v1["provider"]["ember"]["models"]["muse-q3"]["family"], "llama");
+        let none = merge(json!({}), &LINK, Format::V1).unwrap();
+        assert!(none["provider"]["ember"]["models"]["muse-q3"].get("family").is_none());
+    }
 
     #[test]
     fn a_config_that_cannot_be_read_and_the_first_backup_are_left_alone() {

@@ -257,7 +257,7 @@ pub enum Msg {
     Snapshot(Box<Snapshot>),
     /// The answer to `Watch`; a `Reading` when the engine is gone.
     StillRunning,
-    Reading(Reading),
+    Reading(Box<Reading>),
     Event(Event),
     Started(Box<Started>),
     StartFailed {
@@ -317,6 +317,8 @@ pub struct AppState {
     offered: Option<String>,
     pub listing: Listing,
     pub transfer: Option<Transfer>,
+    /// The versions of each repository asked about so far; empty while the answer is on its way.
+    known: Vec<(String, Vec<Version>)>,
     /// The link in the paste box came from the clipboard by itself.
     pub copied: bool,
     pub over: Over,
@@ -367,6 +369,7 @@ impl AppState {
             offered: None,
             listing: Listing::Empty,
             transfer: None,
+            known: Vec::new(),
             copied: false,
             over: Over::Nothing,
             models: Vec::new(),
@@ -415,6 +418,44 @@ impl AppState {
 
     pub fn toggle_options(&mut self) {
         self.point_at(Over::Options, self.over != Over::Options);
+        if self.over == Over::Options {
+            self.look_for_companions();
+        }
+    }
+
+    /// Asks once what else there is to download for the model in the picker.
+    fn look_for_companions(&mut self) {
+        let Some(m) = self.picked().filter(|m| m.found_images.is_none() || m.found_drafter.is_none()) else { return };
+        let Some(repo) = m.repo.clone().filter(|repo| !self.known.iter().any(|(known, _)| known == repo)) else {
+            return;
+        };
+        self.known.push((repo.clone(), Vec::new()));
+        self.send(Job::List { repo });
+    }
+
+    /// The version a downloaded model is, with only the companions that are not on the disk yet.
+    pub fn not_downloaded(&self, m: &ModelInfo) -> Option<Version> {
+        let file = m.file.rsplit(['/', '\\']).next()?;
+        let (_, versions) = self.known.iter().find(|(repo, _)| Some(repo) == m.repo.as_ref())?;
+        let is_it = |v: &&Version| v.files.iter().any(|f| f.path.rsplit('/').next() == Some(file));
+        let mut version = versions.iter().find(is_it).filter(|_| !m.missing)?.clone();
+        version.images = version.images.filter(|_| m.found_images.is_none());
+        version.drafter = version.drafter.filter(|_| m.found_drafter.is_none());
+        Some(version)
+    }
+
+    /// Downloads the image projector or the drafter that was left out, and switches it on.
+    pub fn fetch_companion(&mut self, model: &str, drafter: bool) {
+        let Some(m) = self.models.iter().find(|m| m.name == model) else { return };
+        let Some((repo, mut version)) = m.repo.clone().zip(self.not_downloaded(m)) else { return };
+        if drafter {
+            version.images = None;
+        } else {
+            version.drafter = None;
+        }
+        self.over = Over::Nothing;
+        let there = version.size();
+        self.request_download(Pending { repo, version }, there);
     }
 
     pub fn look_for_update(&self) {
@@ -492,6 +533,7 @@ impl AppState {
             auto_ctx: None,
             max_ctx: None,
             missing: false,
+            repo: None,
             downloaded: false,
         })
     }
@@ -519,7 +561,7 @@ impl AppState {
         match msg {
             Msg::Snapshot(snap) => self.snapshot(*snap),
             Msg::Reading(reading) => {
-                self.read(reading, now);
+                self.read(*reading, now);
                 if self.selected.is_none() {
                     self.settle_selection();
                 }
@@ -734,6 +776,11 @@ impl AppState {
     }
 
     fn listed(&mut self, repo: &str, found: Result<Vec<Version>, String>) {
+        // without an answer it is asked again the next time
+        self.known.retain(|(known, _)| known != repo);
+        if let Ok(versions) = &found {
+            self.known.push((repo.to_string(), versions.clone()));
+        }
         // an answer about a model that is no longer the one asked for
         let Listing::Loading { repo: asked, file } = &self.listing else { return };
         if asked != repo {
@@ -876,23 +923,28 @@ impl AppState {
 
     /// Download on the chosen version. One download at a time.
     pub fn press_download(&mut self) {
-        if self.is_downloading() || self.held_by_update() {
-            return;
-        }
         if let Listing::Ready(offer) = &self.listing
             && let Some(what) = offer.wanted()
         {
-            // it would leave the partial files of the stopped one behind, with no button for them
-            match self.transfer.as_ref().map(|t| (t.what == what, t.done, &t.phase)) {
-                Some((false, _, Phase::Stopped { .. })) => {
-                    self.notice = Some("Another download was stopped halfway. Resume or discard it first.".into());
-                }
-                Some((true, done, _)) => self.begin_download(what, done),
-                _ => self.begin_download(what, 0),
-            }
-            // it goes on under Start, where the model will be
-            self.show_page(Page::Home);
+            self.request_download(what, 0);
         }
+    }
+
+    /// Starts a download of which `there` bytes are on the disk already.
+    fn request_download(&mut self, what: Pending, there: u64) {
+        if self.is_downloading() || self.held_by_update() {
+            return;
+        }
+        // it would leave the partial files of the stopped one behind, with no button for them
+        match self.transfer.as_ref().map(|t| (t.what == what, t.done, &t.phase)) {
+            Some((false, _, Phase::Stopped { .. })) => {
+                self.notice = Some("Another download was stopped halfway. Resume or discard it first.".into());
+            }
+            Some((true, done, _)) => self.begin_download(what, done),
+            _ => self.begin_download(what, there),
+        }
+        // it goes on under Start, where the model will be
+        self.show_page(Page::Home);
     }
 
     pub fn cancel_download(&mut self) {
@@ -1054,6 +1106,15 @@ impl AppState {
     /// Stop is one click, also while the model is still loading.
     pub fn press_stop(&mut self) {
         self.begin_stop(Then::Nothing);
+    }
+
+    /// Stops the running model and starts it again with the options it has now.
+    pub fn press_restart(&mut self) {
+        if let Run::Running { model, .. } = &self.run {
+            let again = Then::Start(model.clone());
+            self.over = Over::Nothing;
+            self.begin_stop(again);
+        }
     }
 
     /// "Stop X and start Y" was accepted.

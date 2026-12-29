@@ -6,7 +6,7 @@ use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
 use crate::paths::{self, Config, ModelEntry, State};
 use crate::server::{self, Settings, Spec, Vision};
-use crate::{engine, gguf, memory, models, tune};
+use crate::{engine, gguf, memory, models, opencode, tune};
 use anyhow::{Result, bail};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -218,11 +218,10 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
             ctx: settings.ctx,
             label: settings.label(),
             vision: settings.vision != Vision::Off,
+            family: opencode::family(&m.name, meta.arch()),
             started_unix: now_unix(),
             log: log.clone(),
-            own_mib: None,
-            report: None,
-            host_mib: 0,
+            ..State::default()
         };
         // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
         state.save()?;

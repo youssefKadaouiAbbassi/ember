@@ -112,18 +112,38 @@ fn context(m: &ModelInfo, k: &Kit) -> El {
     col().w_full().px(12.0).py(8.0).gap(8.0).child(words).child(pick)
 }
 
-/// Image projector, drafter, context and Remove. What an engine loads is settled when it starts.
+/// A companion that was not downloaded with its model.
+fn fetch(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> El {
+    let name = m.name.clone();
+    button("Download", ButtonVariant::Neutral)
+        .disabled(s.is_downloading())
+        .on_press(move |s: &mut AppState| s.fetch_companion(&name, drafter))
+        .build(k)
+        .key(if drafter { "fetch:drafter" } else { "fetch:images" })
+}
+
+/// Image projector, drafter, context and Remove. What an engine loads is settled when it starts, so
+/// for a running model they count from its next start.
 fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
-    let busy = matches!(s.slot(&m.name), Some(Run::Starting { .. } | Run::Running { .. } | Run::Stopping { .. }));
+    let busy = matches!(s.slot(&m.name), Some(Run::Starting { .. } | Run::Stopping { .. }));
     let (images, drafter) = (m.images.is_some(), m.drafter.is_some());
     let switch = |on: bool, key: &str, label: &str| Switch::new(on).key(key).label(label).hide_label().disabled(busy);
+    let more = s.not_downloaded(m);
     let mut lines = Vec::new();
+    if matches!(s.slot(&m.name), Some(Run::Running { .. })) {
+        let restart =
+            button("Restart now", ButtonVariant::Neutral).on_press(AppState::press_restart).build(k).key("restart");
+        lines.push(setting("Changes count from the next start", None, restart, k));
+    }
     if m.found_images.is_some() {
         let name = m.name.clone();
         let control = switch(images, "images", "Image projector")
             .on_toggle(move |s: &mut AppState| s.set_companions(&name, !images, drafter))
             .build(k);
-        lines.push(setting("Image projector", Some("Lets the model read images"), control, k));
+        lines.push(setting("Image projector", Some("Lets the model read images, uses normal RAM"), control, k));
+    } else if let Some(file) = more.as_ref().and_then(|v| v.images.as_ref()) {
+        let about = format!("Lets the model read images, {} to download", size(file.size));
+        lines.push(setting("Image projector", Some(&about), fetch(s, m, false, k), k));
     }
     if m.found_drafter.is_some() {
         let name = m.name.clone();
@@ -132,6 +152,9 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
             .build(k);
         let more = gb((m.drafter_bytes >> 20) + hf::WORK_MIB);
         lines.push(setting("Drafter", Some(&format!("Makes answers faster, uses about {more} GB more")), control, k));
+    } else if let Some(file) = more.as_ref().and_then(|v| v.drafter.as_ref()) {
+        let about = format!("Makes answers faster, {} to download", size(file.size));
+        lines.push(setting("Drafter", Some(&about), fetch(s, m, true, k), k));
     }
     lines.push(context(m, k));
     let name = m.name.clone();

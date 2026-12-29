@@ -64,9 +64,9 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
         Page::Add => {
             let back = button("Back", ButtonVariant::Neutral)
                 .icon(&glyphs::CHEVRON_LEFT)
-                .on_press(|s: &mut AppState| s.show_page(Page::Home))
+                .on_press(back)
                 .build(k)
-                .key("page:home");
+                .key("page:back");
             (back, None)
         }
     };
@@ -131,6 +131,20 @@ fn toasts(s: &AppState, height: f32, k: &Kit) -> Option<El> {
     };
     let region = ToastRegion::new().pin(None, None, Some(24.0), Some(bottom));
     (!toasts.is_empty()).then(|| toasts.into_iter().fold(region, ToastRegion::toast).build(k))
+}
+
+/// One step back: from a model's versions to the paste box, from there to the first page.
+fn back(s: &mut AppState, tx: &mut Tx) {
+    if matches!(s.listing, Listing::Ready(_)) {
+        change_model(s, tx);
+    } else {
+        s.show_page(Page::Home);
+    }
+}
+
+fn change_model(s: &mut AppState, tx: &mut Tx) {
+    s.change_model();
+    tx.focus_when_shown("link", false);
 }
 
 /// Opens the Add page. A model link on the clipboard is looked up at once; without one the page

@@ -599,7 +599,17 @@ impl Pending {
         let first = got.first().context("nothing was downloaded")?;
         let beside = |f: &Option<RepoFile>| f.as_ref().map(|f| dest_of(f, &dir));
         let (images, drafter) = (beside(&self.version.images), beside(&self.version.drafter));
-        let entry = models::add(&mut Config::load()?, first, None, images, drafter, Some(self.repo.clone()))?;
+        // what was left out stays as it was, also when its file is in the folder
+        let before = Config::load()?.models.into_iter().find(|m| m.path == *first).unwrap_or_default();
+        let (images, drafter) = (images.or(before.mmproj), drafter.or(before.draft));
+        let mut entry =
+            models::add(&mut Config::load()?, first, None, images.clone(), drafter.clone(), Some(self.repo.clone()))?;
+        (entry.mmproj, entry.draft) = (images, drafter);
+        Config::update(|c| {
+            if let Some(m) = c.models.iter_mut().find(|m| m.path == entry.path) {
+                m.clone_from(&entry);
+            }
+        })?;
         std::fs::remove_file(Pending::record()).ok();
         Ok(entry)
     }

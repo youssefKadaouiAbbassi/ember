@@ -41,6 +41,8 @@ pub struct ModelInfo {
     pub max_ctx: Option<u32>,
     /// The file was moved or deleted.
     pub missing: bool,
+    /// The Hugging Face repository it was downloaded from.
+    pub repo: Option<String>,
     /// ember downloaded it into its own folder, so it may delete it again.
     pub downloaded: bool,
 }
@@ -127,6 +129,7 @@ fn info(cfg: &Config, model: &ModelEntry) -> ModelInfo {
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
         drafter_bytes: found_drafter.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         missing: !model.path.is_file(),
+        repo: model.repo.clone().filter(|_| is_ours(model)),
         downloaded: is_ours(model),
     }
 }

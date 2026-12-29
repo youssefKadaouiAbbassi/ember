@@ -507,6 +507,7 @@ mod tests {
             ctx: 1,
             label: String::new(),
             vision: false,
+            family: None,
             started_unix: 0,
             log: "log".into(),
             own_mib: None,

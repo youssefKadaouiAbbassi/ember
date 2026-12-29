@@ -58,6 +58,7 @@ fn info(name: &str) -> ModelInfo {
         auto_ctx: Some(65536),
         max_ctx: Some(131_072),
         missing: false,
+        repo: None,
         downloaded: false,
     }
 }
@@ -77,6 +78,7 @@ fn engine(model: &str) -> State {
         ctx: 65536,
         label: "ctx 65536 kv f16 +draft".into(),
         vision: false,
+        family: None,
         started_unix: 0,
         log: "/logs/server.log".into(),
         own_mib: Some(14089),
@@ -282,7 +284,7 @@ fn an_engine_found_running_at_startup_is_shown_running_and_can_be_stopped() {
 fn an_engine_that_disappears_becomes_failed_with_the_log() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
-    s.apply(Msg::Reading(reading(None, None, None)), now);
+    s.apply(Msg::Reading(Box::new(reading(None, None, None))), now);
     assert!(matches!(&s.run, Run::Failed { model, had_draft: true, .. } if model == "A"));
     assert!(matches!(jobs.take()[..], [Job::Log]));
     s.apply(Msg::Log("out of memory".into()), now);
@@ -326,8 +328,8 @@ fn readings_give_context_use_and_speed() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
     let live = |decoded| Some(Live { ctx: 65536, used: 3000 + decoded, decoded, busy: true });
-    s.apply(Msg::Reading(reading(Some("A"), live(0), None)), now);
-    s.apply(Msg::Reading(reading(Some("A"), live(80), None)), now + Duration::from_secs(2));
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), live(0), None))), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), live(80), None))), now + Duration::from_secs(2));
     let Run::Running { live: Some(l), tps, .. } = &s.run else { panic!("{:?}", s.run) };
     assert_eq!((l.used, *tps), (3080, Some(40.0)));
 }
@@ -339,7 +341,7 @@ fn an_answer_that_fell_between_two_readings_still_shows_its_speed() {
     let idle = Live { ctx: 65536, used: 197, decoded: 0, busy: false };
     let mut late = reading(Some("A"), Some(idle), None);
     late.answered_tps = Some(39.5);
-    s.apply(Msg::Reading(late), now);
+    s.apply(Msg::Reading(Box::new(late)), now);
     assert!(matches!(s.run, Run::Running { tps: Some(t), .. } if (t - 39.5).abs() < 0.01), "{:?}", s.run);
 }
 
@@ -347,16 +349,16 @@ fn an_answer_that_fell_between_two_readings_still_shows_its_speed() {
 fn overflow_is_flagged_from_a_reading() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
-    s.apply(Msg::Reading(reading(Some("A"), None, Some(900))), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), None, Some(900)))), now);
     assert!(matches!(s.run, Run::Running { overflow: Some(1..), .. }));
-    s.apply(Msg::Reading(reading(Some("A"), None, Some(100))), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), None, Some(100)))), now);
     assert!(matches!(s.run, Run::Running { overflow: Some(0), .. }));
 }
 
 #[test]
 fn an_engine_started_elsewhere_shows_up_on_the_next_reading() {
     let (mut s, _, now) = app();
-    s.apply(Msg::Reading(reading(Some("B"), None, None)), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("B"), None, None))), now);
     assert!(matches!(&s.run, Run::Running { model, .. } if model == "B"));
 }
 
@@ -367,14 +369,14 @@ fn a_model_swapped_from_the_command_line_shows_as_the_new_one() {
     if let Some(engine) = &mut loading.running {
         (engine.own_mib, engine.report) = (None, None);
     }
-    s.apply(Msg::Reading(loading), now);
-    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    s.apply(Msg::Reading(Box::new(loading)), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), None, None))), now);
     assert!(matches!(&s.run, Run::Running { state, .. } if state.own_mib == Some(14089)), "it has loaded since");
     let mut other = reading(Some("B"), None, None);
     if let Some(engine) = &mut other.running {
         engine.pid = 43;
     }
-    s.apply(Msg::Reading(other), now);
+    s.apply(Msg::Reading(Box::new(other)), now);
     assert_eq!(s.active_model(), Some("B"));
 }
 
@@ -385,10 +387,10 @@ fn a_reading_from_before_the_stop_does_not_bring_the_model_back() {
     s.tick();
     s.press_stop();
     s.apply(Msg::Stopped(stopped()), now);
-    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), None, None))), now);
     assert!(matches!(s.run, Run::Idle));
     s.tick();
-    s.apply(Msg::Reading(reading(Some("A"), None, None)), now);
+    s.apply(Msg::Reading(Box::new(reading(Some("A"), None, None))), now);
     assert_eq!(s.active_model(), Some("A"), "the next one counts again");
 }
 
@@ -398,7 +400,7 @@ fn readings_are_not_asked_for_faster_than_they_come_back() {
     s.tick();
     s.tick();
     assert!(matches!(jobs.take()[..], [Job::Tick]));
-    s.apply(Msg::Reading(reading(None, None, None)), now);
+    s.apply(Msg::Reading(Box::new(reading(None, None, None))), now);
     s.tick();
     assert!(matches!(jobs.take()[..], [Job::Tick]));
 }
@@ -1044,7 +1046,7 @@ fn the_model_picked_from_the_list_is_the_one_that_starts() {
 }
 
 #[test]
-fn the_switches_change_the_companions_only_while_the_model_is_stopped() {
+fn the_switches_change_the_companions_but_not_during_a_start() {
     let (s, jobs, _) = app();
     let mut rt = window(s);
     assert!(rt.find("drafter").is_none(), "the options are behind their button");
@@ -1052,12 +1054,52 @@ fn the_switches_change_the_companions_only_while_the_model_is_stopped() {
     rt.frame(1.0 / 60.0);
     rt.click("drafter");
     assert!(matches!(&jobs.take()[..], [Job::SetCompanions { model, images: false, drafter: false }] if model == "A"));
-    let (mut s, jobs) = scene("running");
+    let (mut s, jobs) = scene("loading");
     s.toggle_options();
     let mut rt = window(s);
     assert!(is_disabled(&rt, "drafter"));
     rt.click("drafter");
     assert!(jobs.is_empty());
+}
+
+#[test]
+fn a_running_model_takes_new_options_and_restarts_with_them() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.toggle_options();
+    let mut rt = window(s);
+    rt.click("drafter");
+    assert!(matches!(&jobs.take()[..], [Job::SetCompanions { drafter: false, .. }]));
+    rt.click("restart");
+    assert!(matches!(&jobs.take()[..], [Job::Stop]) && rt.state.over == Over::Nothing);
+    rt.state.apply(Msg::Stopped(stopped()), now);
+    assert_eq!(jobs.starts(), ["A"]);
+}
+
+#[test]
+fn a_drafter_that_was_left_out_can_be_downloaded_later() {
+    let (mut s, jobs, now) = app();
+    let m = &mut s.models[0];
+    (m.file, m.repo) = ("C:\\ember\\Muse-Q4_K_M.gguf".into(), Some(REPO.into()));
+    (m.drafter, m.found_drafter, m.found_images) = (None, None, Some("mmproj-Muse.gguf".into()));
+    s.toggle_options();
+    assert!(matches!(&jobs.take()[..], [Job::List { repo }] if repo == REPO));
+    s.apply(Msg::Listed { repo: REPO.into(), found: Err("offline".into()) }, now);
+    assert!(s.not_downloaded(&s.models[0]).is_none() && s.notice.is_none());
+    s.toggle_options();
+    s.toggle_options();
+    assert_eq!(jobs.take().len(), 1, "asked again");
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    assert_eq!(s.listing, Listing::Empty, "the Add page is not touched");
+    let mut rt = window(s);
+    assert!(rt.find("fetch:images").is_none() && rt.find("drafter").is_none());
+    rt.click("fetch:drafter");
+    let jobs = jobs.take();
+    let [Job::Download { what, .. }] = &jobs[..] else { panic!("{jobs:?}") };
+    assert_eq!((what.version.label.as_str(), &what.version.images), ("Q4_K_M", &None));
+    assert_eq!(what.version.drafter, offered()[1].drafter);
+    let transfer = rt.state.transfer.as_ref().unwrap();
+    assert_eq!(transfer.done, what.version.size(), "the model itself is there already");
 }
 
 #[test]
@@ -1313,7 +1355,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 26);
+    assert_eq!(scenes::ALL.len(), 28);
 }
 
 #[test]
@@ -1419,6 +1461,20 @@ fn a_model_link_on_the_clipboard_is_looked_up_at_once_and_nothing_else_is() {
     assert_eq!(chosen(&s), "Q4_K_M");
     s.change_model();
     assert!(s.listing == Listing::Empty && !s.copied);
+}
+
+#[test]
+fn back_goes_one_step_from_the_versions_to_the_paste_box_and_then_to_the_first_page() {
+    let (mut s, _, now) = app();
+    s.open_add();
+    s.clipboard_read("https://huggingface.co/owner/Muse-GGUF");
+    s.apply(Msg::Listed { repo: REPO.into(), found: Ok(offered()) }, now);
+    let mut rt = window(s);
+    rt.click("page:back");
+    assert!(rt.state.page == Page::Add && rt.state.listing == Listing::Empty);
+    rt.frame(1.0);
+    rt.click("page:back");
+    assert_eq!(rt.state.page, Page::Home);
 }
 
 #[test]

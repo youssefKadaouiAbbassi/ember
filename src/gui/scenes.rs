@@ -1,7 +1,7 @@
 //! Fixed states of the window: what the screenshots show and what the view tests draw.
 
 use super::core::ModelInfo;
-use super::state::{AppState, Dialog, Listing, Offer, Over, Page, Phase, Run, Transfer};
+use super::state::{AppState, Dialog, Listing, Msg, Offer, Over, Page, Phase, Run, Transfer};
 use crate::events::{Cancel, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Pending, RepoFile};
@@ -22,6 +22,8 @@ pub const ALL: &[Scene] = &[
     ("running", running),
     ("picker", picker),
     ("options", options),
+    ("options-running", options_running),
+    ("options-add", options_add),
     ("other-running", other_running),
     ("failed", failed),
     ("overflow", overflow),
@@ -74,6 +76,7 @@ fn models() -> Vec<ModelInfo> {
             auto_ctx: Some(65536),
             max_ctx: Some(1 << 20),
             missing: false,
+            repo: None,
             downloaded: true,
         },
         ModelInfo {
@@ -91,6 +94,7 @@ fn models() -> Vec<ModelInfo> {
             auto_ctx: None,
             max_ctx: Some(131_072),
             missing: false,
+            repo: None,
             downloaded: true,
         },
     ]
@@ -149,6 +153,7 @@ fn engine() -> State {
         ctx: 65536,
         label: "ctx 65536 kv f16 +draft".into(),
         vision: true,
+        family: None,
         started_unix: STARTED_UNIX,
         log: "server.log".into(),
         own_mib: Some(ENGINE_MIB),
@@ -182,6 +187,21 @@ fn options(s: &mut AppState) {
     // as on a PC where nothing was measured from a terminal
     (s.models[0].auto_ctx, s.models[0].measured_mib, s.models[0].measured_tps) = (None, None, None);
     s.over = Over::Options;
+}
+
+fn options_running(s: &mut AppState) {
+    running(s);
+    s.over = Over::Options;
+}
+
+/// The model was downloaded without its companions.
+fn options_add(s: &mut AppState) {
+    options(s);
+    let m = &mut s.models[0];
+    m.repo = Some(MUSE_REPO.into());
+    (m.images, m.found_images, m.drafter, m.found_drafter) = (None, None, None, None);
+    let versions = hf::versions(&repo_files());
+    s.apply(Msg::Listed { repo: MUSE_REPO.into(), found: Ok(versions) }, std::time::Instant::now());
 }
 
 fn other_running(s: &mut AppState) {

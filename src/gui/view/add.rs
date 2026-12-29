@@ -2,7 +2,7 @@
 //! versions, with what each is expected to leave free, and the one chosen beside them.
 
 use super::group::{button, figures, heading, muted, panel, quiet, rows, segments, size};
-use super::{choose_file, memory};
+use super::{change_model, choose_file, memory};
 use crate::gui::state::{AppState, Listing, Offer, gb};
 use crate::hf::{Fit, Version};
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
@@ -130,10 +130,7 @@ fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
         .role("button")
         .label("Change the model")
         .focusable(true)
-        .on_press(|s: &mut AppState, tx: &mut Tx| {
-            s.change_model();
-            tx.focus_when_shown("link", false);
-        })
+        .on_press(change_model)
         .child(change);
     let source = row().px(12.0).mt(4.0).gap(4.0).child(quiet(from, k).truncate().shrink()).child(change);
     let choice = offer.version().map(|version| {
