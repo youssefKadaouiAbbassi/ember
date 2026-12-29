@@ -81,6 +81,12 @@ is deleted. The winner is `ModelEntry::best_draft`. A tune file now belongs to o
 Muse IQ3_S here: 56 tok/s instead of 47 and 0.7 GB less, with an 846 MB drafter, found in under 5 minutes. To watch:
 llama.cpp PR 36131 (several guesses checked at once). The q8_0 context format stays off: the owner said no need.
 
+Research of 2026-12-29 (4060 Ti, b13792, the 846 MB drafter; logs in `~/.cache/ember-smoke/moved/ram-probe`): ISTA's GSQ-RCO
+IQ3_XXS of the base model takes about 1.5 GB less and reaches 128K, at 45 instead of 50 tok/s. Normal RAM only helps for the
+embedding, the projector, saved prompts and the experts of MoE models. To check on Windows: llama.cpp issue 35752 (`--fit`
+counts memory of other programs as free). llama.cpp issue 36051 (Muse with a drafter crashes on 74K to 190K prompts) did not
+happen here with one prompt of 76K and one of 90K.
+
 Open for the owner: signing for Windows, and an Apple developer account ($99 a year) for the Mac warning. SignPath Foundation is free for open source, but the owner must apply.
 
 Checked on alpha.1: fmt, clippy on Linux and the Windows target, 173 tests, cargo deny, both release
