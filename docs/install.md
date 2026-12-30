@@ -68,5 +68,5 @@ The environment variable `EMBER_HOME` puts it somewhere else.
 | `vram_cap_mib` | `null` | The most GPU memory a model may take ("GPU memory limit" on the settings page); `null` is all that is free |
 | `defaults` | Auto, on, on, Auto | Context, images, drafter and engine for every model without a choice of its own |
 | `min_ctx` | 16384 | Smallest context ember will pick |
-| `gpu_index` | 0 | Which NVIDIA card to use, as numbered by `nvidia-smi`; with 0, llama.cpp may spread a model over all of them |
+| `gpu_index` | 0 | Which NVIDIA card to use, as numbered by `nvidia-smi`; with 0, llama.cpp may spread a model over all of them, while ember measures only the first, so "it fits" can be wrong with two cards |
 | `models[].extra_args` | `[]` | Extra `llama-server` arguments always used for that model; it then runs on llama.cpp |
