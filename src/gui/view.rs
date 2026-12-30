@@ -19,7 +19,7 @@ use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update};
 use crate::hf;
 use crate::update::Release;
 use group::button;
-use rune::{ChromeInsets, Cx, El, FileDialogOptions, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{ChromeInsets, Cx, El, FileDialogOptions, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeMetrics, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Toast, ToastRegion,
     glyphs,
@@ -64,14 +64,16 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     let (left, right) = match s.page {
         Page::Home => {
             let engine = s.engine.as_ref().map_or_else(|| "Engine not fetched yet".into(), |e| format!("Engine {e}"));
-            let gear = IconButton::new(&icons::SETTINGS_GEAR)
+            let gear = IconButton::new(&GEAR)
                 .label("Settings")
                 .help("Settings")
-                .variant(IconButtonVariant::GhostMuted)
+                .variant(IconButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .side(28.0)
                 .on_press(|s: &mut AppState| s.show_page(Page::Settings))
                 .build(k)
+                // as the button beside it
+                .radius(8.0)
                 .key("page:settings");
             let add = button("Add a model", ButtonVariant::Neutral).on_press(open_add).build(k).key("page:add");
             let left = row().gap(8.0).center_y().child(pill(engine, k).key("engine")).children(update(s, k));
@@ -100,6 +102,13 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
         .child(name.key("name"))
         .child(half().justify_end().children(right).child(el().w(window.trailing)))
 }
+
+/// A gear with teeth, in the line of Rune's own icons: Rune has only a hexagon for settings.
+static GEAR: Icon = Icon {
+    name: "gear",
+    view: 16.0,
+    body: r#"<path d="M6.89 3.02L7.19 1.15L8.81 1.15L9.11 3.02L10.73 3.69L12.27 2.58L13.42 3.73L12.31 5.27L12.98 6.89L14.85 7.19L14.85 8.81L12.98 9.11L12.31 10.73L13.42 12.27L12.27 13.42L10.73 12.31L9.11 12.98L8.81 14.85L7.19 14.85L6.89 12.98L5.27 12.31L3.73 13.42L2.58 12.27L3.69 10.73L3.02 9.11L1.15 8.81L1.15 7.19L3.02 6.89L3.69 5.27L2.58 3.73L3.73 2.58L5.27 3.69Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><circle cx="8" cy="8" r="2.1" stroke="currentColor"/>"#,
+};
 
 /// A newer ember: a button, then how far its download is.
 fn update(s: &AppState, k: &Kit) -> Option<El> {
