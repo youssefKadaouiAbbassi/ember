@@ -2462,7 +2462,10 @@ fn a_comparison_can_be_skipped_and_the_start_goes_on() {
     let Some(Job::Start { cancel, .. }) = jobs.take().pop() else { panic!("no start") };
     s.skip_comparison();
     assert!(!cancel.is_cancelled(), "nothing is compared yet");
+    s.apply(Msg::Event(Event::Step(Step::ComparingEngines { at: 2, of: 2 })), now);
+    assert_eq!(s.shown_engine().map(|(kind, _)| kind), Some(Kind::Llama), "the one being timed");
     s.apply(Msg::Event(Event::Step(Step::ComparingEngines { at: 1, of: 2 })), now);
+    assert_eq!(s.shown_engine().map(|(kind, _)| kind), Some(Kind::Flyx));
     let mut rt = window(s);
     assert_shows(&rt, "In use");
     rt.click("skip-comparison");

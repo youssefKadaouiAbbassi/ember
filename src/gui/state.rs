@@ -482,7 +482,7 @@ pub fn engine_version(kind: Kind, name: &str) -> &str {
 
 /// The engine and its version, for a person.
 pub fn engine_words((kind, name): (Kind, &str)) -> String {
-    format!("{} {}", kind.name(), engine_version(kind, name))
+    format!("{} {}", kind.name(), engine_version(kind, name)).trim_end().to_string()
 }
 
 impl AppState {
@@ -620,13 +620,18 @@ impl AppState {
         if let Run::Running { state, .. } = &self.run {
             return Some((state.kind, &state.engine));
         }
+        let known = |kind| self.engine(kind).name.as_deref().map(|name| (kind, name));
+        if let Run::Starting { step: Step::ComparingEngines { at, .. }, .. } = &self.run {
+            let kind = if *at == 1 { Kind::Flyx } else { Kind::Llama };
+            // one fetched just now has no version here yet
+            return known(kind).or(Some((kind, "")));
+        }
         let on_flyx = self.has_flyx()
             && self.picked().is_some_and(|m| match m.engine {
                 Choice::Flyx => true,
                 Choice::Llama => false,
                 Choice::Auto => m.race.as_ref().is_some_and(|(winner, _)| *winner == Kind::Flyx),
             });
-        let known = |kind| self.engine(kind).name.as_deref().map(|name| (kind, name));
         known(Kind::Flyx).filter(|_| on_flyx).or_else(|| known(Kind::Llama))
     }
 

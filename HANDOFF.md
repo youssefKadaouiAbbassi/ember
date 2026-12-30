@@ -153,10 +153,10 @@ The gear is `GEAR` in `src/gui/view.rs`: Rune has no gear with teeth.
 alpha.18 (branch `flyx`): FLYX (`enwove/flyx`) beside llama.cpp, plan `docs/superpowers/plans/2026-12-29-flyx-engine.md`. `paths::Kind` says
 which engine something is; `Config.engine` is the active llama.cpp and `Config.flyx` the active FLYX. `run::Launch` holds one
 start; `with_the_best_engine` (`src/race.rs`) chooses. A `Race` is kept in the model's entry and counts until a version, the drafter or
-the context changes. FLYX has to be 25% faster, use a tool, and leave 3 GB of RAM (the plan said 4; it keeps 4 free by itself with
+the context changes. FLYX has to be 25% faster, use a tool, have three quarters of llama.cpp's context, and leave 3 GB of RAM (the plan said 4; it keeps 4 free by itself with
 `--ram-reserve`, and 3 is where that has clearly failed). `src/flyx.rs` has its arguments and reads `/v1/telemetry`. Its own files go to
 `flyx/` in ember's folder. Measured in the window on the 4060 Ti: Qwen4 UD-IQ3_XXS 108 against 41 tok/s. FLYX 0.4.3 cannot open
-Muse ("unsupported tokenizer pipeline"); its next release should, and then "Compare again" or the new version measures it.
+Muse ("unsupported tokenizer pipeline"); its next release should: "Update FLYX" fetches it and the next start compares again.
 To try FLYX here, run ember in bwrap with the home folder hidden: it is somebody else's program.
 Leaderboard links are `rankings` and `listings` in `src/gui/view/add.rs`, chosen by the owner; Hugging Face's `hardware=` slug comes
 from `Gpu::on_hugging_face`, and localaimoa.com only knows 8, 12, 16, 24 GB and so on.

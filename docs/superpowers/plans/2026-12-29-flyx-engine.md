@@ -49,3 +49,10 @@ drafter, memory, config and state files, opencode link. Command line, README, ma
 - The page for adding a model links to leaderboards. Normal: "HF Local LLM Leaderboard" and "LocalAI Moa". Uncensored: "UGI
   Leaderboard" and Hugging Face's trending "heretic". Hugging Face links are filtered by the PC's graphics card; the others where the
   site has a filter (LocalAI Moa by memory). The owner chose all four and the filter.
+
+## Built differently
+- Step 6, context: each engine runs with the context it would get in use, because that is what the owner then has. FLYX loses when it
+  has room for less than three quarters of llama.cpp's.
+- Step 6, RAM: 3 GB must stay free, not 4. FLYX is told to keep 4 itself, so 4 as a limit would fail by chance.
+- Step 7: FLYX chosen by hand is tried each time, also after it failed once.
+- "Compare again" compares the installed versions; the update button fetches a newer FLYX.

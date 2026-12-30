@@ -63,9 +63,9 @@ would push experts off the GPU. Not measured on Windows, nor with AMD or Intel g
 
 ## llama.cpp or FLYX
 
-On NVIDIA cards ember starts a model once on each engine, with the same context, and asks both the same three things: some code, a
-talk, and a question about a long text. FLYX is kept when it is at least 25% faster over all three, uses a tool correctly, and leaves
-3 GB of normal RAM free. Otherwise the model stays on llama.cpp, and the model's menu says why.
+On NVIDIA cards ember starts a model once on each engine, the way it would run there, and asks both the same three things: some code, a
+talk, and a question about a long text. FLYX is kept when it is at least 25% faster over all three, uses a tool correctly, leaves
+3 GB of normal RAM free, and has room for at least three quarters of the context llama.cpp has. Otherwise the model stays on llama.cpp, and the model's menu says why.
 
 Qwen4 35B-A3B, file `UD-IQ3_XXS`, on an RTX 4060 Ti 16 GB with Linux, 64K context, llama.cpp b13810 and FLYX 0.4.3:
 

@@ -27,7 +27,7 @@ ember stop
 
 | Command | What it does |
 | --- | --- |
-| `ember start [model]` | Start a model. Options: `--ctx N`, `--kv f16\|q8_0`, `--spec none\|ngram\|draft\|draft-cpu`, `--vision off\|cpu\|gpu`, `--engine auto\|llama\|flyx`, `--port N`, `--force` (start although ember says there is no room), and `-- <llama-server args>` |
+| `ember start [model]` | Start a model. Options: `--ctx N`, `--kv f16\|q8_0`, `--spec none\|ngram\|draft\|draft-cpu\|builtin`, `--vision off\|cpu\|gpu`, `--engine auto\|llama\|flyx`, `--port N`, `--force` (start although ember says there is no room), and `-- <llama-server args>` |
 | `ember stop` | Stop the model and free its memory (also engines ember downloaded that a crash left behind) |
 | `ember status` | Is a model running, GPU memory in use, active engine, where ember keeps its files |
 | `ember tune [model]` | Measure settings on this GPU and keep the best. Options: `--min-ctx`, `--max-ctx`, `--kv a,b`, `--vision`, `--no-draft`, `--quick` |

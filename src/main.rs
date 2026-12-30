@@ -496,8 +496,9 @@ fn status() -> Result<()> {
             out!("GPU: its memory cannot be read (it can once an engine is installed: `ember engine install`)");
         }
     }
-    out!("Engine: {}", cfg.engine.as_deref().unwrap_or("none installed"));
-    out!("Files:  {}", paths::home().display());
+    let engines: Vec<&str> = cfg.engine.iter().chain(&cfg.flyx).map(String::as_str).collect();
+    out!("Engines: {}", if engines.is_empty() { "none installed".into() } else { engines.join(", ") });
+    out!("Files:   {}", paths::home().display());
     Ok(())
 }
 

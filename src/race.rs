@@ -25,6 +25,8 @@ struct Score {
     uses_tools: bool,
     /// Free normal RAM at its lowest; 0 when that is not known.
     ram_left_mib: u64,
+    /// The context it had room for, in tokens.
+    ctx: u32,
 }
 
 /// The engine to use, and why the faster one is not it.
@@ -38,6 +40,10 @@ fn decide(flyx: &Score, llama: Option<&Score>) -> (Kind, Option<String>) {
     }
     if (1..RAM_LEFT_MIB).contains(&flyx.ram_left_mib) {
         return (Kind::Llama, Some("FLYX was faster, but left too little normal RAM".into()));
+    }
+    // each takes the context it has room for, and speed is not worth losing a good part of that
+    if flyx.ctx < llama.ctx / 4 * 3 {
+        return (Kind::Llama, Some(format!("FLYX was faster, but had room for only {}K of context", flyx.ctx / 1024)));
     }
     (Kind::Flyx, None)
 }
@@ -94,7 +100,7 @@ fn body(alias: &str, question: &str, most: u32) -> Value {
     })
 }
 
-fn score(port: u16, alias: &str, tools: bool) -> Result<Score> {
+fn score(port: u16, alias: &str, ctx: u32, tools: bool) -> Result<Score> {
     // the first answer also warms the engine up
     server::chat(port, &body(alias, "Say hello.", 8), 300)?;
     let (mut tokens, mut seconds, mut ram_left_mib) = (0.0, 0.0, u64::MAX);
@@ -109,7 +115,7 @@ fn score(port: u16, alias: &str, tools: bool) -> Result<Score> {
         bail!("the model said nothing");
     }
     let uses_tools = tools && crate::tune::uses_a_tool(port, alias);
-    Ok(Score { tps: tokens / seconds, uses_tools, ram_left_mib })
+    Ok(Score { tps: tokens / seconds, uses_tools, ram_left_mib, ctx })
 }
 
 impl Launch<'_> {
@@ -208,8 +214,8 @@ impl Launch<'_> {
         let started = start();
         self.comparing.set(false);
         let started = started?;
-        let (port, alias) = (self.port, self.alias.as_str());
-        let score = unless_cancelled(self.cancel, move || score(port, alias, tools))?;
+        let (port, alias, ctx) = (self.port, self.alias.as_str(), started.state.ctx);
+        let score = unless_cancelled(self.cancel, move || score(port, alias, ctx, tools))?;
         self.note(&format!("{}: {:.0} tok/s", started.state.engine, score.tps));
         Ok((started, score))
     }
@@ -286,7 +292,7 @@ mod tests {
 
     #[test]
     fn flyx_wins_only_when_it_is_clearly_faster_and_as_good() {
-        let score = |tps, uses_tools, ram_left_mib| Score { tps, uses_tools, ram_left_mib };
+        let score = |tps, uses_tools, ram_left_mib| Score { tps, uses_tools, ram_left_mib, ctx: 65_536 };
         let llama = score(62.0, true, 20_000);
         let winner = |flyx: Score| decide(&flyx, Some(&llama)).0;
         assert_eq!(winner(score(102.0, true, 12_000)), Kind::Flyx);
@@ -295,6 +301,8 @@ mod tests {
         assert_eq!(winner(score(102.0, true, 2_000)), Kind::Llama, "the PC would run out of RAM");
         assert_eq!(winner(score(102.0, true, 0)), Kind::Flyx, "not known");
         assert_eq!(decide(&score(102.0, false, 12_000), Some(&score(62.0, false, 0))).0, Kind::Flyx);
+        assert_eq!(winner(Score { ctx: 32_768, ..score(102.0, true, 12_000) }), Kind::Llama, "half the context");
+        assert_eq!(winner(Score { ctx: 131_072, ..score(102.0, true, 12_000) }), Kind::Flyx);
         assert_eq!(decide(&score(9.0, true, 12_000), None).0, Kind::Flyx, "the only one that runs it");
     }
 
