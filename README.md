@@ -102,6 +102,7 @@ There is also a simple chat page at `http://127.0.0.1:9931` when the model runs 
 ## Documentation
 
 - [Install, update, remove](docs/install.md): first opening, updates, where files are kept, settings
+- [Code signing policy and privacy](docs/code-signing.md): who signs ember, and what it sends to whom
 - [Using ember with opencode](docs/opencode.md)
 - [Command line](docs/cli.md): every command, engines, images
 - [Performance](docs/performance.md): measurements, tuning, avoiding overflow, what has been tested
@@ -130,6 +131,12 @@ cargo deny check
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp) and [FLYX](https://github.com/enwove/flyx) run the models and
 [Rune](https://github.com/anomalyco/rune) draws the window.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). Applied for, not active yet.
+[Who signs, what is signed, and the privacy policy](docs/code-signing.md)
 
 ## Licence
 

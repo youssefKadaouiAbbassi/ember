@@ -11,6 +11,8 @@ ember is not signed with a paid certificate yet, so your system asks whether you
   "Open Anyway".
 - **Linux:** make the AppImage executable (Properties, Permissions, or `chmod +x ember-linux.AppImage`).
 
+How ember will be signed on Windows: [code signing policy](code-signing.md).
+
 Every release lists the SHA-256 of its files on GitHub, if you want to compare.
 
 ## The engines
