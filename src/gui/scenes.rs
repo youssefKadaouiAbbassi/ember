@@ -156,6 +156,8 @@ fn idle(s: &mut AppState) {
 fn notice(s: &mut AppState) {
     idle(s);
     s.notice = Some("Stopped. 13.8 GB of GPU memory is free again.".into());
+    // not old enough for the title bar: only the dot on the gear says it
+    s.llama.update = Update::Ready(Newer { tag: "b13810".into(), due: false });
 }
 
 fn fetching(s: &mut AppState) {
@@ -448,11 +450,12 @@ fn settings(s: &mut AppState) {
     s.show_page(Page::Settings);
 }
 
-/// Every setting changed, and a newer ember found.
+/// Every setting changed, and newer engines found.
 fn settings_limit(s: &mut AppState) {
     settings(s);
     s.prefs.vram_cap_mib = Some(8 << 10);
     s.prefs.safety_mib = 1024;
+    s.prefs.auto_update = true;
     s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true, engine: Choice::Auto };
     s.update = Update::Newest;
     s.flyx.name = Some(FLYX.into());

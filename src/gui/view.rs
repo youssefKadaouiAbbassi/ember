@@ -19,7 +19,7 @@ use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update, engin
 use crate::hf;
 use crate::paths::Kind;
 use crate::update::Release;
-use group::button;
+use group::{button, dot};
 use rune::{ChromeInsets, Cx, El, FileDialogOptions, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeMetrics, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Toast, ToastRegion,
@@ -65,9 +65,10 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     let (left, right) = match s.page {
         Page::Home => {
             let engine = s.shown_engine().map_or_else(|| "Engine not fetched yet".into(), engine_words);
+            let words = if s.has_update() { "Settings: an update is ready" } else { "Settings" };
             let gear = IconButton::new(&GEAR)
-                .label("Settings")
-                .help("Settings")
+                .label(words)
+                .help(words)
                 .variant(IconButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .side(28.0)
@@ -76,6 +77,9 @@ fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
                 // as the button beside it
                 .radius(8.0)
                 .key("page:settings");
+            // for every newer version, also those the title bar does not offer yet
+            let mark = || dot(k.c.bg_accent).key("update-dot").pin(None, Some(-2.0), Some(-2.0), None).inert();
+            let gear = el().child(gear).children(s.has_update().then(mark));
             let add = button("Add a model", ButtonVariant::Neutral).on_press(open_add).build(k).key("page:add");
             let left = row().gap(8.0).center_y().child(pill(engine, k).key("engine")).children(update(s, k));
             (left, Some(row().gap(8.0).center_y().child(gear).child(add)))

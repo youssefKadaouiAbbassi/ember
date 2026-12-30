@@ -1,9 +1,10 @@
-//! The settings page: what counts for all models, the graphics card, and ember itself.
+//! The settings page: ember itself, what counts for all models, and the graphics card.
 
 use super::group::{button, contexts, engines, figures, heading, panel, quiet, rows, segments, setting};
 use super::{update_button, update_engine_button};
+use crate::gui::core::Prefs;
 use crate::gui::state::{AppState, Update, engine_version, gb};
-use crate::paths::{Defaults, Kind};
+use crate::paths::Kind;
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Slider, Switch};
 
@@ -20,15 +21,17 @@ pub fn page(s: &AppState, k: &Kit) -> El {
     let choice = s.has_flyx().then(|| engine_choice(s, k));
     let defaults = [context(s, k), drafter(s, k), images(s, k)].into_iter().chain(choice);
     let flyx = s.has_flyx().then(|| engine(s, Kind::Flyx, k));
-    let ember = [version(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx).chain([folder(s, k)]);
+    let ember =
+        [version(s, k), auto_update(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx).chain([folder(s, k)]);
     let groups = col()
         .w_full()
         .max_w(560.0)
         .gap(24.0)
         .pb(24.0)
+        // first, because the dot on the gear leads to an update
+        .child(group("ember", None, ember, k))
         .child(group("Defaults for all models", Some(about), defaults, k))
-        .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k))
-        .child(group("ember", None, ember, k));
+        .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k));
     col()
         .key("settings")
         .w_full()
@@ -53,12 +56,12 @@ fn context(s: &AppState, k: &Kit) -> El {
 
 fn drafter(s: &AppState, k: &Kit) -> El {
     let about = "Faster answers from models that come with one";
-    switch("default-drafter", "Drafter", about, s.prefs.defaults.drafter, |d, on| d.drafter = on, k)
+    switch("default-drafter", "Drafter", about, s.prefs.defaults.drafter, |p, on| p.defaults.drafter = on, k)
 }
 
 fn images(s: &AppState, k: &Kit) -> El {
     let about = "Models that can read images do. Uses normal RAM";
-    switch("default-images", "Images", about, s.prefs.defaults.images, |d, on| d.images = on, k)
+    switch("default-images", "Images", about, s.prefs.defaults.images, |p, on| p.defaults.images = on, k)
 }
 
 fn engine_choice(s: &AppState, k: &Kit) -> El {
@@ -67,9 +70,9 @@ fn engine_choice(s: &AppState, k: &Kit) -> El {
     setting("Engine", Some("Auto tries both once and keeps the faster"), pick, k)
 }
 
-fn switch(key: &str, name: &str, about: &str, on: bool, set: fn(&mut Defaults, bool), k: &Kit) -> El {
+fn switch(key: &str, name: &str, about: &str, on: bool, set: fn(&mut Prefs, bool), k: &Kit) -> El {
     let switch = Switch::new(on).key(key).label(name).hide_label();
-    let switch = switch.on_toggle(move |s: &mut AppState| s.change_prefs(|p| set(&mut p.defaults, !on), true));
+    let switch = switch.on_toggle(move |s: &mut AppState| s.change_prefs(|p| set(p, !on), true));
     setting(name, Some(about), switch.build(k), k)
 }
 
@@ -112,6 +115,11 @@ fn version(s: &AppState, k: &Kit) -> El {
         update_control(&s.update, |newer| update_button(s, newer), |s: &mut AppState| s.press_look_for_update());
     let now = known(env!("CARGO_PKG_VERSION"), &s.update);
     setting("Version", Some(&now), control.build(k).key("check-update"), k)
+}
+
+fn auto_update(s: &AppState, k: &Kit) -> El {
+    let about = "Installs a newer ember by itself when no model is in use, and opens again";
+    switch("auto-update", "Update automatically", about, s.prefs.auto_update, |p, on| p.auto_update = on, k)
 }
 
 /// The button for a newer version: to look for one, and to take it once there is one.

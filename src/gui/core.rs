@@ -73,6 +73,8 @@ pub struct Prefs {
     pub vram_cap_mib: Option<u64>,
     /// What stays free on the card for other programs.
     pub safety_mib: u64,
+    /// A newer ember is installed without being asked.
+    pub auto_update: bool,
     /// Where downloads go. Only shown.
     pub models_dir: PathBuf,
 }
@@ -108,6 +110,8 @@ pub struct Snapshot {
     pub running: Option<State>,
     pub prefs: Prefs,
     pub ram: Ram,
+    /// The version of ember that was last installed over an older one.
+    pub installed: Option<String>,
     /// A download that was started and never finished, with the bytes that already arrived.
     pub pending: Option<(Pending, u64)>,
 }
@@ -260,9 +264,11 @@ impl Core for RealCore {
                 defaults: cfg.defaults,
                 vram_cap_mib: cfg.vram_cap_mib,
                 safety_mib: cfg.safety_mib,
+                auto_update: cfg.auto_update,
                 models_dir: paths::models_dir(),
             },
             ram: gpu::ram(),
+            installed: cfg.installed,
             pending: Pending::load().map(|p| {
                 let arrived = p.arrived();
                 (p, arrived)
@@ -319,6 +325,7 @@ impl Core for RealCore {
         Config::update(|c| {
             c.defaults = prefs.defaults.clone();
             (c.vram_cap_mib, c.safety_mib) = (prefs.vram_cap_mib, prefs.safety_mib);
+            c.auto_update = prefs.auto_update;
         })?;
         Ok(())
     }
@@ -404,7 +411,14 @@ impl Core for RealCore {
     }
 
     fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {
-        update::apply(to, &Cancel::default(), on)
+        // written first, because the setup closes this ember
+        let before = Config::load()?.installed;
+        Config::update(|c| c.installed = Some(to.version.clone()))?;
+        let done = update::apply(to, &Cancel::default(), on);
+        if done.is_err() {
+            Config::update(|c| c.installed = before)?;
+        }
+        done
     }
 }
 

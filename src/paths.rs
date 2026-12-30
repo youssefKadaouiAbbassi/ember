@@ -227,6 +227,10 @@ pub struct Config {
     /// The most GPU memory (MiB) a model may take. None: all that is free.
     pub vram_cap_mib: Option<u64>,
     pub defaults: Defaults,
+    /// The window installs a newer ember without being asked.
+    pub auto_update: bool,
+    /// The version of ember that was last installed over an older one.
+    pub installed: Option<String>,
     /// False in a config from before models had defaults to follow: see `models::settle_old`.
     #[serde(default)]
     pub settled: bool,
@@ -247,6 +251,8 @@ impl Default for Config {
             safety_mib: 512,
             vram_cap_mib: None,
             defaults: Defaults::default(),
+            auto_update: false,
+            installed: None,
             settled: true,
             min_ctx: 16384,
             gpu_index: 0,

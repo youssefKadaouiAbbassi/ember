@@ -169,6 +169,12 @@ is free (5.3, 8 and 13 GB for the same file here). An image projector in RAM of 
 the running model or the first in the list, not on the CLI's default; a `ember stop` in a terminal shows as "stopped on its own" in an open window.
 FLYX and Muse: see docs/performance.md; the `llama4` tokenizer is fixed on FLYX's main (their #752), not in 0.4.3.
 
+alpha.20 (branch `auto-update`): the switch "Update automatically" (`Config::auto_update`, off by default) lets `AppState::update_unasked` press the
+update after any message, once no model runs, nothing downloads and no page or menu is in use. `Config::installed` holds the version last installed, so
+a setup that does not work is not run for ever. Engines are left out on purpose (870 MB each, and a new comparison). The dot on the gear is
+`has_update`: also for a llama.cpp the title bar does not offer yet, so it is there on most days. Tried with a copy that called itself alpha.18 and
+took the published alpha.19 on Linux; not tried on Windows or a Mac.
+
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.
 `release_gpu_when_closed` stays off (crash in the tray at the pinned Rune). Sizes are GiB written "GB".
 Remove deletes files only when asked, only under ember's `models/`, never a file another model uses.

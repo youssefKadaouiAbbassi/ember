@@ -16,7 +16,8 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **A bar for normal RAM.** A model that is bigger than your graphics card keeps a part of itself in normal RAM. The window now shows that under the GPU memory: what other programs use, what the model takes, and what is free. You see it before you press Start and until the model has stopped. Models that fit on the card show no second bar.
-- **The number is measured.** ember looks at how much RAM really went when the model loaded, and shows that the next time. Before its first start it says "at least".
+- **Update automatically.** A new switch in Settings. With it on, ember installs a newer version of itself when no model is in use, and opens again. It is off until you switch it on. Engines keep their own update buttons.
+- **A dot on the gear** whenever something newer is waiting in Settings: ember, llama.cpp or FLYX. Versions and updates are now at the top of that page.
+- **Fixed:** updating ember could cut off an engine that was still being downloaded. It now waits.
 
 FLYX has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open some files of Muse Glimmer 1.5, among them AtomicChat's; those stay on llama.cpp.

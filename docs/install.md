@@ -30,6 +30,12 @@ When ember opens, and every six hours while it is open, it asks GitHub whether t
 "Update to ..." button if so. It installs only when you press it (or run `ember update`), checks the download first, and
 keeps models and settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
+With "Update automatically" switched on in Settings, ember installs a newer version of itself without the press, once no model
+is in use and nothing is downloading, and opens again. A version that could not be installed is left to the button. Engines are
+always updated by you: a new one is a large download, and the engines are then compared again.
+
+A dot on the gear means that something newer waits in Settings, ember or an engine.
+
 It looks for newer engines too, and Settings has an update button for each. The top of the window offers a newer FLYX at once
 and a newer llama.cpp when yours is a week old, because llama.cpp publishes new builds many times a day.
 

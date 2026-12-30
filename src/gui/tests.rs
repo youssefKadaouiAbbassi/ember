@@ -109,6 +109,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         running: running.map(engine),
         prefs: Prefs { safety_mib: 512, ..Prefs::default() },
         ram: Ram { total_mib: 32 << 10, free_mib: 20 << 10 },
+        installed: None,
         pending: None,
     }
 }
@@ -1022,6 +1023,71 @@ fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
     rt.frame(2.0 / 60.0);
     assert_shows(&rt, "Updating, 43%");
     assert_eq!(rt.state.apply(Msg::UpdateStarted(Ok(())), now), Next::Quit);
+}
+
+/// The owner on 2026-12-30: "there should be an auto update button".
+#[test]
+fn with_automatic_updates_a_newer_ember_installs_itself_when_nobody_is_disturbed() {
+    let found = |version: &str| Msg::Looked(Ok(Some(Release::sample(version))));
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.prefs.auto_update = true;
+    s.apply(found("9.0.0"), now);
+    assert!(jobs.is_empty(), "a model is in use");
+    s.run = Run::Idle;
+    s.show_page(Page::Add);
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(jobs.is_empty(), "a model is being chosen");
+    s.show_page(Page::Home);
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.0"));
+    // one that fails is left to the button, a newer one is not
+    s.apply(Msg::UpdateStarted(Err("the disk is full".into())), now);
+    s.apply(found("9.0.0"), now);
+    assert!(jobs.is_empty() && s.can_update());
+    s.apply(found("9.0.1"), now);
+    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.1"));
+}
+
+#[test]
+fn a_version_that_was_installed_and_is_still_offered_is_not_installed_again_unasked() {
+    let (mut s, jobs, now) = app();
+    let prefs = Prefs { auto_update: true, ..Prefs::default() };
+    s.apply(Msg::Snapshot(Box::new(Snapshot { prefs, installed: Some("9.0.0".into()), ..snapshot(None) })), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    assert!(!jobs.take().iter().any(|job| matches!(job, Job::Update(_))));
+}
+
+/// The owner on 2026-12-30: "a dot on the gear icon when an update regardless".
+#[test]
+fn the_gear_has_a_dot_while_anything_newer_waits() {
+    let (s, _, now) = app();
+    let mut rt = window(s);
+    let mut dot = |msg| {
+        rt.state.apply(msg, now);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.find("update-dot").is_some()
+    };
+    let engine =
+        |kind, newer: Option<&str>| Msg::EngineLooked(kind, Ok(newer.map(|tag| Newer { tag: tag.into(), due: false })));
+    assert!(!dot(Msg::Looked(Ok(None))));
+    for kind in [Kind::Llama, Kind::Flyx] {
+        assert!(dot(engine(kind, Some("b2"))));
+        assert!(!dot(engine(kind, None)));
+    }
+    assert!(dot(Msg::Looked(Ok(Some(Release::sample("9.0.0"))))));
+}
+
+#[test]
+fn an_update_waits_for_an_engine_that_is_being_fetched() {
+    let (mut s, jobs, now) = app();
+    s.apply(Msg::EngineLooked(Kind::Flyx, Ok(Some(Newer { tag: "v2".into(), due: true }))), now);
+    s.update_engine(Kind::Flyx);
+    jobs.take();
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    s.press_update();
+    assert!(jobs.is_empty() && !s.can_update());
 }
 
 #[test]
@@ -2142,9 +2208,10 @@ fn a_model_follows_the_defaults_until_it_has_a_choice_of_its_own() {
     assert!(shown().drafter.is_some() && started().draft.is_some());
 
     let defaults = Defaults { ctx: Some(4096), images: true, drafter: false, engine: Choice::Llama };
-    RealCore.set_prefs(&Prefs { defaults, vram_cap_mib: Some(8192), safety_mib: 1024, ..Prefs::default() }).unwrap();
+    let prefs = Prefs { defaults, vram_cap_mib: Some(8192), safety_mib: 1024, auto_update: true, ..Prefs::default() };
+    RealCore.set_prefs(&prefs).unwrap();
     let prefs = RealCore.snapshot().unwrap().prefs;
-    assert_eq!((prefs.vram_cap_mib, prefs.safety_mib), (Some(8192), 1024));
+    assert_eq!((prefs.vram_cap_mib, prefs.safety_mib, prefs.auto_update), (Some(8192), 1024, true));
     assert_eq!((shown().ctx, shown().own.ctx, shown().drafter, shown().own.drafter), (Some(4096), false, None, false));
     assert_eq!((started().ctx, started().draft), (Some(4096), None));
 
@@ -2228,6 +2295,8 @@ fn the_settings_page_changes_what_counts_for_all_models() {
     assert_shows(&rt, env!("CARGO_PKG_VERSION"));
     rt.click("default-drafter");
     assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if !p.defaults.drafter && p.defaults.images));
+    rt.click("auto-update");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.auto_update));
     rt.click("default-ctx:2");
     assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.defaults.ctx == Some(32_768)));
     rt.click("default-ctx:0");

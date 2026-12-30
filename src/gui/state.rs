@@ -470,6 +470,9 @@ pub struct AppState {
     pub now_unix: u64,
     pub ticks: Ticks,
     pub update: Update<Release>,
+    /// The version that was installed last or could not be. Were it installed again without being
+    /// asked, a setup that does not work would close and open ember for ever.
+    tried: Option<String>,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
@@ -527,6 +530,7 @@ impl AppState {
             now_unix: 0,
             ticks: Ticks::default(),
             update: Update::Unknown,
+            tried: None,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -652,7 +656,28 @@ impl AppState {
     /// The setup closes ember, so nothing may be under way that this would cut off. A running
     /// model is not: it goes on, and the new ember finds it.
     pub fn can_update(&self) -> bool {
-        !self.is_downloading() && !self.is_busy()
+        let fetching = |kind| matches!(self.engine(kind).update, Update::Fetching { .. });
+        !self.is_downloading() && !self.is_busy() && !fetching(Kind::Llama) && !fetching(Kind::Flyx)
+    }
+
+    /// Something newer waits in the settings, ember or an engine.
+    pub fn has_update(&self) -> bool {
+        let waits = |kind| matches!(self.engine(kind).update, Update::Ready(_));
+        matches!(self.update, Update::Ready(_)) || waits(Kind::Llama) || waits(Kind::Flyx)
+    }
+
+    /// With automatic updates on, installs a newer ember as soon as that disturbs nobody: no model
+    /// is in use, and nothing is being chosen or typed.
+    fn update_unasked(&mut self) {
+        let Update::Ready(to) = &self.update else { return };
+        let untried = self.tried.as_ref() != Some(&to.version);
+        let quiet = matches!(self.run, Run::Idle | Run::Failed { .. })
+            && self.page != Page::Add
+            && self.over == Over::Nothing
+            && self.dialog.is_none();
+        if self.prefs.auto_update && untried && quiet {
+            self.press_update();
+        }
     }
 
     pub fn press_update(&mut self) {
@@ -781,6 +806,12 @@ impl AppState {
 
     /// Takes in a result from the core. `now` is when it arrived.
     pub fn apply(&mut self, msg: Msg, now: Instant) -> Next {
+        let next = self.take_in(msg, now);
+        self.update_unasked();
+        next
+    }
+
+    fn take_in(&mut self, msg: Msg, now: Instant) -> Next {
         match msg {
             Msg::Snapshot(snap) => self.snapshot(*snap),
             Msg::Reading(reading) => {
@@ -837,6 +868,9 @@ impl AppState {
             Msg::UpdateStarted(Err(why)) => {
                 self.notice = Some(first_line(&why));
                 self.update.failed();
+                if let Update::Ready(to) = &self.update {
+                    self.tried = Some(to.version.clone());
+                }
             }
             Msg::Log(text) => {
                 if let Run::Failed { log, .. } = &mut self.run {
@@ -905,6 +939,7 @@ impl AppState {
         self.gpu = snap.gpu;
         self.prefs = snap.prefs;
         self.ram = snap.ram;
+        self.tried = self.tried.take().or(snap.installed);
         self.loaded = true;
         match (&mut self.transfer, snap.pending) {
             (None, Some((what, arrived))) => {
