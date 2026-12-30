@@ -1,11 +1,11 @@
 //! The model in the launcher: the list it is picked from, and the options beside it.
 
-use super::group::{button, contexts, dot, ember, label, named_setting, quiet, rows, setting, size};
+use super::group::{button, contexts, dot, ember, engines, label, named_setting, quiet, rows, setting, size};
 use super::makers::logo;
 use crate::gui::core::{ModelInfo, Own};
 use crate::gui::state::{AppState, Over, Pace, Page, Run, gb};
 use crate::hf::{self, Fit};
-use crate::paths::AUTO_CTX;
+use crate::paths::{AUTO_CTX, Choice};
 use crate::server::SHARED_CTX;
 use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::headless::{Select, SelectOption};
@@ -118,7 +118,7 @@ fn named(words: &str, own: bool, back: Own, m: &ModelInfo, k: &Kit) -> El {
 
 /// One setting of the model: its name, what it does, and a control on the right.
 fn line(name: El, about: &str, control: El, k: &Kit) -> El {
-    named_setting(name, Some(about), control, k).py(9.0)
+    named_setting(name, Some(about), control, k).py(6.0)
 }
 
 /// "Auto" and the sizes this model can have. The user's own size, set elsewhere, marks none.
@@ -131,12 +131,38 @@ fn context(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     let shared = s.fit_alone_of(m) == Some(Fit::Shared);
     let auto = match m.auto_ctx {
         Some(ctx) => format!("the measured {}K", ctx / 1024),
-        None if shared => format!("{}K, which keeps this model fast", SHARED_CTX / 1024),
-        None => "what fits when it starts, up to 128K".into(),
+        None if shared => format!("{}K, to stay fast", SHARED_CTX / 1024),
+        None => "what fits, up to 128K".into(),
     };
-    let about = quiet(format!("How much of a chat it keeps in mind. Auto takes {auto}."), k).wrap();
+    let about = quiet(format!("How much it keeps in mind. Auto: {auto}."), k).wrap();
     let words = col().w_full().gap(2.0).child(named("Context", m.own.ctx, Own::Context(None), m, k)).child(about);
-    col().w_full().px(12.0).py(9.0).gap(8.0).child(words).child(pick)
+    col().w_full().px(12.0).py(6.0).gap(8.0).child(words).child(pick)
+}
+
+/// Which engine it runs on, and how they did with this model.
+fn engine(m: &ModelInfo, k: &Kit) -> El {
+    let name = m.name.clone();
+    let choose = move |s: &mut AppState, engine| s.choose(&name, Own::Engine(Some(engine)));
+    let pick = engines("engine", m.engine, WIDTH - 30.0, choose, k);
+    let result = m.race.as_ref().map(|(_, words)| words.as_str());
+    let about = match (m.engine, result) {
+        (Choice::Auto, Some(words)) => format!("Auto uses {words}."),
+        (Choice::Auto, None) => "Auto compares both once, at the next start.".into(),
+        (_, Some(words)) => format!("Compared: {words}."),
+        (_, None) => "Auto would compare both and take the faster.".into(),
+    };
+    let model = m.name.clone();
+    let again = result.is_some().then(|| {
+        row()
+            .key("compare-again")
+            .role("button")
+            .focusable(true)
+            .on_press(move |s: &mut AppState| s.compare_again(&model))
+            .child(quiet("Compare again", k).color(k.c.text_accent).nowrap())
+    });
+    let about = row().w_full().gap(8.0).child(quiet(about, k).wrap().grow(1.0).shrink()).children(again);
+    let words = col().w_full().gap(2.0).child(named("Engine", m.own.engine, Own::Engine(None), m, k)).child(about);
+    col().w_full().px(12.0).py(6.0).gap(8.0).child(words).child(pick)
 }
 
 /// A companion that was not downloaded with its model.
@@ -197,6 +223,7 @@ fn options(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     lines.push(context(s, m, k));
     lines.extend(companion(s, m, false, k));
     lines.extend(companion(s, m, true, k));
+    lines.extend(s.has_flyx().then(|| engine(m, k)));
     if !m.missing {
         let name = m.name.clone();
         let find = button("Find", ButtonVariant::Neutral)

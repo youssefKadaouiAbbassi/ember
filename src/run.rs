@@ -5,17 +5,20 @@ use crate::engine::Caps;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::{self, Gpu};
 use crate::hf::Fit;
-use crate::paths::{self, Config, ModelEntry, State};
+use crate::paths::{self, Choice, Config, EngineEntry, Kind, ModelEntry, State};
 use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::{engine, gguf, hf, memory, models, opencode, tune};
 use anyhow::{Result, bail};
-use std::path::Path;
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What to start. Every `None` means "what ember would pick".
 #[derive(Clone, Debug, Default)]
 pub struct StartRequest {
     pub model: Option<String>,
+    pub engine: Option<Choice>,
     pub ctx: Option<u32>,
     pub kv: Option<String>,
     pub spec: Option<Spec>,
@@ -43,6 +46,8 @@ pub struct Started {
     pub seconds: f64,
     /// The model took far less GPU memory than its size: it is running on the CPU.
     pub on_cpu: bool,
+    /// What there is to say about the engine it runs on, when that was settled just now.
+    pub about_engine: Option<String>,
 }
 
 impl Started {
@@ -239,118 +244,171 @@ impl StartRequest {
     }
 }
 
+/// Everything that is known before an engine is started, whichever it is.
+pub struct Launch<'a> {
+    pub req: &'a StartRequest,
+    pub cfg: Config,
+    /// llama.cpp is always there: what FLYX cannot open runs on it.
+    pub llama: (String, EngineEntry),
+    pub m: ModelEntry,
+    pub meta: gguf::Meta,
+    pub gpu: Option<Gpu>,
+    pub room: Option<hf::Room>,
+    pub fit: Option<Fit>,
+    pub port: u16,
+    pub alias: String,
+    pub log: PathBuf,
+    /// The engines are being compared, so a load is only a part of that.
+    pub comparing: Cell<bool>,
+    pub cancel: &'a Cancel,
+    pub on: &'a dyn Fn(Event),
+}
+
 /// Start a model and wait until it answers. Installs the default engine first when there is none.
 /// Cancelling stops the download or the load and returns an error.
 pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
-    let note = |text: &str| on(Event::Note(text.to_string()));
-    let mut cfg = Config::load()?;
-    if let Some(st) = server::running() {
-        bail!("{} is running; `ember stop` first", st.model);
-    }
-    let m = req.with_what_it_names(models::resolve(&mut cfg, req.model.as_deref())?);
-    if !m.path.is_file() {
-        bail!("model file is missing: {}", m.path.display());
-    }
-    let (engine_name, eng) = engine::active(&mut cfg, cancel, on)?;
-    let caps = engine::caps(&eng)?;
-    let port = req.port.unwrap_or(cfg.port);
-    if port_busy(port) {
-        bail!("port {port} is already in use by another program; pass --port or change \"port\" in ember's config");
+    let started = Launch::prepare(req, cancel, on)?.with_the_best_engine()?;
+    on(Event::Step(Step::Ready));
+    Ok(started)
+}
+
+impl<'a> Launch<'a> {
+    fn prepare(req: &'a StartRequest, cancel: &'a Cancel, on: &'a dyn Fn(Event)) -> Result<Launch<'a>> {
+        let mut cfg = Config::load()?;
+        if let Some(st) = server::running() {
+            bail!("{} is running; `ember stop` first", st.model);
+        }
+        let m = req.with_what_it_names(models::resolve(&mut cfg, req.model.as_deref())?);
+        if !m.path.is_file() {
+            bail!("model file is missing: {}", m.path.display());
+        }
+        let llama = engine::active(&mut cfg, cancel, on)?;
+        let port = req.port.unwrap_or(cfg.port);
+        if port_busy(port) {
+            bail!("port {port} is already in use by another program; pass --port or change \"port\" in ember's config");
+        }
+        let gpu = gpu::query(cfg.gpu_index);
+        let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
+        let meta = gguf::read(&m.path)?;
+        let fit = room.as_ref().map(|room| req.fit(&m, &meta, room)).transpose()?;
+        let (alias, log) = (paths::slug(&m.name), paths::logs_dir().join("server.log"));
+        let comparing = Cell::new(false);
+        Ok(Launch { req, cfg, llama, m, meta, gpu, room, fit, port, alias, log, comparing, cancel, on })
     }
 
-    let gpu = gpu::query(cfg.gpu_index);
-    let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
-    let avail = room.as_ref().map(hf::Room::avail);
-    let keep = hf::Room::margin_on(room.as_ref(), &cfg);
-    let meta = gguf::read(&m.path)?;
-    let fit = room.as_ref().map(|room| req.fit(&m, &meta, room)).transpose()?;
-    let tuned = tune::TuneFile::load(&m);
-    let (settings, measured) = req.settings(&cfg, &m, tuned.as_ref(), avail, meta.ctx_train(), &note)?;
+    pub fn note(&self, text: &str) {
+        (self.on)(Event::Note(text.to_string()));
+    }
 
-    let alias = paths::slug(&m.name);
-    let log = paths::logs_dir().join("server.log");
-    let load = |attempt: &Attempt| -> Result<Started> {
-        let spec = req.guessing(settings.spec, attempt.drafter, attempt.built_in, &caps);
-        let mut settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
-        let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib, attempt.experts)?;
-        let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
-        args.extend(req.extra.iter().cloned());
-        if cancel.is_cancelled() {
+    /// Starts one engine with these arguments and waits until the model is loaded.
+    pub fn load(
+        &self,
+        kind: Kind,
+        (name, engine): (&str, &EngineEntry),
+        args: &[String],
+        env: &[(&str, OsString)],
+        settings: Settings,
+        measured: Option<tune::RunResult>,
+    ) -> Result<Started> {
+        if self.cancel.is_cancelled() {
             bail!("starting was cancelled");
         }
-        let least = if grows { "at least " } else { "" };
-        note(&format!("Starting {} ({least}{}) on engine {engine_name} ...", m.name, settings.label()));
-        on(Event::Step(Step::LoadingModel));
+        self.note(&format!("Starting {} ({}) on engine {name} ...", self.m.name, settings.label()));
+        if !self.comparing.get() {
+            (self.on)(Event::Step(Step::LoadingModel));
+        }
         let began = Instant::now();
-        let mut child = server::spawn(&eng.server, &args, &log, cfg.gpu_index, true)?;
-        let mut state = State {
+        let mut child = server::spawn(&engine.server, args, env, &self.log, self.cfg.gpu_index, true)?;
+        let state = State {
             pid: child.id(),
+            kind,
             born: server::born(child.id()),
-            port,
-            model: m.name.clone(),
-            alias: alias.clone(),
-            engine: engine_name.clone(),
+            port: self.port,
+            model: self.m.name.clone(),
+            alias: self.alias.clone(),
+            engine: name.to_string(),
             ctx: settings.ctx,
-            shares_ram: attempt.experts != Experts::Plain,
             label: settings.label(),
             vision: settings.vision != Vision::Off,
-            family: opencode::family(&m.name, meta.arch()),
+            family: opencode::family(&self.m.name, self.meta.arch()),
             started_unix: now_unix(),
-            log: log.clone(),
+            log: self.log.clone(),
             ..State::default()
         };
         // recorded before the model is loaded, so `ember stop` works even if this wait is interrupted
         state.save()?;
-        if let Err(e) = server::wait_ready(&mut child, port, &log, Duration::from_mins(15), cancel) {
+        if let Err(e) = server::wait_ready(&mut child, self.port, &self.log, Duration::from_mins(15), self.cancel) {
             // that engine has ended; another start may have begun since a cancelled one
             State::clear_of(state.pid);
             return Err(e);
         }
         server::reap(child);
         let seconds = began.elapsed().as_secs_f64();
-        if let Some(live) = server::live(port).filter(|_| grows) {
-            settings.ctx = live.ctx;
-            state.ctx = live.ctx;
-            state.label = settings.label();
-        }
-
-        settle(state, settings, measured.clone(), gpu.as_ref(), cfg.gpu_index, &m.path, seconds)
-    };
-
-    // nobody chose a context and none was measured: it is as large as the card has room for now
-    let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
-    let mut attempt = Attempt {
-        drafter: settings.spec == Spec::Draft && req.spec.is_none(),
-        built_in: meta.has_drafter() && m.drafter == Some(true) && !req.without_draft,
-        ..Attempt::first(settings.ctx, auto, keep)
+        settle(state, settings, measured, self.gpu.as_ref(), self.cfg.gpu_index, &self.m.path, seconds)
     }
-    .sharing(Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()), &meta);
-    let started = loop {
-        let started = match load(&attempt) {
-            Err(why) if !cancel.is_cancelled() => {
-                attempt = attempt.simpler(&caps).ok_or(why)?;
-                note("The engine did not start that way. Trying once more with simpler settings.");
-                continue;
+
+    /// Starts the model with llama.cpp, with as much on the card as fits.
+    pub fn llama(&self) -> Result<Started> {
+        let Launch { req, cfg, m, meta, room, .. } = self;
+        let caps = engine::caps(&self.llama.1)?;
+        let avail = room.as_ref().map(hf::Room::avail);
+        let keep = hf::Room::margin_on(room.as_ref(), cfg);
+        let tuned = tune::TuneFile::load(m);
+        let (settings, measured) =
+            req.settings(cfg, m, tuned.as_ref(), avail, meta.ctx_train(), &|text| self.note(text))?;
+
+        let load = |attempt: &Attempt| -> Result<Started> {
+            let spec = req.guessing(settings.spec, attempt.drafter, attempt.built_in, &caps);
+            let settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
+            let (port, margin) = (self.port, attempt.margin_mib);
+            let mut args = server::build_args(&caps, m, &settings, port, &self.alias, margin, attempt.experts)?;
+            let grows = attempt.grows && server::grow_context(&mut args, &caps, meta);
+            args.extend(req.extra.iter().cloned());
+            let engine = (self.llama.0.as_str(), &self.llama.1);
+            let mut started = self.load(Kind::Llama, engine, &args, &[], settings, measured.clone())?;
+            started.state.shares_ram = attempt.experts != Experts::Plain;
+            if let Some(live) = server::now(&started.state).0.filter(|_| grows) {
+                started.settings.ctx = live.ctx;
+                started.state.ctx = live.ctx;
+                started.state.label = started.settings.label();
             }
-            other => other?,
+            started.state.save()?;
+            Ok(started)
         };
-        let Some(next) = attempt.after(&started, size_mib(&m.path), keep) else {
-            break started;
+
+        // nobody chose a context and none was measured: it is as large as the card has room for now
+        let chosen = req.ctx.or(m.ctx).is_some();
+        let mut attempt = Attempt {
+            drafter: settings.spec == Spec::Draft && req.spec.is_none(),
+            built_in: meta.has_drafter() && m.drafter == Some(true) && !req.without_draft,
+            ..Attempt::first(settings.ctx, tuned.is_none() && !chosen, keep)
+        }
+        .sharing(Experts::pick(&caps, meta, hf::in_memory(&m.path), room.as_ref()), meta);
+        let started = loop {
+            let started = match load(&attempt) {
+                Err(why) if !self.cancel.is_cancelled() => {
+                    attempt = attempt.simpler(&caps).ok_or(why)?;
+                    self.note("The engine did not start that way. Trying once more with simpler settings.");
+                    continue;
+                }
+                other => other?,
+            };
+            let Some(next) = attempt.after(&started, size_mib(&m.path), keep) else {
+                break started;
+            };
+            self.note(attempt.said_before(&next));
+            stop()?;
+            attempt = next;
         };
-        note(attempt.said_before(&next));
-        stop()?;
-        attempt = next;
-    };
-    // a model that belongs on the card whole is many times slower otherwise; one of experts only when
-    // the context somebody chose is what pushed it off
-    let chosen = req.ctx.or(m.ctx).is_some();
-    let whole = (chosen || !meta.has_experts()) && fit.is_some_and(Fit::on_card);
-    if let Some(why) = started.left_out(chosen).filter(|_| whole && !req.force && req.extra.is_empty()) {
-        stop()?;
-        bail!(why);
+        // a model that belongs on the card whole is many times slower otherwise; one of experts only when
+        // the context somebody chose is what pushed it off
+        let whole = (chosen || !meta.has_experts()) && self.fit.is_some_and(Fit::on_card);
+        if let Some(why) = started.left_out(chosen).filter(|_| whole && !req.force && req.extra.is_empty()) {
+            stop()?;
+            bail!(why);
+        }
+        Ok(started)
     }
-    on(Event::Step(Step::Ready));
-    Ok(started)
 }
 
 /// Notes what a started engine took and where it put the model.
@@ -383,6 +441,7 @@ fn settle(
         measured,
         gpu_after,
         seconds,
+        about_engine: None,
     })
 }
 

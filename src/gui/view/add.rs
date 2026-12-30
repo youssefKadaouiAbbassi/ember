@@ -4,32 +4,52 @@
 use super::group::{button, figures, heading, muted, panel, quiet, rows, segments, size};
 use super::makers::logo;
 use super::{change_model, choose_file, memory};
+use crate::gpu::Gpu;
 use crate::gui::state::{AppState, Listing, Offer, gb};
 use crate::hf::{self, Fit, Version};
 use crate::opencode;
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, Switch, TextInput};
 
-/// Hugging Face's own listings, filtered to GGUF files.
-pub const LISTINGS: [(&str, &str, &str); 5] = [
-    ("trending", "Trending", "https://huggingface.co/models?library=gguf&sort=trending"),
-    (
-        "trending-uncensored",
-        "Trending uncensored",
-        "https://huggingface.co/models?library=gguf&sort=trending&search=uncensored",
-    ),
-    (
-        "trending-abliterated",
-        "Trending abliterated",
-        "https://huggingface.co/models?library=gguf&sort=trending&search=abliterated",
-    ),
-    (
-        "downloads-uncensored",
-        "Most downloaded uncensored",
-        "https://huggingface.co/models?library=gguf&sort=downloads&search=uncensored",
-    ),
-    ("newest", "Newest", "https://huggingface.co/models?library=gguf&sort=created"),
+/// Hugging Face's own listings of GGUF files: how they are sorted, and the word in a model's name.
+const LISTINGS: [(&str, &str, &str, &str); 6] = [
+    ("trending", "Trending", "trending", ""),
+    ("trending-uncensored", "Trending uncensored", "trending", "uncensored"),
+    ("trending-abliterated", "Trending abliterated", "trending", "abliterated"),
+    ("trending-heretic", "Trending heretic", "trending", "heretic"),
+    ("downloads-uncensored", "Most downloaded uncensored", "downloads", "uncensored"),
+    ("newest", "Newest", "created", ""),
 ];
+
+/// The pages to find a model on, as key, label and address. The addresses name this graphics card, so
+/// what they list fits it.
+fn listings(gpu: Option<&Gpu>) -> impl Iterator<Item = (&'static str, String, String)> {
+    let card = gpu.and_then(Gpu::on_hugging_face).map_or_else(String::new, |card| format!("&hardware={card}"));
+    LISTINGS.into_iter().map(move |(key, label, sort, search)| {
+        let search = if search.is_empty() { String::new() } else { format!("&search={search}") };
+        let url = format!("https://huggingface.co/models?library=gguf&sort={sort}{search}{card}");
+        (key, label.to_string(), url)
+    })
+}
+
+/// Rankings of models by others. Only Moa can be told how much memory there is; the first opens at its
+/// chart by GPU memory.
+fn rankings(gpu: Option<&Gpu>) -> [(&'static str, String, String); 3] {
+    /// The sizes Moa has.
+    const SIZES: [u64; 12] = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
+    let moa = "https://localaimoa.com/en/models?cat=text";
+    let fits = gpu.and_then(|g| SIZES.into_iter().rfind(|gb| *gb <= g.total_gb()));
+    let (label, moa) = match fits {
+        Some(gb) => (format!("Best for {gb} GB"), format!("{moa}&fit=1&mem={gb}")),
+        None => ("Best for chat".into(), moa.into()),
+    };
+    let coding = "https://openevals-local-llm-leaderboard.static.hf.space/index.html#frontier-vram";
+    [
+        ("best-coding", "Best for coding".into(), coding.into()),
+        ("best-fitting", label, moa),
+        ("best-uncensored", "Best uncensored".into(), "https://dontplantoend-ugi-leaderboard.hf.space/".into()),
+    ]
+}
 
 /// The versions of a model once they are read, else the question which model.
 pub fn page(s: &AppState, k: &Kit) -> El {
@@ -82,27 +102,35 @@ fn find(s: &AppState, answer: Option<El>, k: &Kit) -> El {
     let title = text("Which model?").font(TextStyle::new(20.0, 600.0).lh(26.0)).color(k.c.text_base).role("heading");
     let line = row().w_full().gap(8.0).center_y().child(el().grow(1.0).min_w(0.0).child(input)).child(show);
     let small = |label: &str| button(label, ButtonVariant::Neutral).control_size(ControlSize::Small);
-    let links = LISTINGS.map(|(key, label, url)| {
-        small(label)
+    let to_page = |(key, label, url): (&str, String, String)| {
+        small(&label)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                if let Err(why) = tx.open_url(url) {
+                if let Err(why) = tx.open_url(&url) {
                     s.say(format!("The browser could not be opened: {why}"));
                 }
             })
             .build(k)
             .key(format!("browse:{key}"))
             .role("link")
-    });
-    let browse = muted("Or browse on Hugging Face, copy a model's link and come back: ember picks it up.", k).wrap();
+    };
+    let gpu = s.gpu.as_ref();
+    let links = |all: Vec<El>| row().max_w(520.0).flex_wrap().gap(6.0).children(all);
+    let ranked = links(rankings(gpu).into_iter().map(to_page).collect());
+    let listed = links(listings(gpu).map(to_page).collect());
+    let known = gpu.and_then(Gpu::on_hugging_face).is_some();
+    let where_from = if known { "Hugging Face, for your graphics card" } else { "Hugging Face" };
+    let browse = format!("Or browse {where_from}. Copy a model's link and come back: ember picks it up.");
+    let best = "Or see which are best. For coding, look above your GPU memory: the highest dot wins.";
     let file = small("Add a file from disk").on_press(choose_file).build(k).key("add-file");
     col()
         .w_full()
         .max_w(560.0)
-        .pt(110.0)
+        .pt(90.0)
         .gap(16.0)
         .child(col().w_full().gap(14.0).child(title).child(line))
         .children(answer)
-        .child(col().w_full().gap(10.0).child(browse).child(row().max_w(500.0).flex_wrap().gap(6.0).children(links)))
+        .child(col().w_full().gap(10.0).child(muted(browse, k).wrap()).child(listed))
+        .child(col().w_full().gap(10.0).child(muted(best, k).wrap()).child(ranked))
         .child(col().gap(10.0).items_start().child(muted("Or use a .gguf file you already have.", k)).child(file))
 }
 

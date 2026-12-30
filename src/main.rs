@@ -24,6 +24,7 @@ macro_rules! note_part {
 mod drafter;
 mod engine;
 mod events;
+mod flyx;
 mod gguf;
 mod gpu;
 mod gui;
@@ -35,6 +36,7 @@ mod models;
 mod opencode;
 mod paths;
 mod proc;
+mod race;
 mod run;
 mod server;
 mod tune;
@@ -44,7 +46,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use events::{Cancel, Event};
-use paths::{Config, State};
+use paths::{Choice, Config, Kind, State};
 use run::StartRequest;
 use serde_json::json;
 use server::{Spec, Vision};
@@ -101,6 +103,9 @@ enum Cmd {
         /// Start also when ember thinks there is not enough memory
         #[arg(long)]
         force: bool,
+        /// The engine for this start (default: the one set for the model)
+        #[arg(long, value_enum)]
+        engine: Option<Choice>,
     },
     /// Stop the model and free all its memory
     Stop,
@@ -211,7 +216,7 @@ enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Install, list or switch llama.cpp builds
+    /// Install, list or switch engines: llama.cpp builds, and FLYX
     Engine {
         #[command(subcommand)]
         cmd: EngineCmd,
@@ -225,8 +230,10 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum EngineCmd {
-    /// Download a llama.cpp build and make it active (default: the newest build)
+    /// Download an engine and make it active (default: the newest llama.cpp build)
     Install {
+        #[arg(value_enum, default_value = "llama")]
+        kind: Kind,
         /// Build tag, e.g. b13681
         #[arg(long)]
         tag: Option<String>,
@@ -239,9 +246,9 @@ enum EngineCmd {
         /// CUDA version of the build, e.g. 12.4 (default: newest)
         #[arg(long)]
         cuda: Option<String>,
-        /// GitHub repository to take releases from
-        #[arg(long, default_value = engine::DEFAULT_REPO)]
-        repo: String,
+        /// GitHub repository to take releases from (default: the engine's own)
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// List installed engines
     List,
@@ -304,8 +311,9 @@ fn update_cmd() -> Result<()> {
 
 fn run(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Start { model, ctx, kv, spec, vision, port, extra, force } => {
-            start(&StartRequest { model, ctx, kv, spec, vision, port, extra, force, without_draft: false }).map(|_| ())
+        Cmd::Start { model, ctx, kv, spec, vision, port, extra, force, engine } => {
+            let without_draft = false;
+            start(&StartRequest { model, engine, ctx, kv, spec, vision, port, extra, without_draft, force }).map(|_| ())
         }
         Cmd::Stop => stop(),
         Cmd::Update => update_cmd(),
@@ -374,6 +382,9 @@ fn print_model(cfg: &Config, m: &paths::ModelEntry) {
     if let Some(d) = &m.draft {
         out!("    draft:  {}", d.display());
     }
+    if let Some(race) = &m.race {
+        out!("    fastest engine here: {}", race::result(race));
+    }
 }
 
 fn driver_of(gpu: &gpu::Gpu) -> String {
@@ -413,7 +424,12 @@ fn start(req: &StartRequest) -> Result<State> {
     if let Some(r) = &s.measured {
         out!("  measured: {:.1} tokens/s", r.gen_tps);
     }
-    out!("  API:      http://127.0.0.1:{port}/v1   (chat page: http://127.0.0.1:{port})");
+    if let Some(about) = &s.about_engine {
+        out!("  engine:   {about}");
+    }
+    let page =
+        if state.kind == Kind::Llama { format!("   (chat page: http://127.0.0.1:{port})") } else { String::new() };
+    out!("  API:      http://127.0.0.1:{port}/v1{page}");
     if state.shares_ram {
         out!(
             "  RAM:      {} MiB of the model is in normal RAM: it is bigger than the GPU, and made for this",
@@ -597,7 +613,10 @@ fn bench() -> Result<()> {
     let st = need_running()?;
     note!("Measuring {} ...", st.model);
     let s = tune::bench(st.port, &st.alias, false)?;
-    out!("{:.1} tokens/s generation, {:.0} tokens/s prompt reading  ({})", s.gen_tps(), s.prompt_tps(), st.label);
+    // FLYX does not say how fast it read the prompt
+    let reading = s.prompt_tps();
+    let reading = if reading > 0.0 { format!(", {reading:.0} tokens/s prompt reading") } else { String::new() };
+    out!("{:.1} tokens/s generation{reading}  ({})", s.gen_tps(), st.label);
     Ok(())
 }
 
@@ -744,8 +763,9 @@ fn files(repo: &str) -> Result<()> {
 fn engine_cmd(cmd: EngineCmd) -> Result<()> {
     let mut cfg = Config::load()?;
     match cmd {
-        EngineCmd::Install { tag, stable, backend, cuda, repo } => {
-            let opts = engine::InstallOpts { repo, tag, stable, backend, cuda };
+        EngineCmd::Install { kind, tag, stable, backend, cuda, repo } => {
+            let own = engine::InstallOpts::of(kind);
+            let opts = engine::InstallOpts { repo: repo.unwrap_or(own.repo), tag, stable, backend, cuda, kind };
             let meter = RefCell::new(None);
             let name = engine::install(&mut cfg, &opts, &Cancel::default(), &|e| print_event(&meter, e))?;
             out!("Engine {name} is installed and active.");
@@ -759,15 +779,15 @@ fn engine_cmd(cmd: EngineCmd) -> Result<()> {
                 out!("No engine installed: `ember engine install`.");
             }
             for (name, e) in &cfg.engines {
-                let active = if cfg.engine.as_deref() == Some(name) { "*" } else { " " };
+                let active = if cfg.engine_of(e.kind).is_some_and(|(used, _)| used == name) { "*" } else { " " };
                 out!("{active} {name:<28} {}  ({})", e.server.display(), e.source);
             }
         }
         EngineCmd::Use { name } => {
-            if !cfg.engines.contains_key(&name) {
+            let Some(kind) = cfg.engines.get(&name).map(|e| e.kind) else {
                 bail!("no engine named {name}; see `ember engine list`");
-            }
-            Config::update(|c| c.engine = Some(name.clone()))?;
+            };
+            Config::update(|c| c.use_engine(kind, Some(name.clone())))?;
             out!("Active engine: {name}");
         }
         EngineCmd::Add { path, name } => {

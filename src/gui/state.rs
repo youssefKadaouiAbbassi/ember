@@ -8,11 +8,11 @@ use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Room, Version};
 pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
-use crate::opencode;
-use crate::paths::State;
+use crate::paths::{Choice, Kind, State};
 use crate::run::{self, Started, Stopped};
 use crate::server::{Live, SpeedMeter};
 use crate::update::Release;
+use crate::{engine, opencode};
 use rune::TextEdit;
 use rune_kit::CopyButtonState;
 use rune_kit::headless::SelectState;
@@ -267,8 +267,10 @@ pub enum Job {
         own: Own,
     },
     SetPrefs(Prefs),
-    LookForEngine,
-    UpdateEngine,
+    /// The engines are compared at the model's next start, whatever is known.
+    CompareAgain(String),
+    LookForEngine(Kind),
+    UpdateEngine(Kind),
     Remove {
         model: String,
         delete_files: bool,
@@ -304,11 +306,11 @@ pub enum Msg {
     Say(String),
     /// The newer ember there is, if any, or why that is not known.
     Looked(Result<Option<Release>, String>),
-    /// The same for the engine.
-    EngineLooked(Result<Option<Newer>, String>),
-    FetchingEngine(Event),
+    /// The same for an engine.
+    EngineLooked(Kind, Result<Option<Newer>, String>),
+    FetchingEngine(Kind, Event),
     /// The name of the newest engine, or why it could not be had.
-    EngineUpdated(Result<String, String>),
+    EngineUpdated(Kind, Result<String, String>),
     Updating(Event),
     /// The setup of the newer ember runs, or why it does not.
     UpdateStarted(Result<(), String>),
@@ -336,9 +338,10 @@ pub enum Msg {
     Failed(String),
 }
 
-/// What is known of a newer version, of ember itself or of the engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What is known of a newer version, of ember itself or of an engine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Update<T> {
+    #[default]
     Unknown,
     /// "Check for updates" was pressed and the answer is on its way.
     Looking,
@@ -386,6 +389,14 @@ impl<T: Clone> Update<T> {
     }
 }
 
+/// One of the engines, as far as the window knows it.
+#[derive(Default)]
+pub struct Engine {
+    /// The build in use, once there is one.
+    pub name: Option<String>,
+    pub update: Update<Newer>,
+}
+
 /// What the app must do after a message or a choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -427,7 +438,8 @@ pub struct AppState {
     pub copied: bool,
     pub over: Over,
     pub models: Vec<ModelInfo>,
-    pub engine: Option<String>,
+    pub llama: Engine,
+    pub flyx: Engine,
     pub gpu: Option<Gpu>,
     pub prefs: Prefs,
     /// Normal RAM that programs can still have.
@@ -444,7 +456,6 @@ pub struct AppState {
     pub now_unix: u64,
     pub ticks: Ticks,
     pub update: Update<Release>,
-    pub engine_update: Update<Newer>,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
@@ -460,9 +471,12 @@ fn percent_of(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0)
 }
 
-/// `b13805-cuda13.5` for a person.
+/// `b13805-cuda13.5` or `flyx-0.4.3` for a person.
 pub fn engine_words(name: &str) -> String {
-    format!("llama.cpp {}", name.split('-').next().unwrap_or(name))
+    match name.strip_prefix("flyx-") {
+        Some(version) => format!("FLYX {version}"),
+        None => format!("llama.cpp {}", name.split('-').next().unwrap_or(name)),
+    }
 }
 
 fn first_line(text: &str) -> String {
@@ -484,7 +498,8 @@ impl AppState {
             copied: false,
             over: Over::Nothing,
             models: Vec::new(),
-            engine: None,
+            llama: Engine::default(),
+            flyx: Engine::default(),
             gpu: None,
             prefs: Prefs::default(),
             ram_mib: 0,
@@ -496,7 +511,6 @@ impl AppState {
             now_unix: 0,
             ticks: Ticks::default(),
             update: Update::Unknown,
-            engine_update: Update::Unknown,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -577,7 +591,40 @@ impl AppState {
         if !matches!(self.update, Update::Fetching { .. }) {
             self.send(Job::LookForUpdate);
         }
-        self.send(Job::LookForEngine);
+        self.send(Job::LookForEngine(Kind::Llama));
+        self.send(Job::LookForEngine(Kind::Flyx));
+    }
+
+    pub fn engine(&self, kind: Kind) -> &Engine {
+        match kind {
+            Kind::Llama => &self.llama,
+            Kind::Flyx => &self.flyx,
+        }
+    }
+    fn engine_mut(&mut self, kind: Kind) -> &mut Engine {
+        match kind {
+            Kind::Llama => &mut self.llama,
+            Kind::Flyx => &mut self.flyx,
+        }
+    }
+
+    /// Whether there is a choice of engines on this PC.
+    pub fn has_flyx(&self) -> bool {
+        engine::flyx_runs_on(self.gpu.as_ref())
+    }
+
+    /// The engine that runs, or that the shown model would run on as far as that is known.
+    pub fn shown_engine(&self) -> Option<&str> {
+        if let Run::Running { state, .. } = &self.run {
+            return Some(&state.engine);
+        }
+        let on_flyx = self.has_flyx()
+            && self.picked().is_some_and(|m| match m.engine {
+                Choice::Flyx => true,
+                Choice::Llama => false,
+                Choice::Auto => m.race.as_ref().is_some_and(|(winner, _)| *winner == Kind::Flyx),
+            });
+        self.flyx.name.as_deref().filter(|_| on_flyx).or(self.llama.name.as_deref())
     }
 
     /// The setup closes ember, so nothing may be under way that this would cut off. A running
@@ -655,6 +702,8 @@ impl AppState {
             experts: false,
             family: opencode::family(name, ""),
             measured_mib: None,
+            engine: Choice::Auto,
+            race: None,
             drafter_bytes: 0,
             ctx: None,
             own: Chosen::default(),
@@ -678,7 +727,7 @@ impl AppState {
 
     fn show_running(&mut self, state: State, overflow: Option<u64>) {
         // the first start fetches the engine
-        self.engine = Some(state.engine.clone());
+        self.engine_mut(state.kind).name = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
         self.remember_taken(&state);
         self.run = Run::Running { model: state.model.clone(), state: Box::new(state), live: None, tps: None, overflow };
@@ -731,12 +780,12 @@ impl AppState {
                 let words = self.update.looked(found, "ember");
                 self.notice = words.or(self.notice.take());
             }
-            Msg::EngineLooked(found) => {
-                let words = self.engine_update.looked(found, "The engine");
+            Msg::EngineLooked(kind, found) => {
+                let words = self.engine_mut(kind).update.looked(found, kind.name());
                 self.notice = words.or(self.notice.take());
             }
-            Msg::FetchingEngine(event) => self.engine_update.progress(&event),
-            Msg::EngineUpdated(done) => self.engine_updated(done),
+            Msg::FetchingEngine(kind, event) => self.engine_mut(kind).update.progress(&event),
+            Msg::EngineUpdated(kind, done) => self.engine_updated(kind, done),
             Msg::Updating(event) => self.update.progress(&event),
             Msg::UpdateStarted(Ok(())) => return Next::Quit,
             Msg::UpdateStarted(Err(why)) => {
@@ -793,7 +842,7 @@ impl AppState {
                 _ if started.on_cpu => {
                     Some("The engine did not put the model on the GPU. Update the graphics driver.".into())
                 }
-                _ => None,
+                _ => started.about_engine,
             };
             if started.gpu_after.is_some() {
                 self.gpu = started.gpu_after;
@@ -806,7 +855,7 @@ impl AppState {
     /// Takes in the list of models, the card and what runs or was left half downloaded.
     fn snapshot(&mut self, snap: Snapshot) {
         self.models = snap.models;
-        self.engine = snap.engine;
+        (self.llama.name, self.flyx.name) = (snap.engine, snap.flyx);
         self.gpu = snap.gpu;
         self.prefs = snap.prefs;
         self.ram_mib = snap.ram_mib;
@@ -1256,7 +1305,7 @@ impl AppState {
         self.notice = None;
         self.run = Run::Starting {
             model: model.to_string(),
-            step: if self.engine.is_some() { Step::LoadingModel } else { Step::FetchingEngine },
+            step: if self.llama.name.is_some() { Step::LoadingModel } else { Step::FetchingEngine },
             progress: None,
             cancel: cancel.clone(),
             without_draft,
@@ -1319,6 +1368,20 @@ impl AppState {
         self.run = Run::Stopping { model, then };
         self.send(job);
         true
+    }
+
+    /// The model starts without waiting for the comparison of the engines.
+    pub fn skip_comparison(&mut self) {
+        if let Run::Starting { cancel, step, .. } = &mut self.run
+            && matches!(step, Step::ComparingEngines { .. })
+        {
+            cancel.skip();
+            *step = Step::LoadingModel;
+        }
+    }
+
+    pub fn compare_again(&mut self, model: &str) {
+        self.send(Job::CompareAgain(model.to_string()));
     }
 
     /// Stop is one click, also while the model is still loading.
@@ -1491,24 +1554,26 @@ impl AppState {
         }
     }
 
-    pub fn update_engine(&mut self) {
-        if let Update::Ready(to) = &self.engine_update {
-            self.engine_update = Update::Fetching { to: to.clone(), percent: 0 };
-            self.send(Job::UpdateEngine);
+    pub fn update_engine(&mut self, kind: Kind) {
+        let engine = self.engine_mut(kind);
+        if let Update::Ready(to) = &engine.update {
+            engine.update = Update::Fetching { to: to.clone(), percent: 0 };
+            self.send(Job::UpdateEngine(kind));
         }
     }
 
-    fn engine_updated(&mut self, done: Result<String, String>) {
+    fn engine_updated(&mut self, kind: Kind, done: Result<String, String>) {
+        let update = &mut self.engine_mut(kind).update;
         match done {
-            Ok(_) => self.engine_update = Update::Newest,
-            Err(_) => self.engine_update.failed(),
+            Ok(_) => *update = Update::Newest,
+            Err(_) => update.failed(),
         }
         self.notice = Some(match done {
             Ok(name) if matches!(self.run, Run::Running { .. }) => {
-                format!("The engine is now {}. It counts from the next start.", engine_words(&name))
+                format!("Updated to {}. It counts from the next start.", engine_words(&name))
             }
-            Ok(name) => format!("The engine is now {}.", engine_words(&name)),
-            Err(why) => format!("The engine could not be updated: {}", first_line(&why)),
+            Ok(name) => format!("Updated to {}.", engine_words(&name)),
+            Err(why) => format!("{} could not be updated: {}", kind.name(), first_line(&why)),
         });
     }
 
@@ -1520,11 +1585,12 @@ impl AppState {
         }
     }
 
-    /// The same for the engine.
-    pub fn press_look_for_engine(&mut self) {
-        if matches!(self.engine_update, Update::Unknown | Update::Newest) {
-            self.engine_update = Update::Looking;
-            self.send(Job::LookForEngine);
+    /// The same for an engine.
+    pub fn press_look_for_engine(&mut self, kind: Kind) {
+        let update = &mut self.engine_mut(kind).update;
+        if matches!(update, Update::Unknown | Update::Newest) {
+            *update = Update::Looking;
+            self.send(Job::LookForEngine(kind));
         }
     }
 

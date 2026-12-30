@@ -1,14 +1,15 @@
-//! Engines: llama.cpp `llama-server` builds, downloaded from GitHub releases or added from disk.
-//! Flags change between builds, so ember reads each build's `--help` and only uses what it has.
+//! Engines: llama.cpp `llama-server` builds and FLYX, downloaded from GitHub releases or added from disk.
+//! llama.cpp's flags change between builds, so ember reads each build's `--help` and only uses what it has.
 
 use crate::events::{Cancel, Event, Step};
-use crate::paths::{self, Config, EngineEntry};
+use crate::paths::{self, Config, EngineEntry, Kind};
 use crate::run::now_unix;
 use crate::{gpu, http};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_REPO: &str = "ggml-org/llama.cpp";
+const FLYX_REPO: &str = "enwove/flyx";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Os {
@@ -29,8 +30,41 @@ impl Os {
     }
 }
 
-pub fn server_file_name() -> &'static str {
-    if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
+impl Kind {
+    /// What people call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Llama => "llama.cpp",
+            Kind::Flyx => "FLYX",
+        }
+    }
+    /// The program, without the ending it has on Windows.
+    pub fn program(self) -> &'static str {
+        match self {
+            Kind::Llama => "llama-server",
+            Kind::Flyx => "flyx",
+        }
+    }
+    fn repo(self) -> &'static str {
+        match self {
+            Kind::Llama => DEFAULT_REPO,
+            Kind::Flyx => FLYX_REPO,
+        }
+    }
+    fn file_name(self) -> String {
+        format!("{}{}", self.program(), std::env::consts::EXE_SUFFIX)
+    }
+}
+
+/// The archive of a FLYX release for this machine.
+pub fn pick_flyx(names: &[String], os: Os) -> Option<Picked> {
+    let ending = match os {
+        Os::Windows => "-windows-x86_64-cuda13.zip",
+        Os::Linux => "-linux-x86_64-cuda13.tar.gz",
+        Os::Mac => return None,
+    };
+    let main = names.iter().find(|n| n.starts_with("flyx-") && n.ends_with(ending))?.clone();
+    Some(Picked { main, runtime: None, label: String::new() })
 }
 
 #[derive(Debug, PartialEq)]
@@ -239,6 +273,7 @@ pub fn caps(entry: &EngineEntry) -> Result<Caps> {
 }
 
 pub struct InstallOpts {
+    pub kind: Kind,
     pub repo: String,
     pub tag: Option<String>,
     pub stable: bool,
@@ -249,11 +284,24 @@ pub struct InstallOpts {
 
 impl Default for InstallOpts {
     fn default() -> Self {
-        InstallOpts { repo: DEFAULT_REPO.into(), tag: None, stable: false, backend: None, cuda: None }
+        InstallOpts::of(Kind::Llama)
     }
 }
 
 impl InstallOpts {
+    /// The newest engine of this kind.
+    pub fn of(kind: Kind) -> InstallOpts {
+        InstallOpts { kind, repo: kind.repo().into(), tag: None, stable: false, backend: None, cuda: None }
+    }
+    /// The folder and the name of the build `label` of release `tag`.
+    fn name(&self, tag: &str, label: &str) -> String {
+        if self.kind == Kind::Flyx {
+            return format!("flyx-{}", paths::slug(tag.trim_start_matches('v')));
+        }
+        let owner = self.repo.split('/').next().unwrap_or("");
+        let prefix = if self.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
+        format!("{prefix}{}-{label}", paths::slug(tag))
+    }
     fn api(&self) -> String {
         format!("https://api.github.com/repos/{}", self.repo)
     }
@@ -264,7 +312,11 @@ impl InstallOpts {
     fn pick(&self, release: &serde_json::Value) -> Option<(Picked, Vec<Asset>)> {
         let assets = asset_list(release);
         let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
-        pick_assets(&names, Os::current(), &self.backend(), self.cuda.as_deref()).map(|p| (p, assets))
+        let picked = match self.kind {
+            Kind::Llama => pick_assets(&names, Os::current(), &self.backend(), self.cuda.as_deref()),
+            Kind::Flyx => pick_flyx(&names, Os::current()),
+        };
+        picked.map(|p| (p, assets))
     }
     /// The newest release that has a build for this system.
     fn newest(&self) -> Result<serde_json::Value> {
@@ -287,23 +339,28 @@ pub struct Newer {
 /// After this long a newer engine is proposed.
 const DUE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-/// `b13805` is build 13805.
-fn build_number(tag: &str) -> Option<u32> {
-    tag.strip_prefix('b')?.parse().ok()
+/// llama.cpp's `b13805` is build 13805, FLYX's `v0.4.3` is a version.
+fn number(tag: &str) -> Option<semver::Version> {
+    match tag.strip_prefix('b') {
+        Some(build) => Some(semver::Version::new(build.parse().ok()?, 0, 0)),
+        None => semver::Version::parse(tag.strip_prefix('v')?).ok(),
+    }
 }
 
 fn newer_than(engine: &EngineEntry, newest: &str, now: u64) -> Option<Newer> {
-    (build_number(newest)? > build_number(&engine.tag)?)
-        .then(|| Newer { tag: newest.to_string(), due: now.saturating_sub(engine.fetched_unix) >= DUE_SECONDS })
+    // llama.cpp has a new build every hour or so, FLYX a version every few weeks
+    let due = engine.kind == Kind::Flyx || now.saturating_sub(engine.fetched_unix) >= DUE_SECONDS;
+    (newest.starts_with('b') == engine.tag.starts_with('b') && number(newest)? > number(&engine.tag)?)
+        .then(|| Newer { tag: newest.to_string(), due })
 }
 
-/// Asks GitHub for a build newer than the engine in use.
-pub fn newer(cfg: &Config) -> Result<Option<Newer>> {
-    let Some(engine) = cfg.engine.as_ref().and_then(|name| cfg.engines.get(name)) else { return Ok(None) };
-    if engine.source != DEFAULT_REPO {
-        bail!("this engine did not come from {DEFAULT_REPO}, so ember does not know what is newer");
+/// Asks GitHub for a build newer than the engine of this kind that is in use.
+pub fn newer(cfg: &Config, kind: Kind) -> Result<Option<Newer>> {
+    let Some((_, engine)) = cfg.engine_of(kind) else { return Ok(None) };
+    if engine.source != kind.repo() {
+        bail!("this engine did not come from {}, so ember does not know what is newer", kind.repo());
     }
-    let newest = InstallOpts::default().newest()?;
+    let newest = InstallOpts::of(kind).newest()?;
     Ok(newer_than(engine, newest["tag_name"].as_str().unwrap_or_default(), now_unix()))
 }
 
@@ -335,12 +392,11 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
     let (picked, assets) = opts.pick(&release).ok_or_else(|| {
         anyhow!("release {tag} of {} has no {backend} build for this system (see `--backend`, `--cuda`)", opts.repo)
     })?;
-    let owner = opts.repo.split('/').next().unwrap_or("");
-    let prefix = if opts.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
-    let name = format!("{prefix}{}-{}", paths::slug(&tag), picked.label);
+    let name = opts.name(&tag, &picked.label);
     let dir = paths::engines_dir().join(&name);
+    let program = opts.kind.file_name();
 
-    if find_file(&dir, server_file_name()).is_none() {
+    if find_file(&dir, &program).is_none() {
         on(Event::Note(format!("Downloading engine {name} from {}", opts.repo)));
         let fetch = |file: &str, to: &Path| {
             on(Event::File(file.to_string()));
@@ -356,8 +412,7 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         let main_archive = tmp.join(&picked.main);
         fetch(&picked.main, &main_archive)?;
         extract(&main_archive, &half).with_context(|| format!("cannot unpack {}", picked.main))?;
-        let server = find_file(&half, server_file_name())
-            .ok_or_else(|| anyhow!("{} has no {}", picked.main, server_file_name()))?;
+        let server = find_file(&half, &program).ok_or_else(|| anyhow!("{} has no {program}", picked.main))?;
         if let Some(rt) = &picked.runtime {
             let rt_archive = tmp.join(rt);
             fetch(rt, &rt_archive)?;
@@ -372,12 +427,14 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         std::fs::rename(&half, &dir).with_context(|| format!("cannot write {}", dir.display()))?;
         std::fs::remove_dir_all(&tmp).ok();
     }
-    let server = find_file(&dir, server_file_name()).context("engine has no server binary")?;
-    probe(&server)?;
-    let entry = EngineEntry { server, tag, source: opts.repo.clone(), fetched_unix: now_unix() };
+    let server = find_file(&dir, &program).context("engine has no server binary")?;
+    if opts.kind == Kind::Llama {
+        probe(&server)?;
+    }
+    let entry = EngineEntry { kind: opts.kind, server, tag, source: opts.repo.clone(), fetched_unix: now_unix() };
     *cfg = Config::update(|c| {
         c.engines.insert(name.clone(), entry);
-        c.engine = Some(name.clone());
+        c.use_engine(opts.kind, Some(name.clone()));
     })?;
     Ok(name)
 }
@@ -385,8 +442,8 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
 /// Register a build that is already on disk (a folder or the server binary itself).
 pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String> {
     let server = if path.is_dir() {
-        find_file(path, server_file_name())
-            .ok_or_else(|| anyhow!("no {} under {}", server_file_name(), path.display()))?
+        let program = Kind::Llama.file_name();
+        find_file(path, &program).ok_or_else(|| anyhow!("no {program} under {}", path.display()))?
     } else {
         path.to_path_buf()
     };
@@ -396,8 +453,9 @@ pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String
         paths::slug(&server.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy())
     });
     *cfg = Config::update(|c| {
-        c.engines
-            .insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into(), fetched_unix: 0 });
+        let kind = Kind::Llama;
+        let entry = EngineEntry { kind, server, tag: "local".into(), source: "local".into(), fetched_unix: 0 };
+        c.engines.insert(name.clone(), entry);
         c.engine = Some(name.clone());
     })?;
     Ok(name)
@@ -412,15 +470,23 @@ pub fn remove(cfg: &mut Config, name: &str) -> Result<()> {
         std::fs::remove_dir_all(&dir).with_context(|| format!("cannot delete {}", dir.display()))?;
     }
     *cfg = Config::update(|c| {
-        c.engines.remove(name);
-        if c.engine.as_deref() == Some(name) {
-            c.engine = c.engines.keys().next_back().cloned();
+        let Some(gone) = c.engines.remove(name) else { return };
+        if c.engine_of(gone.kind).is_none() {
+            let other = c.engines.iter().rfind(|(_, e)| e.kind == gone.kind).map(|(name, _)| name.clone());
+            c.use_engine(gone.kind, other);
         }
     })?;
     Ok(())
 }
 
-/// The active engine, installing the newest llama.cpp build first when there is none.
+/// Whether FLYX can run here: it is made for NVIDIA cards, and needs a driver that knows CUDA 13.
+pub fn flyx_runs_on(gpu: Option<&gpu::Gpu>) -> bool {
+    const DRIVER: u32 = 580;
+    let driver = gpu.and_then(|g| g.driver.split('.').next()?.parse::<u32>().ok());
+    cfg!(all(target_arch = "x86_64", not(target_os = "macos"))) && driver.is_some_and(|d| d >= DRIVER)
+}
+
+/// The active llama.cpp, installing the newest build first when there is none.
 pub fn active(cfg: &mut Config, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<(String, EngineEntry)> {
     if let Some(name) = &cfg.engine
         && let Some(e) = cfg.engines.get(name)
@@ -443,6 +509,7 @@ mod tests {
     #[test]
     fn a_newer_build_is_found_and_proposed_once_the_one_in_use_is_a_week_old() {
         let engine = EngineEntry {
+            kind: Kind::Llama,
             server: PathBuf::new(),
             tag: "b9999".into(),
             source: DEFAULT_REPO.into(),
@@ -454,13 +521,16 @@ mod tests {
         assert_eq!(found("b10000", 1), Some(false));
         assert_eq!(found("b10000", 7), Some(true));
         assert_eq!(found("v2.0.0", 30), None);
+        let flyx = EngineEntry { kind: Kind::Flyx, tag: "v0.4.9".into(), ..engine.clone() };
+        assert!(newer_than(&flyx, "v0.4.10", 0).is_some() && newer_than(&flyx, "v0.4.9", 0).is_none());
     }
 
     #[test]
     fn removing_an_engine_deletes_only_its_own_folder() {
         let home = std::env::temp_dir().join(format!("ember-remove-engine-{}", std::process::id()));
         paths::test_home::set(Some(home.clone()));
-        let entry = |server| EngineEntry { server, tag: "t".into(), source: "s".into(), fetched_unix: 0 };
+        let entry =
+            |server| EngineEntry { kind: Kind::Llama, server, tag: "t".into(), source: "s".into(), fetched_unix: 0 };
         let own = paths::engines_dir().join("b1-cuda");
         std::fs::create_dir_all(&own).unwrap();
         let mut cfg = Config::update(|c| {

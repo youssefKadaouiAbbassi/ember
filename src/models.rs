@@ -104,6 +104,7 @@ pub fn with_companions(
         draft: drafter.filter(|_| drafts),
         images: Some(reads),
         drafter: Some(drafts),
+        engine: Some(model.engine.unwrap_or(cfg.defaults.engine)),
         ctx: model.ctx.or(cfg.defaults.ctx).filter(|ctx| *ctx != AUTO_CTX),
         ..model.clone()
     }
@@ -213,6 +214,8 @@ pub fn add(
             ctx: old.as_ref().and_then(|m| m.ctx),
             images,
             drafter,
+            engine: old.as_ref().and_then(|m| m.engine),
+            race: old.as_ref().and_then(|m| m.race.clone()),
             last_tps: old.as_ref().and_then(|m| m.last_tps),
             extra_args: old.map_or_default(|m| m.extra_args),
         };

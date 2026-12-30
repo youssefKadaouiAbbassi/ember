@@ -28,8 +28,9 @@
 </p>
 
 ember is a small desktop app that downloads language models from Hugging Face and runs them on your graphics card with
-[llama.cpp](https://github.com/ggml-org/llama.cpp). It gives you a local address that opencode, or any program that works
-with the OpenAI API, can use. When you press Stop, the GPU memory is free again.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) or [FLYX](https://github.com/enwove/flyx), whichever is faster for that
+model on your PC. It gives you a local address that opencode, or any program that works with the OpenAI API, can use. When
+you press Stop, the GPU memory is free again.
 
 ## Download
 
@@ -52,6 +53,11 @@ Start.
 - **Knows what fits.** ember reads your GPU memory, hides the versions of a model that do not fit and marks the best one.
 - **Runs some models bigger than your GPU.** Models made of "experts" (MoE) can keep part of themselves in normal RAM and
   stay fast. ember sees which ones can, tells you before you download, and sets it up by itself.
+- **The faster engine, by measurement.** On NVIDIA cards ember runs a model once on llama.cpp and once on FLYX and keeps the
+  faster one. On an RTX 4060 Ti a Qwen4 model went from [39 to 97 tokens per second](docs/performance.md#llamacpp-or-flyx).
+  You can also choose the engine yourself, for all models or for one.
+- **Finds good models.** Links to what is popular on Hugging Face and to leaderboards, set to your graphics card where
+  the site can do that.
 - **Fast without setup.** It guesses text that is already in the chat, and uses a small helper model (a drafter) where
   one exists. ember can test the drafters there are and keep the best one for your GPU. [Editing code ran up to 10 times faster](docs/performance.md) in our measurements.
 - **As much context as you have room for.** Auto picks the largest context that fits at that moment, from 16K to 128K.
@@ -60,7 +66,7 @@ Start.
   spills into slow system RAM.
 - **Your limits.** Set the most GPU memory a model may take. What ember recommends, and how much of a big model goes to
   normal RAM, follow it. A model that cannot run is not started; ember says what is missing.
-- **One default, own choices.** Context, drafter and images are set once for all models, and each model can differ.
+- **One default, own choices.** Context, drafter, images and engine are set once for all models, and each model can differ.
 - **Ready for opencode.** A started model shows up in opencode by itself, with an agent that asks before it runs commands
   or edits files.
 - **Images too.** Models that can read images accept them.
@@ -91,7 +97,7 @@ curl http://127.0.0.1:9931/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
-There is also a simple chat page at `http://127.0.0.1:9931`.
+There is also a simple chat page at `http://127.0.0.1:9931` when the model runs on llama.cpp.
 
 ## Documentation
 
@@ -122,8 +128,8 @@ cargo deny check
 
 ## Built with
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) runs the models and [Rune](https://github.com/anomalyco/rune) draws the
-window.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) and [FLYX](https://github.com/enwove/flyx) run the models and
+[Rune](https://github.com/anomalyco/rune) draws the window.
 
 ## Licence
 

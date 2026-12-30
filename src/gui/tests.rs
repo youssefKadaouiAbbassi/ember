@@ -8,7 +8,7 @@ use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
 use crate::memory::{MemoryReport, Part};
-use crate::paths::{AUTO_CTX, Defaults, State};
+use crate::paths::{AUTO_CTX, Choice, Defaults, Kind, State};
 use crate::run::{Started, Stopped};
 use crate::server::{Live, Settings, Spec, Vision};
 use crate::update::Release;
@@ -60,6 +60,8 @@ fn info(name: &str) -> ModelInfo {
         experts: false,
         family: None,
         measured_mib: None,
+        engine: Choice::Auto,
+        race: None,
         drafter_bytes: 1_500_000_000,
         ctx: None,
         auto_ctx: Some(65536),
@@ -76,6 +78,7 @@ fn card(used_mib: u64) -> Gpu {
 
 fn engine(model: &str) -> State {
     State {
+        kind: Kind::Llama,
         born: None,
         pid: 42,
         port: 9931,
@@ -99,6 +102,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
     Snapshot {
         models: vec![info("A"), info("B")],
         engine: Some("b13681".into()),
+        flyx: None,
         gpu: Some(card(if running.is_some() { 15146 } else { 1057 })),
         running: running.map(engine),
         prefs: Prefs { safety_mib: 512, ..Prefs::default() },
@@ -120,6 +124,7 @@ fn reading(running: Option<&str>, live: Option<Live>, shared_mib: Option<u64>) -
 
 fn started(model: &str) -> Box<Started> {
     Box::new(Started {
+        about_engine: None,
         state: engine(model),
         settings: Settings { ctx: 65536, kv: "f16".into(), spec: Spec::Draft, vision: Vision::Off },
         measured: None,
@@ -184,10 +189,10 @@ fn a_start_shows_its_steps_and_then_runs() {
 #[test]
 fn the_engine_is_named_as_soon_as_the_first_start_fetched_it() {
     let (mut s, _, now) = app();
-    s.engine = None;
+    s.llama.name = None;
     s.press_start("A", false);
     s.apply(Msg::Started(started("A")), now);
-    assert_eq!(s.engine.as_deref(), Some("b13681"));
+    assert_eq!(s.llama.name.as_deref(), Some("b13681"));
 
     let (mut s, jobs, now) = app();
     s.press_start("A", false);
@@ -662,10 +667,14 @@ impl Core for FakeCore {
         self.call(format!("prefs {:?}", prefs.vram_cap_mib));
         Ok(())
     }
-    fn newer_engine(&self) -> Result<Option<Newer>> {
+    fn compare_again(&self, model: &str) -> Result<()> {
+        self.call(format!("compare {model}"));
+        Ok(())
+    }
+    fn newer_engine(&self, _: Kind) -> Result<Option<Newer>> {
         Ok(Some(Newer { tag: "b2".into(), due: true }))
     }
-    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {
+    fn update_engine(&self, _: Kind, on: &dyn Fn(Event)) -> Result<String> {
         on(Event::Progress { done: 1, total: 2 });
         Ok("b2-cuda".into())
     }
@@ -732,10 +741,11 @@ fn a_start_job_forwards_events_then_the_result() {
             Msg::Event(Event::Step(Step::LoadingModel)),
             Msg::Event(Event::Step(Step::Ready)),
             Msg::Started(_),
-            Msg::Say(_)
+            Msg::Say(_),
+            Msg::Snapshot(_)
         ]
     ));
-    assert_eq!(*core.calls.lock().unwrap(), ["start A true", "link A"]);
+    assert_eq!(*core.calls.lock().unwrap(), ["start A true", "link A", "snapshot"]);
 }
 
 #[test]
@@ -779,9 +789,9 @@ fn every_other_job_ends_in_a_message() {
     assert!(matches!(run(&core, choice)[..], [Msg::Snapshot(_)]));
     let prefs = Prefs { vram_cap_mib: Some(8192), ..Prefs::default() };
     assert!(matches!(run(&core, Job::SetPrefs(prefs))[..], [Msg::Snapshot(_)]));
-    let fetched = run(&core, Job::UpdateEngine);
+    let fetched = run(&core, Job::UpdateEngine(Kind::Llama));
     assert!(
-        matches!(&fetched[..], [Msg::FetchingEngine(_), Msg::EngineUpdated(Ok(_)), Msg::Snapshot(_)]),
+        matches!(&fetched[..], [Msg::FetchingEngine(..), Msg::EngineUpdated(_, Ok(_)), Msg::Snapshot(_)]),
         "{fetched:?}"
     );
     assert_eq!(
@@ -1071,7 +1081,17 @@ fn the_empty_state_offers_add_and_find() {
     assert_eq!(rt.state.page, Page::Add);
     rt.frame(1.0 / 60.0);
     rt.click("browse:trending");
-    assert_eq!(rt.take_url_requests(), ["https://huggingface.co/models?library=gguf&sort=trending"]);
+    let trending = "https://huggingface.co/models?library=gguf&sort=trending&hardware=rtx-4080-super-16gb";
+    assert_eq!(rt.take_url_requests(), [trending]);
+    rt.click("browse:best-fitting");
+    assert_eq!(rt.take_url_requests(), ["https://localaimoa.com/en/models?cat=text&fit=1&mem=16"]);
+    // a card nobody could read filters nothing
+    rt.state.gpu = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.click("browse:trending-heretic");
+    let heretic = "https://huggingface.co/models?library=gguf&sort=trending&search=heretic";
+    assert_eq!(rt.take_url_requests(), [heretic]);
 }
 
 #[test]
@@ -1456,7 +1476,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 38);
+    assert_eq!(scenes::ALL.len(), 40);
 }
 
 #[test]
@@ -2107,7 +2127,7 @@ fn a_model_follows_the_defaults_until_it_has_a_choice_of_its_own() {
     let started = || crate::models::resolve(&mut crate::paths::Config::load().unwrap(), None).unwrap();
     assert!(shown().drafter.is_some() && started().draft.is_some());
 
-    let defaults = Defaults { ctx: Some(4096), images: true, drafter: false };
+    let defaults = Defaults { ctx: Some(4096), images: true, drafter: false, engine: Choice::Llama };
     RealCore.set_prefs(&Prefs { defaults, vram_cap_mib: Some(8192), safety_mib: 1024, ..Prefs::default() }).unwrap();
     let prefs = RealCore.snapshot().unwrap().prefs;
     assert_eq!((prefs.vram_cap_mib, prefs.safety_mib), (Some(8192), 1024));
@@ -2208,16 +2228,16 @@ fn the_settings_page_changes_what_counts_for_all_models() {
     rt.frame(1.0 / 60.0);
     rt.click("open-models");
     assert_eq!(rt.take_path_requests().len(), 1);
-    rt.click("update-engine");
+    rt.click("update-engine:llama-server");
     rt.click("check-update");
-    assert!(matches!(&jobs.take()[..], [Job::LookForEngine, Job::LookForUpdate]));
+    assert!(matches!(&jobs.take()[..], [Job::LookForEngine(Kind::Llama), Job::LookForUpdate]));
 }
 
 /// The owner on 2026-12-30: "The engine part still shows update even tho it was just updated".
 #[test]
 fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
     let (mut s, jobs, now) = app();
-    s.engine = Some("b1-cuda".into());
+    s.llama.name = Some("b1-cuda".into());
     let mut rt = window(s);
     let show = |rt: &mut Runtime<AppState>, page, msg| {
         rt.state.show_page(page);
@@ -2225,7 +2245,7 @@ fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     };
-    let newer = |due| Msg::EngineLooked(Ok(Some(Newer { tag: "b2".into(), due })));
+    let newer = |due| Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due })));
     // most days there is a newer build: only the settings say so, until the one in use is old
     show(&mut rt, Page::Home, newer(false));
     assert!(rt.find("update-engine").is_none());
@@ -2233,18 +2253,18 @@ fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
     assert_shows(&rt, "Update to b2");
     show(&mut rt, Page::Home, newer(true));
     rt.click("update-engine");
-    rt.state.update_engine();
-    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine]));
-    show(&mut rt, Page::Home, Msg::FetchingEngine(Event::Progress { done: 1, total: 2 }));
-    assert_shows(&rt, "Updating engine, 50%");
+    rt.state.update_engine(Kind::Llama);
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine(Kind::Llama)]));
+    show(&mut rt, Page::Home, Msg::FetchingEngine(Kind::Llama, Event::Progress { done: 1, total: 2 }));
+    assert_shows(&rt, "Updating llama.cpp, 50%");
     // a look that ends meanwhile changes nothing
     show(&mut rt, Page::Settings, newer(true));
     assert_shows(&rt, "Updating, 50%");
-    show(&mut rt, Page::Settings, Msg::EngineUpdated(Err("offline".into())));
+    show(&mut rt, Page::Settings, Msg::EngineUpdated(Kind::Llama, Err("offline".into())));
     assert_shows(&rt, "Update to b2");
-    rt.state.engine = Some("b2-cuda".into());
-    show(&mut rt, Page::Settings, Msg::EngineUpdated(Ok("b2-cuda".into())));
-    assert_shows(&rt, "llama.cpp b2, the newest");
+    rt.state.llama.name = Some("b2-cuda".into());
+    show(&mut rt, Page::Settings, Msg::EngineUpdated(Kind::Llama, Ok("b2-cuda".into())));
+    assert_shows(&rt, "b2, the newest");
     assert_shows(&rt, "Check for updates");
 }
 
@@ -2255,12 +2275,15 @@ fn ember_looks_for_updates_every_few_hours_but_not_while_it_updates_itself() {
     assert!(super::look_due(None, now) && !super::look_due(Some(now), hours(5).unwrap()));
     assert!(super::look_due(Some(now), hours(6).unwrap()));
     s.look_for_updates();
-    assert!(matches!(&jobs.take()[..], [Job::LookForUpdate, Job::LookForEngine]));
+    assert!(matches!(
+        &jobs.take()[..],
+        [Job::LookForUpdate, Job::LookForEngine(Kind::Llama), Job::LookForEngine(Kind::Flyx)]
+    ));
     s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     s.press_update();
     jobs.take();
     s.look_for_updates();
-    assert!(matches!(&jobs.take()[..], [Job::LookForEngine]));
+    assert!(matches!(&jobs.take()[..], [Job::LookForEngine(_), Job::LookForEngine(_)]));
 }
 
 #[test]
@@ -2327,7 +2350,7 @@ fn a_drafter_inside_a_model_has_its_switch_too() {
 #[test]
 fn a_download_starts_from_the_defaults() {
     let (mut s, _, now) = app();
-    s.prefs.defaults = Defaults { ctx: None, images: false, drafter: false };
+    s.prefs.defaults = Defaults { ctx: None, images: false, drafter: false, engine: Choice::Auto };
     s.show_page(Page::Add);
     s.link = rune::TextEdit::new(REPO);
     s.look_up();
@@ -2358,4 +2381,91 @@ fn a_context_that_is_the_most_a_model_can_have_is_among_those_offered() {
     assert_eq!(AppState::contexts(&m), [8192, 16_384, 32_768, 40_960]);
     m.max_ctx = Some(1 << 20);
     assert_eq!(AppState::contexts(&m).last(), Some(&262_144));
+}
+
+/// FLYX runs on NVIDIA cards only, so not on a Mac.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+mod second_engine {
+    use super::*;
+
+    fn with_driver(driver: &str) -> Gpu {
+        Gpu { driver: driver.into(), ..card(1057) }
+    }
+
+    #[test]
+    fn the_engine_is_chosen_for_all_models_and_for_one() {
+        let (mut s, jobs, _) = app();
+        s.gpu = Some(with_driver("591.44"));
+        s.show_page(Page::Settings);
+        let mut rt = window(s);
+        rt.click("default-engine:2");
+        assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.defaults.engine == Choice::Flyx));
+        rt.state.show_page(Page::Home);
+        rt.state.over = Over::Options;
+        rt.state.models[0].race = Some((Kind::Flyx, "FLYX, 97 tok/s".into()));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.click("engine:1");
+        assert!(matches!(&jobs.take()[..], [Job::Choose { own: Own::Engine(Some(Choice::Llama)), .. }]));
+        assert_shows(&rt, "Auto uses FLYX, 97 tok/s.");
+        rt.click("compare-again");
+        assert!(matches!(&jobs.take()[..], [Job::CompareAgain(model)] if model == "A"));
+    }
+
+    #[test]
+    fn a_pc_that_cannot_run_flyx_shows_no_choice() {
+        let (mut s, _, _) = app();
+        s.gpu = Some(with_driver("572.16"));
+        s.show_page(Page::Settings);
+        let rt = window(s);
+        assert!(rt.find("default-engine:0").is_none() && rt.find("update-engine:flyx").is_none());
+    }
+
+    /// The owner on 2026-12-30: "I don't see a place to update flix".
+    #[test]
+    fn a_newer_flyx_is_offered_by_itself_and_in_the_settings() {
+        let (mut s, jobs, now) = app();
+        s.gpu = Some(with_driver("591.44"));
+        s.flyx.name = Some("flyx-0.4.3".into());
+        let found = Some(Newer { tag: "v0.4.4".into(), due: true });
+        s.apply(Msg::EngineLooked(Kind::Flyx, Ok(found)), now);
+        let mut rt = window(s);
+        assert_shows(&rt, "Update FLYX");
+        rt.state.show_page(Page::Settings);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_shows(&rt, "0.4.3");
+        rt.click("update-engine:flyx");
+        assert!(matches!(&jobs.take()[..], [Job::UpdateEngine(Kind::Flyx)]));
+        rt.state.apply(Msg::EngineUpdated(Kind::Flyx, Ok("flyx-0.4.4".into())), now);
+        assert_eq!(rt.state.notice.as_deref(), Some("Updated to FLYX 0.4.4."));
+        assert_eq!(rt.state.llama.update, Update::Unknown);
+    }
+
+    #[test]
+    fn the_shown_engine_is_the_one_the_model_runs_on() {
+        let (mut s, _, _) = app();
+        s.gpu = Some(with_driver("591.44"));
+        s.flyx.name = Some("flyx-0.4.3".into());
+        assert_eq!(s.shown_engine(), Some("b13681"));
+        s.models[0].race = Some((Kind::Flyx, String::new()));
+        assert_eq!(s.shown_engine(), Some("flyx-0.4.3"));
+        s.models[0].engine = Choice::Llama;
+        assert_eq!(s.shown_engine(), Some("b13681"));
+    }
+}
+
+#[test]
+fn a_comparison_can_be_skipped_and_the_start_goes_on() {
+    let (mut s, jobs, now) = app();
+    s.press_start("A", false);
+    let Some(Job::Start { cancel, .. }) = jobs.take().pop() else { panic!("no start") };
+    s.skip_comparison();
+    assert!(!cancel.is_cancelled(), "nothing is compared yet");
+    s.apply(Msg::Event(Event::Step(Step::ComparingEngines { at: 1, of: 2 })), now);
+    let mut rt = window(s);
+    assert_shows(&rt, "In use");
+    rt.click("skip-comparison");
+    assert!(cancel.take_skip() && !cancel.is_cancelled());
+    assert!(matches!(rt.state.run, Run::Starting { .. }));
 }

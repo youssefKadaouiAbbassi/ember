@@ -5,7 +5,7 @@
 use crate::paths::Config;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,26 @@ pub struct Gpu {
 impl Gpu {
     pub fn free_mib(&self) -> u64 {
         self.total_mib.saturating_sub(self.used_mib)
+    }
+
+    /// What is printed on its box: drivers report a little less.
+    pub fn total_gb(&self) -> u64 {
+        (self.total_mib + 512) / 1024
+    }
+
+    /// The card as Hugging Face's listings name it, like `rtx-4080-super-16gb`. One it does not know is
+    /// left out of the listing's filters there.
+    pub fn on_hugging_face(&self) -> Option<String> {
+        const NOISE: [&str; 8] = ["nvidia", "geforce", "amd", "radeon", "intel", "intel(r)", "graphics", "gpu"];
+        // `AMD Radeon RX 7800 XT (RADV NAVI32)`
+        let name = self.name.to_lowercase();
+        let name = name.split(" (").next().unwrap_or(&name);
+        let words = name.split_whitespace().map(|w| if w == "arc(tm)" { "arc" } else { w });
+        let words: Vec<&str> = words.filter(|w| !NOISE.contains(w)).collect();
+        words
+            .iter()
+            .any(|w| w.contains(|c: char| c.is_ascii_digit()))
+            .then(|| format!("{}-{}gb", words.join("-"), self.total_gb()))
     }
 }
 
@@ -86,7 +106,18 @@ fn nvidia(index: u32) -> Option<Gpu> {
 /// The memory of a Mac, which its GPU shares. What the GPU may not have counts as in use.
 fn mac() -> Option<Gpu> {
     let (total, available) = ram_mib()?;
-    Some(shared_with_gpu(total, available))
+    Some(Gpu { name: chip(), ..shared_with_gpu(total, available) })
+}
+
+/// The processor's name, `Apple M4 Max`: on a Mac the GPU is a part of it.
+fn chip() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    let read = || {
+        let mut sys = sysinfo::System::new().ok()?;
+        sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
+        Some(sys.cpus().first()?.brand().to_string())
+    };
+    NAME.get_or_init(|| read().unwrap_or_else(|| "Apple GPU".into())).clone()
 }
 
 /// All normal RAM and what programs can still have of it, in MiB.
@@ -99,7 +130,7 @@ fn ram_mib() -> Option<(u64, u64)> {
 /// macOS lets the GPU have two thirds of the memory, three quarters on a Mac with more than 36 GB.
 fn shared_with_gpu(total_mib: u64, available_mib: u64) -> Gpu {
     let most = if total_mib > 36 * 1024 { total_mib / 4 * 3 } else { total_mib / 3 * 2 };
-    Gpu { name: "Apple GPU".into(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
+    Gpu { name: String::new(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
 }
 
 /// Normal RAM (MiB) that programs can still have. 0 on a Mac, where the card takes from the same memory.
@@ -265,6 +296,24 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hugging_face_is_told_which_card_this_is() {
+        let slug = |name: &str, total_mib| {
+            Gpu { name: name.into(), total_mib, used_mib: 0, driver: String::new() }.on_hugging_face()
+        };
+        for (name, mib, there) in [
+            ("NVIDIA GeForce RTX 4080 SUPER", 16376, "rtx-4080-super-16gb"),
+            ("NVIDIA GeForce RTX 4060 Ti", 8188, "rtx-4060-ti-8gb"),
+            ("NVIDIA GeForce RTX 4090 Laptop GPU", 16376, "rtx-4090-laptop-16gb"),
+            ("AMD Radeon RX 7900 XTX (RADV NAVI31)", 24560, "rx-7900-xtx-24gb"),
+            ("Intel(R) Arc(tm) B580 Graphics (BMG G21)", 12216, "arc-b580-12gb"),
+            ("Apple M4 Max", 36 << 10, "apple-m4-max-36gb"),
+        ] {
+            assert_eq!(slug(name, mib).as_deref(), Some(there));
+        }
+        assert_eq!(slug("AMD Radeon Graphics", 512), None);
+    }
 
     #[test]
     fn parses_nvidia_smi_csv() {

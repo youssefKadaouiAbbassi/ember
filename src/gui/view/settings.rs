@@ -1,9 +1,9 @@
 //! The settings page: what counts for all models, the graphics card, and ember itself.
 
-use super::group::{button, contexts, figures, heading, panel, quiet, rows, segments, setting};
+use super::group::{button, contexts, engines, figures, heading, panel, quiet, rows, segments, setting};
 use super::{update_button, update_engine_button};
 use crate::gui::state::{AppState, Update, engine_words, gb};
-use crate::paths::Defaults;
+use crate::paths::{Defaults, Kind};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Slider, Switch};
 
@@ -15,16 +15,20 @@ const KEPT: [(u64, &str); 3] = [(512, "0.5 GB"), (1024, "1 GB"), (2048, "2 GB")]
 const LEAST_GB: u64 = 2;
 
 pub fn page(s: &AppState, k: &Kit) -> El {
-    let defaults = "Every model follows these from its next start, unless you choose something else in its own menu.";
+    let about = "Every model follows these from its next start, unless you choose something else in its own menu.";
     let card = "For all models, from their next start. What ember recommends follows it.";
+    let choice = s.has_flyx().then(|| engine_choice(s, k));
+    let defaults = [context(s, k), drafter(s, k), images(s, k)].into_iter().chain(choice);
+    let flyx = s.has_flyx().then(|| engine(s, Kind::Flyx, k));
+    let ember = [version(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx).chain([folder(s, k)]);
     let groups = col()
         .w_full()
         .max_w(560.0)
         .gap(24.0)
         .pb(24.0)
-        .child(group("Defaults for all models", Some(defaults), [context(s, k), drafter(s, k), images(s, k)], k))
+        .child(group("Defaults for all models", Some(about), defaults, k))
         .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k))
-        .child(group("ember", None, [version(s, k), engine(s, k), folder(s, k)], k));
+        .child(group("ember", None, ember, k));
     col()
         .key("settings")
         .w_full()
@@ -44,7 +48,7 @@ fn group(name: &str, about: Option<&str>, lines: impl IntoIterator<Item = El>, k
 fn context(s: &AppState, k: &Kit) -> El {
     let set = |s: &mut AppState, ctx: Option<u32>| s.change_prefs(|p| p.defaults.ctx = ctx, true);
     let pick = contexts("default-ctx", CONTEXTS.to_vec(), s.prefs.defaults.ctx, 270.0, set, k);
-    setting("Context", Some("How much of a chat is kept in mind. Auto takes what fits."), pick, k)
+    setting("Context", Some("How much is kept in mind. Auto: what fits"), pick, k)
 }
 
 fn drafter(s: &AppState, k: &Kit) -> El {
@@ -55,6 +59,12 @@ fn drafter(s: &AppState, k: &Kit) -> El {
 fn images(s: &AppState, k: &Kit) -> El {
     let about = "Models that can read images do. Uses normal RAM";
     switch("default-images", "Images", about, s.prefs.defaults.images, |d, on| d.images = on, k)
+}
+
+fn engine_choice(s: &AppState, k: &Kit) -> El {
+    let set = |s: &mut AppState, engine| s.change_prefs(|p| p.defaults.engine = engine, true);
+    let pick = engines("default-engine", s.prefs.defaults.engine, 230.0, set, k);
+    setting("Engine", Some("Auto tries both once and keeps the faster"), pick, k)
 }
 
 fn switch(key: &str, name: &str, about: &str, on: bool, set: fn(&mut Defaults, bool), k: &Kit) -> El {
@@ -98,13 +108,18 @@ fn kept(s: &AppState, k: &Kit) -> El {
 }
 
 fn version(s: &AppState, k: &Kit) -> El {
-    let control = update_control(&s.update, |newer| update_button(s, newer), AppState::press_look_for_update);
+    let control =
+        update_control(&s.update, |newer| update_button(s, newer), |s: &mut AppState| s.press_look_for_update());
     let now = known(env!("CARGO_PKG_VERSION"), &s.update);
     setting("Version", Some(&now), control.build(k).key("check-update"), k)
 }
 
 /// The button for a newer version: to look for one, and to take it once there is one.
-fn update_control<T>(update: &Update<T>, take: impl Fn(&T) -> Button, look: fn(&mut AppState)) -> Button {
+fn update_control<T>(
+    update: &Update<T>,
+    take: impl Fn(&T) -> Button,
+    look: impl Fn(&mut AppState) + 'static,
+) -> Button {
     match update {
         Update::Unknown | Update::Newest => button("Check for updates", ButtonVariant::Neutral).on_press(look),
         Update::Looking => button("Checking", ButtonVariant::Neutral).disabled(true),
@@ -121,17 +136,24 @@ fn known<T>(version: &str, update: &Update<T>) -> String {
     format!("{version}{newest}")
 }
 
-fn engine(s: &AppState, k: &Kit) -> El {
-    let Some(engine) = s.engine.as_deref() else {
-        return setting("Engine", Some("Fetched with the first start"), el(), k);
+fn engine(s: &AppState, kind: Kind, k: &Kit) -> El {
+    let engine = s.engine(kind);
+    let Some(name) = engine.name.as_deref() else {
+        let when = match kind {
+            Kind::Llama => "The engine. Fetched with the first start",
+            Kind::Flyx => "A second engine, faster with some models. Fetched when it is first tried",
+        };
+        return setting(kind.name(), Some(when), el(), k);
     };
     let control = update_control(
-        &s.engine_update,
-        |newer| update_engine_button(&format!("Update to {}", newer.tag)),
-        AppState::press_look_for_engine,
+        &engine.update,
+        |newer| update_engine_button(&format!("Update to {}", newer.tag), kind),
+        move |s: &mut AppState| s.press_look_for_engine(kind),
     );
-    let now = known(&engine_words(engine), &s.engine_update);
-    setting("Engine", Some(&now), control.build(k).key("update-engine"), k)
+    let words = engine_words(name);
+    let version = words.trim_start_matches(kind.name()).trim();
+    let key = format!("update-engine:{}", kind.program());
+    setting(kind.name(), Some(&known(version, &engine.update)), control.build(k).key(key), k)
 }
 
 fn folder(s: &AppState, k: &Kit) -> El {

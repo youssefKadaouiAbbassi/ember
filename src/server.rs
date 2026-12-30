@@ -2,11 +2,12 @@
 
 use crate::engine::Caps;
 use crate::events::Cancel;
-use crate::paths::{self, ModelEntry, State};
-use crate::{gguf, hf};
+use crate::paths::{self, Kind, ModelEntry, State};
+use crate::{flyx, gguf, hf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -234,16 +235,23 @@ pub fn build_args(
     Ok(a)
 }
 
-/// Start llama-server. `alone`: it keeps running after ember exits and has no window; otherwise
+/// Start an engine. `alone`: it keeps running after ember exits and has no window; otherwise
 /// Ctrl+C in the terminal ends it together with ember.
-pub fn spawn(server: &Path, args: &[String], log: &Path, gpu_index: u32, alone: bool) -> Result<Child> {
+pub fn spawn(
+    server: &Path,
+    args: &[String],
+    env: &[(&str, OsString)],
+    log: &Path,
+    gpu_index: u32,
+    alone: bool,
+) -> Result<Child> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let out = std::fs::File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
     let dir = server.parent().unwrap_or(Path::new("."));
     let mut cmd = if alone { crate::proc::command(server) } else { crate::proc::interactive(server) };
-    cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    cmd.args(args).envs(env.iter().cloned()).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     if gpu_index > 0 {
         // the card whose memory ember reads, numbered the way nvidia-smi does
         cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID").env("CUDA_VISIBLE_DEVICES", gpu_index.to_string());
@@ -367,10 +375,18 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
         busy: slot["is_processing"].as_bool().unwrap_or(false),
     })
 }
-/// Ask the running engine. `None` when it does not answer in 2 s or says something else.
-pub fn live(port: u16) -> Option<Live> {
-    let mut resp = crate::http::local_agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?;
-    parse_slots(&resp.body_mut().read_json::<Value>().ok()?)
+/// Asks the running engine what it does now, and how fast its last answer was. Nothing when it does not
+/// answer in 2 s or says something else.
+pub fn now(engine: &State) -> (Option<Live>, Option<f64>) {
+    match engine.kind {
+        Kind::Llama => (slots(engine.port).as_ref().and_then(parse_slots), last_speed(&engine.log)),
+        Kind::Flyx => {
+            flyx::status(engine.port).map_or((None, None), |page| (flyx::live(&page), flyx::last_speed(&page)))
+        }
+    }
+}
+fn slots(port: u16) -> Option<Value> {
+    crate::http::local_agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?.body_mut().read_json().ok()
 }
 /// Turns successive `Live` samples into tokens per second.
 #[derive(Default)]
@@ -452,7 +468,10 @@ fn system_with(pids: Option<&[Pid]>) -> Result<System> {
 }
 
 fn is_server(exe: Option<&Path>) -> bool {
-    exe.and_then(|p| p.file_stem()).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("llama-server"))
+    exe.and_then(|p| p.file_stem()).is_some_and(|n| {
+        let n = n.to_string_lossy();
+        [Kind::Llama, Kind::Flyx].iter().any(|kind| n.eq_ignore_ascii_case(kind.program()))
+    })
 }
 
 /// When a process started, in seconds since 1970. With its number this names one process for good.
@@ -486,7 +505,7 @@ pub fn running() -> Option<State> {
     Some(state)
 }
 
-/// Stop the llama-server ember started, and those of its own engines a crash left behind. A server
+/// Stop the engine ember started, and those of its own engines a crash left behind. A server
 /// the user runs from an engine that was only added is not touched. Returns their PIDs.
 pub fn stop_all() -> Result<Vec<u32>> {
     let engines = paths::engines_dir();
@@ -561,6 +580,7 @@ mod tests {
         let child = crate::proc::command("sleep").arg("60").spawn().unwrap();
         let pid = child.id();
         let state = |born| State {
+            kind: Kind::Llama,
             pid,
             born,
             port: 1,

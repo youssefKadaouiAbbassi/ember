@@ -61,6 +61,22 @@ the free RAM holds the whole file and 4 GB more, and the engine has `--moe-cache
 at about 2,200 tokens per second that way, against about 770 without. When no context is chosen, these models get 64K: more
 would push experts off the GPU. Not measured on Windows, nor with AMD or Intel graphics.
 
+## llama.cpp or FLYX
+
+On NVIDIA cards ember starts a model once on each engine, with the same context, and asks both the same three things: some code, a
+talk, and a question about a long text. FLYX is kept when it is at least 25% faster over all three, uses a tool correctly, and leaves
+3 GB of normal RAM free. Otherwise the model stays on llama.cpp, and the model's menu says why.
+
+Qwen4 35B-A3B, file `UD-IQ3_XXS`, on an RTX 4060 Ti 16 GB with Linux, 64K context, llama.cpp b13810 and FLYX 0.4.3:
+
+| Engine | Tokens per second in two comparisons |
+| --- | --- |
+| llama.cpp | 39 and 41 |
+| FLYX | 97 and 108 |
+
+FLYX 0.4.3 cannot open Muse Glimmer 1.5 (`IQ3_S`), so that model stays on llama.cpp. FLYX took 15 to 17 GB of normal RAM for the
+Qwen4 file above. Not tried on Windows; when FLYX does not start there, ember starts llama.cpp and says so.
+
 ## How `ember tune` decides
 
 Each line of `ember tune` is one real load of the model followed by a fixed test (a code-writing answer and a

@@ -6,11 +6,11 @@ use crate::events::{Cancel, Event};
 use crate::gguf;
 use crate::gpu::{self, Gpu};
 use crate::hf::{self, Pending, Version};
-use crate::paths::{self, Config, Defaults, ModelEntry, State};
+use crate::paths::{self, Choice, Config, Defaults, Kind, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
 use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
-use crate::{drafter, engine, install, models, opencode, tune};
+use crate::{drafter, engine, install, models, opencode, race, tune};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,10 @@ pub struct ModelInfo {
     pub measured_mib: Option<(bool, u64)>,
     /// Size of the drafter that is in use or would be used.
     pub drafter_bytes: u64,
+    /// The engine it runs on: the user's choice, or the default.
+    pub engine: Choice,
+    /// What came of comparing the engines with it: the winner, and that in words.
+    pub race: Option<(Kind, String)>,
     /// The context the user set, in tokens.
     pub ctx: Option<u32>,
     /// The measured context, which it starts with when none is set. None: as much as fits then.
@@ -72,11 +76,13 @@ pub struct Prefs {
 }
 
 /// Which settings of a model are its own and not the default.
+#[expect(clippy::struct_excessive_bools, reason = "one for each setting")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Chosen {
     pub ctx: bool,
     pub images: bool,
     pub drafter: bool,
+    pub engine: bool,
 }
 
 /// A model's own choice; None goes back to the default.
@@ -86,13 +92,16 @@ pub enum Own {
     Context(Option<u32>),
     Images(Option<bool>),
     Drafter(Option<bool>),
+    Engine(Option<Choice>),
 }
 
 /// Everything the window shows that changes rarely.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub models: Vec<ModelInfo>,
+    /// The llama.cpp build in use, and the FLYX.
     pub engine: Option<String>,
+    pub flyx: Option<String>,
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
     pub prefs: Prefs,
@@ -128,10 +137,12 @@ pub trait Core: Send + Sync {
     fn choose(&self, model: &str, own: Own) -> Result<()>;
     /// What counts for all models.
     fn set_prefs(&self, prefs: &Prefs) -> Result<()>;
-    /// An engine newer than the one in use.
-    fn newer_engine(&self) -> Result<Option<Newer>>;
-    /// Fetches the newest engine and returns its name.
-    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String>;
+    /// Forgets which engine was the faster one for a model.
+    fn compare_again(&self, model: &str) -> Result<()>;
+    /// An engine newer than the one of its kind that is in use.
+    fn newer_engine(&self, kind: Kind) -> Result<Option<Newer>>;
+    /// Fetches the newest engine of its kind and returns its name.
+    fn update_engine(&self, kind: Kind, on: &dyn Fn(Event)) -> Result<String>;
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()>;
     /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
     fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
@@ -169,7 +180,14 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
     let max_ctx = meta.as_ref().and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
         ctx: model.ctx.map(|ctx| ctx.min(max_ctx.unwrap_or(ctx))),
-        own: Chosen { ctx: own.ctx.is_some(), images: own.images.is_some(), drafter: own.drafter.is_some() },
+        own: Chosen {
+            ctx: own.ctx.is_some(),
+            images: own.images.is_some(),
+            drafter: own.drafter.is_some(),
+            engine: own.engine.is_some(),
+        },
+        engine: model.engine.unwrap_or_default(),
+        race: model.race.as_ref().filter(|race| counts(cfg, model, race)).map(|r| (r.winner, race::result(r))),
         auto_ctx: best.map(|r| r.settings.ctx),
         max_ctx,
         name: model.name.clone(),
@@ -194,6 +212,12 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         repo: model.repo.clone().filter(|_| is_ours(model)),
         downloaded: is_ours(model),
     }
+}
+
+/// Whether the engines would not be compared again at the next start.
+fn counts(cfg: &Config, model: &ModelEntry, race: &paths::Race) -> bool {
+    let tag = |kind| cfg.engine_of(kind).map(|(_, engine)| engine.tag.as_str());
+    tag(Kind::Flyx).zip(tag(Kind::Llama)).is_some_and(|(flyx, llama)| race.counts(model, flyx, llama))
 }
 
 /// ember only ever deletes what it downloaded: files under its own models folder.
@@ -235,17 +259,19 @@ impl Core for RealCore {
                 (p, arrived)
             }),
             engine: cfg.engine,
+            flyx: cfg.flyx,
         })
     }
 
     fn reading(&self) -> Reading {
         let gpu_index = Config::load().map_or(0, |c| c.gpu_index);
         let running = server::running();
+        let (live, answered_tps) = running.as_ref().map_or((None, None), server::now);
         Reading {
             gpu: gpu::glance(gpu_index),
             ram_mib: gpu::free_ram_mib(),
-            live: running.as_ref().and_then(|st| server::live(st.port)),
-            answered_tps: running.as_ref().and_then(|st| server::last_speed(&st.log)),
+            live,
+            answered_tps,
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),
             running,
         }
@@ -272,7 +298,12 @@ impl Core for RealCore {
             Own::Context(ctx) => m.ctx = ctx,
             Own::Images(on) => m.images = on,
             Own::Drafter(on) => m.drafter = on,
+            Own::Engine(engine) => m.engine = engine,
         })
+    }
+
+    fn compare_again(&self, model: &str) -> Result<()> {
+        edit_model(model, |m| m.race = None)
     }
 
     fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
@@ -283,12 +314,12 @@ impl Core for RealCore {
         Ok(())
     }
 
-    fn newer_engine(&self) -> Result<Option<Newer>> {
-        engine::newer(&Config::load()?)
+    fn newer_engine(&self, kind: Kind) -> Result<Option<Newer>> {
+        engine::newer(&Config::load()?, kind)
     }
 
-    fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {
-        engine::install(&mut Config::load()?, &engine::InstallOpts::default(), &Cancel::default(), on)
+    fn update_engine(&self, kind: Kind, on: &dyn Fn(Event)) -> Result<String> {
+        engine::install(&mut Config::load()?, &engine::InstallOpts::of(kind), &Cancel::default(), on)
     }
 
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {

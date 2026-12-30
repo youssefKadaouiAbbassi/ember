@@ -161,7 +161,9 @@ pub fn band(s: &AppState, k: &Kit) -> El {
     for segment in segments {
         // nothing is drawn for what is free, and it is only worth a figure beside the others
         if segment.part != Part::Free || running {
-            let (key, label) = (key(segment.part), name(segment.part).to_string());
+            // while a model comes or goes nobody can tell its part from the rest
+            let name = if segment.part == Part::Other && s.is_busy() { "In use" } else { name(segment.part) };
+            let (key, label) = (key(segment.part), name.to_string());
             blocks.push(Block { key, label, mib: segment.mib, ink: Ink::Solid(colour(segment.part, k)) });
         }
     }

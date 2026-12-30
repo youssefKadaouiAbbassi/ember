@@ -11,7 +11,8 @@ pub use elsewhere::*;
 pub use windows::*;
 
 /// What ember writes in its own folder. Model files added from elsewhere are not in it.
-const OWN: [&str; 8] = ["engines", "models", "logs", "tune", "update", "config.json", "state.json", "download.json"];
+const OWN: [&str; 9] =
+    ["engines", "flyx", "models", "logs", "tune", "update", "config.json", "state.json", "download.json"];
 
 /// Why the setup failed, out of all it printed: graphics drivers print there too.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Windows has a setup"))]

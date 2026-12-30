@@ -7,7 +7,7 @@ use crate::events::{Cancel, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Pending, RepoFile};
 use crate::memory::MemoryReport;
-use crate::paths::{Defaults, State};
+use crate::paths::{Choice, Defaults, Kind, State};
 use crate::server::Live;
 use rune::TextEdit;
 
@@ -43,6 +43,8 @@ pub const ALL: &[Scene] = &[
     ("versions-small-card", versions_small_card),
     ("idle-experts", idle_experts),
     ("running-experts", running_experts),
+    ("comparing", comparing),
+    ("options-engine", options_engine),
     ("versions-busy", versions_busy),
     ("settings", settings),
     ("settings-limit", settings_limit),
@@ -60,6 +62,7 @@ const GEMMA: &str = "gemma-3-4b-it-Q4_K_M";
 /// What other programs hold in every scene: 0.9 GB.
 const OTHER_MIB: u64 = 922;
 const ENGINE_MIB: u64 = 14089;
+const FLYX: &str = "flyx-0.4.3";
 const STARTED_UNIX: u64 = 1_798_000_000;
 
 fn card(used_mib: u64) -> Gpu {
@@ -88,6 +91,8 @@ fn models() -> Vec<ModelInfo> {
             experts: false,
             family: Some("llama".into()),
             measured_mib: Some((true, ENGINE_MIB)),
+            engine: Choice::Auto,
+            race: None,
             drafter_bytes: 1434 << 20,
             ctx: None,
             auto_ctx: Some(65536),
@@ -112,6 +117,8 @@ fn models() -> Vec<ModelInfo> {
             experts: false,
             family: Some("gemma".into()),
             measured_mib: None,
+            engine: Choice::Auto,
+            race: None,
             drafter_bytes: 0,
             ctx: None,
             auto_ctx: None,
@@ -135,7 +142,7 @@ fn empty(s: &mut AppState) {
 fn idle(s: &mut AppState) {
     empty(s);
     s.models = models();
-    s.engine = Some("b13681".into());
+    s.llama.name = Some("b13681".into());
     s.select(MUSE);
 }
 
@@ -146,7 +153,7 @@ fn notice(s: &mut AppState) {
 
 fn fetching(s: &mut AppState) {
     idle(s);
-    s.engine = None;
+    s.llama.name = None;
     s.run = Run::Starting {
         model: MUSE.into(),
         step: Step::FetchingEngine,
@@ -179,6 +186,7 @@ fn finding_drafter(s: &mut AppState) {
 
 fn engine() -> State {
     State {
+        kind: Kind::Llama,
         born: None,
         pid: 4242,
         port: 9931,
@@ -437,9 +445,11 @@ fn settings_limit(s: &mut AppState) {
     settings(s);
     s.prefs.vram_cap_mib = Some(8 << 10);
     s.prefs.safety_mib = 1024;
-    s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true };
+    s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true, engine: Choice::Auto };
     s.update = Update::Newest;
-    s.engine_update = Update::Fetching { to: Newer { tag: "b13810".into(), due: true }, percent: 42 };
+    s.flyx.name = Some(FLYX.into());
+    s.flyx.update = Update::Ready(Newer { tag: "v0.4.4".into(), due: true });
+    s.llama.update = Update::Fetching { to: Newer { tag: "b13810".into(), due: true }, percent: 42 };
 }
 
 /// A model with a context and a drafter setting of its own.
@@ -448,6 +458,23 @@ fn options_own(s: &mut AppState) {
     let model = &mut s.models[0];
     (model.ctx, model.own.ctx) = (Some(32_768), true);
     (model.drafter, model.own.drafter) = (None, true);
+}
+
+fn comparing(s: &mut AppState) {
+    idle_experts(s);
+    s.run = Run::Starting {
+        model: s.selected().unwrap_or_default().into(),
+        step: Step::ComparingEngines { at: 2, of: 2 },
+        progress: None,
+        cancel: Cancel::default(),
+        without_draft: false,
+    };
+}
+
+/// The engines were compared with this model, and FLYX won.
+fn options_engine(s: &mut AppState) {
+    idle_experts(s);
+    s.over = Over::Options;
 }
 
 /// A limit that the selected model does not fit in, with little RAM left.
@@ -468,8 +495,11 @@ fn hold_experts(s: &mut AppState) -> String {
         found_images: None,
         experts: true,
         family: Some("qwen".into()),
+        race: Some((Kind::Flyx, "FLYX (97 tok/s, llama.cpp 39)".into())),
+        built_in_drafter: Some(true),
         ..s.models[1].clone()
     };
+    s.flyx.name = Some(FLYX.into());
     s.select(&name);
     name
 }
@@ -485,6 +515,7 @@ fn running_experts(s: &mut AppState) {
     if let Run::Running { model, state, .. } = &mut s.run {
         model.clone_from(&name);
         state.model = name;
+        (state.kind, state.engine) = (Kind::Flyx, FLYX.into());
         state.host_mib = 9_100;
         state.shares_ram = true;
         state.report = None;

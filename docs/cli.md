@@ -27,7 +27,7 @@ ember stop
 
 | Command | What it does |
 | --- | --- |
-| `ember start [model]` | Start a model. Options: `--ctx N`, `--kv f16\|q8_0`, `--spec none\|ngram\|draft\|draft-cpu`, `--vision off\|cpu\|gpu`, `--port N`, `--force` (start although ember says there is no room), and `-- <llama-server args>` |
+| `ember start [model]` | Start a model. Options: `--ctx N`, `--kv f16\|q8_0`, `--spec none\|ngram\|draft\|draft-cpu`, `--vision off\|cpu\|gpu`, `--engine auto\|llama\|flyx`, `--port N`, `--force` (start although ember says there is no room), and `-- <llama-server args>` |
 | `ember stop` | Stop the model and free its memory (also engines ember downloaded that a crash left behind) |
 | `ember status` | Is a model running, GPU memory in use, active engine, where ember keeps its files |
 | `ember tune [model]` | Measure settings on this GPU and keep the best. Options: `--min-ctx`, `--max-ctx`, `--kv a,b`, `--vision`, `--no-draft`, `--quick` |
@@ -41,11 +41,11 @@ ember stop
 | `ember files <owner/repo>` | List a repository's files with their size and whether they fit your GPU |
 | `ember pull <owner/repo> <quant>` | Download a model (resumes, verifies the checksum); `--vision` and `--draft` add the projector and draft model |
 | `ember update` | Install the newest ember, when there is a newer one |
-| `ember engine install` | Download the newest llama.cpp build and switch to it |
+| `ember engine install [llama\|flyx]` | Download the newest build of that engine and switch to it; llama.cpp when none is named |
 | `ember engine list \| use \| add \| remove` | Manage installed builds |
 | `ember logs` | Last lines of the engine log |
 
-The running model is an OpenAI-compatible API at `http://127.0.0.1:9931/v1`, and llama.cpp's own chat page
+The running model is an OpenAI-compatible API at `http://127.0.0.1:9931/v1`, and, on llama.cpp, its own chat page
 (with image upload) is at `http://127.0.0.1:9931`.
 
 ## Finding and downloading models
@@ -62,7 +62,14 @@ ember pull AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_S --vision --draf
 RAM), or is too big for the PC. Downloads resume if interrupted and are checked
 against the repository's SHA-256. Set `HF_TOKEN` for gated repositories.
 
-## Updating the engine
+## Which engine runs a model
+
+With `--engine auto`, the default, the first start compares llama.cpp and FLYX and later starts use the winner. `ember models`
+shows it. It is measured again when an engine was updated, or when the model's drafter or context changed. `--engine flyx` and
+`--engine llama` choose one for this start. Anything after `--` goes to `llama-server`, so such a start is on llama.cpp.
+[How they are compared](performance.md#llamacpp-or-flyx).
+
+## Updating the engines
 
 ```
 ember engine install                 newest llama.cpp build (they appear several times a day)
@@ -70,6 +77,7 @@ ember engine install --tag b13681    one exact build
 ember engine install --stable        the build behind the last versioned release
 ember engine install --cuda 12.4     a build for older NVIDIA drivers
 ember engine install --backend cpu   cuda, vulkan, metal or cpu instead of the one ember picks
+ember engine install flyx            newest FLYX
 ember engine use <name>              switch back to a build you already have
 ember engine add <folder>            use a build you compiled or downloaded yourself
 ```

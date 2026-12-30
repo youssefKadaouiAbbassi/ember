@@ -52,10 +52,13 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
         Job::Choose { model, own } => changed(core.choose(&model, own)),
         Job::SetPrefs(prefs) => changed(core.set_prefs(&prefs)),
-        Job::LookForEngine => send(Msg::EngineLooked(core.newer_engine().map_err(|e| format!("{e:#}")))),
-        Job::UpdateEngine => {
-            let forward = paced(|event| send(Msg::FetchingEngine(event)));
-            send(Msg::EngineUpdated(core.update_engine(&forward).map_err(|e| format!("{e:#}"))));
+        Job::CompareAgain(model) => changed(core.compare_again(&model)),
+        Job::LookForEngine(kind) => {
+            send(Msg::EngineLooked(kind, core.newer_engine(kind).map_err(|e| format!("{e:#}"))));
+        }
+        Job::UpdateEngine(kind) => {
+            let forward = paced(|event| send(Msg::FetchingEngine(kind, event)));
+            send(Msg::EngineUpdated(kind, core.update_engine(kind, &forward).map_err(|e| format!("{e:#}"))));
             snapshot();
         }
         Job::RememberSpeed { model, tps } => {
@@ -76,6 +79,8 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
                         Ok(Some(words)) => send(Msg::Say(words)),
                         Err(e) => send(Msg::Say(format!("opencode could not be set up: {e:#}"))),
                     }
+                    // how the engines did with it is new
+                    snapshot();
                 }
                 Err(e) => send(Msg::StartFailed { error: format!("{e:#}"), log: core.log_tail(LOG_LINES) }),
             }

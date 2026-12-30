@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Step {
     FetchingEngine,
     LoadingModel,
+    /// Which of how many engines is being timed, from 1.
+    ComparingEngines {
+        at: usize,
+        of: usize,
+    },
     Ready,
     FindingDrafters,
     FetchingDrafters,
@@ -33,13 +38,28 @@ pub enum Event {
 
 /// Shared between whoever asked for an operation and the operation itself.
 #[derive(Clone, Default, Debug)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<Flags>);
+
+#[derive(Default, Debug)]
+struct Flags {
+    cancel: AtomicBool,
+    skip: AtomicBool,
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.cancel.store(true, Ordering::Relaxed);
     }
+    /// Ends only the part of the operation that can be left out.
+    pub fn skip(&self) {
+        self.0.skip.store(true, Ordering::Relaxed);
+    }
+    /// What is under way has to end now.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.cancel.load(Ordering::Relaxed) || self.0.skip.load(Ordering::Relaxed)
+    }
+    /// It ended because of `skip`, and the operation goes on from here.
+    pub fn take_skip(&self) -> bool {
+        self.0.skip.swap(false, Ordering::Relaxed) && !self.0.cancel.load(Ordering::Relaxed)
     }
 }

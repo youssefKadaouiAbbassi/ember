@@ -15,8 +15,9 @@ mod settings;
 pub mod setup;
 mod transfer;
 
-use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update};
+use super::state::{AppState, Listing, Over, Page, Phase, Transfer, Update, engine_words};
 use crate::hf;
+use crate::paths::Kind;
 use crate::update::Release;
 use group::button;
 use rune::{ChromeInsets, Cx, El, FileDialogOptions, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
@@ -63,7 +64,7 @@ pub fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
 fn title_bar(s: &AppState, window: ChromeInsets, k: &Kit) -> El {
     let (left, right) = match s.page {
         Page::Home => {
-            let engine = s.engine.as_ref().map_or_else(|| "Engine not fetched yet".into(), |e| format!("Engine {e}"));
+            let engine = s.shown_engine().map_or_else(|| "Engine not fetched yet".into(), engine_words);
             let gear = IconButton::new(&GEAR)
                 .label("Settings")
                 .help("Settings")
@@ -112,21 +113,25 @@ static GEAR: Icon = Icon {
 
 /// A newer ember, or else a newer engine: a button, then how far its download is.
 fn update(s: &AppState, k: &Kit) -> Option<El> {
-    match (&s.update, &s.engine_update) {
-        (Update::Ready(newer), _) => Some(update_button(s, newer).build(k).key("update")),
-        (Update::Fetching { percent, .. }, _) => Some(pill(format!("Updating, {percent}%"), k).key("updating")),
-        (_, Update::Ready(newer)) if newer.due => {
-            Some(update_engine_button("Update engine").build(k).key("update-engine"))
+    match &s.update {
+        Update::Ready(newer) => return Some(update_button(s, newer).build(k).key("update")),
+        Update::Fetching { percent, .. } => return Some(pill(format!("Updating, {percent}%"), k).key("updating")),
+        Update::Unknown | Update::Looking | Update::Newest => {}
+    }
+    [Kind::Llama, Kind::Flyx].into_iter().find_map(|kind| match &s.engine(kind).update {
+        Update::Ready(newer) if newer.due => {
+            let words = format!("Update {}", kind.name());
+            Some(update_engine_button(&words, kind).build(k).key("update-engine"))
         }
-        (_, Update::Fetching { percent, .. }) => {
-            Some(pill(format!("Updating engine, {percent}%"), k).key("updating-engine"))
+        Update::Fetching { percent, .. } => {
+            Some(pill(format!("Updating {}, {percent}%", kind.name()), k).key("updating-engine"))
         }
         _ => None,
-    }
+    })
 }
 
-fn update_engine_button(words: &str) -> Button {
-    button(words, ButtonVariant::Submit).on_press(AppState::update_engine)
+fn update_engine_button(words: &str, kind: Kind) -> Button {
+    button(words, ButtonVariant::Submit).on_press(move |s: &mut AppState| s.update_engine(kind))
 }
 
 fn update_button(s: &AppState, newer: &Release) -> Button {

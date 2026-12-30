@@ -1,6 +1,7 @@
 //! The pieces every screen is made of: cards, rows with a control on the right, and text.
 
 use crate::gui::state::AppState;
+use crate::paths::Choice;
 use rune::{Color, El, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
@@ -94,6 +95,23 @@ pub fn size(bytes: u64) -> String {
     } else {
         format!("{} MB", bytes / MIB)
     }
+}
+
+/// The choice of an engine. The parts are keyed `key:0` and on.
+pub fn engines(
+    key: &str,
+    chosen: Choice,
+    width: f32,
+    on_pick: impl Fn(&mut AppState, Choice) + Clone + 'static,
+    k: &Kit,
+) -> El {
+    const ALL: [(Choice, &str); 3] = [(Choice::Auto, "Auto"), (Choice::Llama, "llama.cpp"), (Choice::Flyx, "FLYX")];
+    let at = ALL.iter().position(|(choice, _)| *choice == chosen);
+    let mut pick = SegmentedControl::new(&ALL.map(|(_, name)| name), at).label("Engine").width(Some(width));
+    for i in 0..ALL.len() {
+        pick = pick.segment_key(i, format!("{key}:{i}"));
+    }
+    pick.on_pick(move |s: &mut AppState, i, _| on_pick(s, ALL[i].0)).build(&segments(k))
 }
 
 /// "Auto" and these contexts, in tokens. `None` for `chosen` is Auto; another size marks none.

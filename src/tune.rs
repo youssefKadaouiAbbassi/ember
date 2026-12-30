@@ -200,7 +200,7 @@ pub fn search(plan: &Plan, mut run: impl FnMut(&Settings) -> RunResult) -> Vec<R
     results
 }
 
-fn long_prompt() -> String {
+pub fn long_prompt() -> String {
     let mut s =
         String::from("Here is a Python module. Explain in detail what it does and suggest three improvements.\n\n");
     for i in 0..60 {
@@ -251,7 +251,8 @@ pub fn speed_of(resp: &Value, wall: Duration) -> Speed {
         _ => Speed {
             gen_tokens: resp["usage"]["completion_tokens"].as_f64().unwrap_or(0.0),
             gen_ms: wall.as_secs_f64() * 1000.0,
-            ..Default::default()
+            prompt_tokens: resp["usage"]["prompt_tokens"].as_f64().unwrap_or(0.0),
+            prompt_ms: 0.0,
         },
     }
 }
@@ -281,6 +282,18 @@ fn one_chat(port: u16, alias: &str, prompt: &str, max_tokens: u32, seed: u32, gr
 /// One request that offers a tool. It must come back without an error, and a tool call in it
 /// must carry arguments that are valid JSON.
 fn tool_chat(port: u16, alias: &str, seed: u32) -> Result<()> {
+    check_tool_calls(&ask_for_a_tool(port, alias, seed)?)
+}
+
+/// Whether the model uses a tool for a question that needs it, and calls it correctly.
+pub fn uses_a_tool(port: u16, alias: &str) -> bool {
+    ask_for_a_tool(port, alias, 7).is_ok_and(|resp| {
+        let called = resp["choices"][0]["message"]["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+        called && check_tool_calls(&resp).is_ok()
+    })
+}
+
+fn ask_for_a_tool(port: u16, alias: &str, seed: u32) -> Result<Value> {
     let body = json!({
         "model": alias,
         "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}],
@@ -294,8 +307,7 @@ fn tool_chat(port: u16, alias: &str, seed: u32) -> Result<()> {
         "stream": false,
         "cache_prompt": false,
     });
-    let resp = server::chat(port, &body, 900).context("a request with a tool failed")?;
-    check_tool_calls(&resp)
+    server::chat(port, &body, 900).context("a request with a tool failed")
 }
 
 fn check_tool_calls(resp: &Value) -> Result<()> {
@@ -386,7 +398,7 @@ impl Runner<'_> {
         let before = gpu::query(self.gpu_index);
         let start = Instant::now();
         let outcome = (|| -> Result<(Speed, gpu::Peaks)> {
-            let mut child = server::spawn(self.server, &args, &log, self.gpu_index, false)?;
+            let mut child = server::spawn(self.server, &args, &[], &log, self.gpu_index, false)?;
             let sampler = gpu::Sampler::start(self.gpu_index, child.id());
             let measured = server::wait_ready(&mut child, self.port, &log, Duration::from_mins(15), self.cancel)
                 .and_then(|()| {

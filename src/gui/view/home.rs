@@ -198,7 +198,15 @@ fn start_button(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
 fn under_way(what: &str, step: Step, progress: Option<(u64, u64)>, k: &Kit) -> Vec<El> {
     let (words, done) = doing(step, progress);
     let bar = col().w(200.0).child(Progress::new(done).build(k).label(what));
-    vec![state_line(title(what, k), words, k), bar, stop_button(k)]
+    let skip = matches!(step, Step::ComparingEngines { .. }).then(|| {
+        button("Skip and start now", ButtonVariant::Neutral)
+            .on_press(AppState::skip_comparison)
+            .build(k)
+            .key("skip-comparison")
+    });
+    let mut parts = vec![state_line(title(what, k), words, k), bar, stop_button(k)];
+    parts.extend(skip);
+    parts
 }
 
 fn doing(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
@@ -209,6 +217,9 @@ fn doing(step: Step, progress: Option<(u64, u64)>) -> (String, Option<f32>) {
         ),
         (Step::FetchingEngine, Some((done, _))) => (format!("Fetching the engine, {} MB", megabytes(done)), None),
         (Step::FetchingEngine, None) => ("Fetching the engine".to_string(), None),
+        (Step::ComparingEngines { at, of }, _) => {
+            (format!("Comparing the engines, {at} of {of}. This is done once"), Some((at - 1) as f32 / of as f32))
+        }
         (Step::LoadingModel | Step::Ready, _) => ("Loading the model".to_string(), None),
         (Step::FetchingDrafters, Some((done, total))) if total > 0 => {
             (format!("Downloading, {} of {} MB", megabytes(done), megabytes(total)), Some(done as f32 / total as f32))

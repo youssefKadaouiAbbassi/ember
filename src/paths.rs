@@ -91,9 +91,63 @@ pub fn slug(s: &str) -> String {
     out.to_string()
 }
 
+/// The programs that can run a model.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// llama.cpp: opens every model, on every GPU
+    #[default]
+    Llama,
+    /// FLYX: faster with some models, for NVIDIA cards
+    Flyx,
+}
+
+/// Which of them to use for a model.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    /// the faster one, found by comparing them once
+    #[default]
+    Auto,
+    /// llama.cpp
+    Llama,
+    /// FLYX, for NVIDIA cards
+    Flyx,
+}
+
+/// How the engines did with a model on this GPU, and with what: when that changes, it says nothing.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Race {
+    pub winner: Kind,
+    /// The versions that were compared.
+    pub flyx: String,
+    pub llama: String,
+    pub draft: Option<PathBuf>,
+    /// The drafters were on.
+    pub drafts: bool,
+    pub ctx: Option<u32>,
+    /// Tokens a second over all prompts, waiting included. None: it did not run.
+    pub flyx_tps: Option<f64>,
+    pub llama_tps: Option<f64>,
+    /// Why there was no comparison, or why the faster one did not win.
+    pub why: Option<String>,
+}
+
+impl Race {
+    /// Whether it still counts for `model` as it is started now, with these versions.
+    pub fn counts(&self, model: &ModelEntry, flyx: &str, llama: &str) -> bool {
+        // a model that FLYX refused is refused again, whatever llama.cpp does meanwhile
+        let same_llama = self.llama == llama || self.flyx_tps.is_none();
+        let same = (&self.draft, Some(self.drafts), self.ctx) == (&model.draft, model.drafter, model.ctx);
+        same && self.flyx == flyx && same_llama
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EngineEntry {
-    /// Absolute path of the llama-server binary.
+    #[serde(default)]
+    pub kind: Kind,
+    /// Absolute path of the program.
     pub server: PathBuf,
     pub tag: String,
     pub source: String,
@@ -119,6 +173,8 @@ pub struct ModelEntry {
     pub images: Option<bool>,
     /// Use the drafter there is for it.
     pub drafter: Option<bool>,
+    pub engine: Option<Choice>,
+    pub race: Option<Race>,
     /// How fast it answered last in the window, in tokens a second.
     pub last_tps: Option<f64>,
     /// Extra llama-server arguments always added for this model.
@@ -144,18 +200,22 @@ pub struct Defaults {
     pub ctx: Option<u32>,
     pub images: bool,
     pub drafter: bool,
+    pub engine: Choice,
 }
 
 impl Default for Defaults {
     fn default() -> Self {
-        Defaults { ctx: None, images: true, drafter: true }
+        Defaults { ctx: None, images: true, drafter: true, engine: Choice::Auto }
     }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    /// The llama.cpp build in use.
     pub engine: Option<String>,
+    /// The FLYX in use, once there is one.
+    pub flyx: Option<String>,
     pub engines: BTreeMap<String, EngineEntry>,
     pub models: Vec<ModelEntry>,
     pub default_model: Option<String>,
@@ -177,6 +237,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             engine: None,
+            flyx: None,
             engines: BTreeMap::new(),
             models: Vec::new(),
             default_model: None,
@@ -195,6 +256,8 @@ impl Default for Config {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct State {
     pub pid: u32,
+    #[serde(default)]
+    pub kind: Kind,
     /// When that process started. None: written by an ember up to 0.2.0-alpha.10.
     #[serde(default)]
     pub born: Option<u64>,
@@ -262,6 +325,20 @@ fn update_file<T: Default + Serialize + DeserializeOwned>(path: &Path, change: i
 }
 
 impl Config {
+    /// The engine of this kind that is in use.
+    pub fn engine_of(&self, kind: Kind) -> Option<(&String, &EngineEntry)> {
+        let name = match kind {
+            Kind::Llama => self.engine.as_ref(),
+            Kind::Flyx => self.flyx.as_ref(),
+        };
+        self.engines.get_key_value(name?)
+    }
+    pub fn use_engine(&mut self, kind: Kind, name: Option<String>) {
+        match kind {
+            Kind::Llama => self.engine = name,
+            Kind::Flyx => self.flyx = name,
+        }
+    }
     pub fn load() -> Result<Config> {
         Ok(load_json(&config_file())?.unwrap_or_default())
     }

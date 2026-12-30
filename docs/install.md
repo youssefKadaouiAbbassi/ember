@@ -13,11 +13,16 @@ ember is not signed with a paid certificate yet, so your system asks whether you
 
 Every release lists the SHA-256 of its files on GitHub, if you want to compare.
 
-## The engine
+## The engines
 
 ember runs models with [llama.cpp](https://github.com/ggml-org/llama.cpp). The first Start downloads the build for your
 hardware and checks it: CUDA for NVIDIA (about 660 MB), Vulkan for AMD and Intel (about 30 MB), Metal for Apple chips
-(about 20 MB). Only your normal graphics driver has to be there. [How to change or update it](cli.md#updating-the-engine).
+(about 20 MB). Only your normal graphics driver has to be there. [How to change or update it](cli.md#updating-the-engines).
+
+With an NVIDIA card, driver 580 or newer, on Windows or Linux, ember also uses [FLYX](https://github.com/enwove/flyx) (72 to
+140 MB). The first start of a model runs it on both engines, which takes one to two minutes, and keeps the faster one for later
+starts. "Skip and start now" stays on llama.cpp. The menu of a model has "Compare again" and lets you choose the engine
+yourself; Settings has the choice for all models.
 
 ## Updates
 
@@ -25,8 +30,8 @@ When ember opens, and every six hours while it is open, it asks GitHub whether t
 "Update to ..." button if so. It installs only when you press it (or run `ember update`), checks the download first, and
 keeps models and settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
-It looks for a newer engine too. Settings offers it at once; the top of the window does when your engine is a week old,
-because llama.cpp publishes new builds many times a day.
+It looks for newer engines too, and Settings has an update button for each. The top of the window offers a newer FLYX at once
+and a newer llama.cpp when yours is a week old, because llama.cpp publishes new builds many times a day.
 
 ## Remove it
 
@@ -53,7 +58,7 @@ The environment variable `EMBER_HOME` puts it somewhere else.
 | `port` | 9931 | Port of the local API |
 | `safety_mib` | 512 | GPU memory that must stay free after the model is loaded |
 | `vram_cap_mib` | `null` | The most GPU memory a model may take ("GPU memory limit" on the settings page); `null` is all that is free |
-| `defaults` | Auto, on, on | Context, images and drafter for every model without a choice of its own |
+| `defaults` | Auto, on, on, Auto | Context, images, drafter and engine for every model without a choice of its own |
 | `min_ctx` | 16384 | Smallest context ember will pick |
 | `gpu_index` | 0 | Which NVIDIA card to use, as numbered by `nvidia-smi`; with 0, llama.cpp may spread a model over all of them |
-| `models[].extra_args` | `[]` | Extra `llama-server` arguments always used for that model |
+| `models[].extra_args` | `[]` | Extra `llama-server` arguments always used for that model; it then runs on llama.cpp |
