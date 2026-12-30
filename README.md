@@ -135,7 +135,7 @@ cargo deny check
 ## Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org). Applied for, not active yet.
+[SignPath Foundation](https://signpath.org). In preparation, not active yet.
 [Who signs, what is signed, and the privacy policy](docs/code-signing.md)
 
 ## Licence

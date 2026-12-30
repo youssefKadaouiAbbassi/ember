@@ -17,7 +17,7 @@ jsonc-parser = { version = "0.35.0", features = ["cst", "serde_json"] }
 nvml-wrapper = "0.13.0"
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
 sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tar = "0.4.47"

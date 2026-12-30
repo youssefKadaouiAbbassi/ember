@@ -55,6 +55,16 @@ fn best(runs: &[RunResult], avail_mib: Option<u64>) -> usize {
     if same { 0 } else { winner }
 }
 
+/// How a model is measured: with the drafter of a file, else with the one inside it, also when that is
+/// switched off. A drafter that is worse than the model's own is not worth a download.
+fn guessing(file: bool, inside: bool) -> Spec {
+    match (file, inside) {
+        (true, _) => Spec::Draft,
+        (false, true) => Spec::BuiltIn,
+        (false, false) => Spec::None,
+    }
+}
+
 /// What the model and its bases are called, up to their size.
 fn names(model: &ModelEntry, meta: &gguf::Meta) -> Vec<String> {
     let base = meta.str("general.base_model.0.repo_url").and_then(|url| hf::parse_link(url).ok()).map(|l| l.repo);
@@ -197,16 +207,11 @@ fn measure(
     let avail = room.as_ref().map(fit::Room::avail);
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
-    let built_in = model.drafter == Some(true) && meta.has_drafter() && caps.has("draft-mtp");
+    let inside = meta.has_drafter() && caps.has("draft-mtp");
     let mut runs = Vec::new();
     for (i, drafter) in drafters.iter().enumerate() {
         on(Event::Step(Step::TestingDrafter { at: i + 1, of: drafters.len() }));
-        // without a drafter of its own file it runs on the one inside it, when there is one
-        let spec = match drafter {
-            Some(_) => Spec::Draft,
-            None if built_in => Spec::BuiltIn,
-            None => Spec::None,
-        };
+        let spec = guessing(drafter.is_some(), inside);
         let with = ModelEntry { draft: drafter.clone(), ..model.clone() };
         let mut runner = Runner::new(cfg, &eng, &caps, &with, room.as_ref(), cancel)?;
         runner.short = true;
@@ -223,7 +228,11 @@ fn measure(
     }
     let Some(winner) = best(&runs, avail).checked_sub(1) else {
         let tried = if found.len() == 1 { "1 drafter".into() } else { format!("{} drafters", found.len()) };
-        let end = if model.draft.is_some() { "The one you have is the best." } else { "None is worth it on this GPU." };
+        let end = if model.draft.is_some() || inside {
+            "The one you have is the best."
+        } else {
+            "None is worth it on this GPU."
+        };
         return Ok(format!("Tried {tried}. {end}"));
     };
     let kept = &found[winner];

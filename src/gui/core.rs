@@ -63,6 +63,8 @@ pub struct ModelInfo {
     pub repo: Option<String>,
     /// ember downloaded it into its own folder, so it may delete it again.
     pub downloaded: bool,
+    /// Its own engine arguments. With any, ember cannot tell what it needs.
+    pub extra_args: Vec<String>,
 }
 
 /// What the settings page holds: what counts for all models.
@@ -194,7 +196,7 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
     let meta = meta.as_deref();
     let max_ctx = meta.and_then(gguf::Meta::ctx_train);
     ModelInfo {
-        ctx: model.ctx.map(|ctx| ctx.min(max_ctx.unwrap_or(ctx))),
+        ctx: model.ctx_within(max_ctx),
         own: Chosen {
             ctx: own.ctx.is_some(),
             images: own.images.is_some(),
@@ -224,6 +226,7 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         missing: !model.path.is_file(),
         repo: model.repo.clone().filter(|_| is_ours(model)),
         downloaded: is_ours(model),
+        extra_args: model.extra_args.clone(),
     }
 }
 

@@ -188,11 +188,16 @@ impl StartRequest {
         m
     }
 
+    /// The user takes over the judgement: with `--force`, or with engine arguments ember cannot weigh.
+    fn as_asked(&self, m: &ModelEntry) -> bool {
+        self.force || !self.extra.is_empty() || !m.extra_args.is_empty()
+    }
+
     /// How the model fits; an error when it cannot run at all.
     fn fit(&self, m: &ModelEntry, meta: &gguf::Meta, room: &fit::Room) -> Result<Fit> {
         let (size, experts) = (models::in_memory(&m.path), meta.has_experts());
         let fit = fit::alone(size, experts, room);
-        if fit == Fit::TooBig && !self.force {
+        if fit == Fit::TooBig && !self.as_asked(m) {
             bail!("{} cannot run now. {}", m.name, fit::too_big(size, experts, room));
         }
         Ok(fit)
@@ -435,8 +440,7 @@ impl<'a> Launch<'a> {
         // a model that belongs on the card whole is many times slower otherwise; one of experts only when
         // the context somebody chose is what pushed it off
         let whole = (chosen || !meta.has_experts()) && self.fit.is_some_and(Fit::on_card);
-        let as_asked = req.force || !req.extra.is_empty() || !m.extra_args.is_empty();
-        if let Some(why) = started.left_out(chosen).filter(|_| whole && !as_asked) {
+        if let Some(why) = started.left_out(chosen).filter(|_| whole && !req.as_asked(m)) {
             stop()?;
             bail!(why);
         }
@@ -592,6 +596,21 @@ pub fn stop() -> Result<Stopped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_of_its_own_let_a_model_start_that_seems_too_big() {
+        let file = std::env::temp_dir().join(format!("ember-too-big-{}.gguf", std::process::id()));
+        std::fs::write(&file, gguf::tests::sample("llama", 4096)).unwrap();
+        let meta = gguf::read(&file).unwrap();
+        let none = fit::Room { card: 0, keep: 0, ram: 0, beyond: 0 };
+        let mut m = ModelEntry { name: "m".into(), path: file.clone(), ..Default::default() };
+        let asked = StartRequest::default();
+        assert!(asked.fit(&m, &meta, &none).is_err());
+        assert!(StartRequest { force: true, ..Default::default() }.fit(&m, &meta, &none).is_ok());
+        m.extra_args = vec!["--n-gpu-layers".into(), "0".into()];
+        assert!(asked.fit(&m, &meta, &none).is_ok());
+        std::fs::remove_file(&file).ok();
+    }
 
     fn result(spec: Spec, tps: f64) -> tune::RunResult {
         tune::RunResult {

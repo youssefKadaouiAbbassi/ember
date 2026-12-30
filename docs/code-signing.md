@@ -7,7 +7,7 @@
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
-This is applied for and not active yet: up to now no release is signed, and Windows warns before it opens the setup.
+This is being prepared and not active yet: up to now no release is signed, and Windows warns before it opens the setup.
 Once it is active, this page says from which version on.
 
 - **What is signed:** `ember.exe` and `ember-setup.exe`, built by
@@ -24,8 +24,8 @@ there. ember talks to these places:
 
 | Where | When | What it sends |
 | --- | --- | --- |
-| GitHub | When the window opens and every six hours while it is open: is there a newer ember or engine? Also when you update, or start a model for the first time | The question, and the name "ember". Your `GITHUB_TOKEN`, if you set that variable |
-| Hugging Face | When you look for a model, download one or look for a better drafter, or paste a link to a model | The words you search for and the model's name. Your `HF_TOKEN`, if you set that variable |
+| GitHub | When the window opens and every six hours while it is open: is there a newer ember or engine? Also when you update, or start a model for the first time | The question, and the name "ember". Your `GITHUB_TOKEN` or `GH_TOKEN`, if you set that variable |
+| Hugging Face | When you look for a model, download one or look for a better drafter, paste a link to a model, or open the "..." menu of a downloaded model that has no image reader or no drafter yet | The words you search for and the model's name. Your `HF_TOKEN`, if you set that variable |
 
 Like every website, both see your internet address. Their own rules apply: [GitHub](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement),
 [Hugging Face](https://huggingface.co/privacy).

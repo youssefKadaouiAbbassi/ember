@@ -125,3 +125,27 @@ pub fn human_size(bytes: u64) -> String {
     let mib = bytes as f64 / f64::from(1 << 20);
     if mib >= 1024.0 { format!("{:.2} GB", mib / 1024.0) } else { format!("{mib:.0} MB") }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn a_page_that_says_not_found_is_no_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/nightly-tag.txt", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            let _ = stream.write_all(b"HTTP/1.1 404 Gone\r\nContent-Length: 5\r\nConnection: close\r\n\r\nb1234");
+        });
+        assert!(get_text(&url).unwrap_err().to_string().contains("404"));
+    }
+
+    #[test]
+    fn a_file_is_as_large_in_the_terminal_as_in_the_window() {
+        assert_eq!(human_size(13_682_000_000), "12.74 GB");
+    }
+}

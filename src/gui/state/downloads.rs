@@ -205,6 +205,10 @@ impl AppState {
 
     /// Asks for the versions of what is in the paste box.
     pub fn look_up(&mut self) {
+        // it may fetch an engine first, which the update would cut off
+        if self.held_by_update() {
+            return;
+        }
         self.copied = false;
         match hf::parse_link(&self.link.text) {
             Ok(link) => {

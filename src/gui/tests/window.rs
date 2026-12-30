@@ -180,6 +180,22 @@ fn a_failed_update_says_why_and_can_be_tried_again() {
 }
 
 #[test]
+fn an_update_and_the_search_for_a_model_do_not_cross() {
+    let (mut s, jobs, now) = app();
+    s.link.text = REPO.into();
+    s.look_up();
+    jobs.take();
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    s.press_update();
+    assert!(jobs.is_empty(), "the search may be fetching an engine");
+    s.listing = Listing::Empty;
+    s.press_update();
+    assert_eq!(jobs.take().len(), 1);
+    s.look_up();
+    assert!(jobs.is_empty() && s.notice.is_some());
+}
+
+#[test]
 fn an_update_waits_for_a_download_to_end() {
     let (mut s, jobs, now) = listed(REPO);
     s.press_download();

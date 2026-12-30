@@ -117,6 +117,19 @@ mod tests {
     }
 
     #[test]
+    fn an_update_that_did_not_arrive_is_tried_again() {
+        let home = std::env::temp_dir().join(format!("ember-update-lost-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        // nobody listens there
+        let release = Release { url: "http://127.0.0.1:9/ember-setup.exe".into(), ..Release::sample("9.0.0") };
+        let failed = apply(&release, &Cancel::default(), &|_| {}).is_err();
+        let noted = Config::load().unwrap().installed;
+        paths::test_home::set(None);
+        std::fs::remove_dir_all(&home).ok();
+        assert!(failed && noted.is_none(), "{noted:?}");
+    }
+
+    #[test]
     fn the_highest_newer_version_with_a_checked_setup_is_offered() {
         let all = json!([
             release("v0.2.0-alpha.9", false, Some("sha256:nine")),

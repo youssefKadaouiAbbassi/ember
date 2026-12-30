@@ -81,6 +81,7 @@ fn info(name: &str) -> ModelInfo {
         missing: false,
         repo: None,
         downloaded: false,
+        extra_args: Vec::new(),
     }
 }
 

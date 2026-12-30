@@ -106,6 +106,7 @@ fn models() -> Vec<ModelInfo> {
             missing: false,
             repo: None,
             downloaded: true,
+            extra_args: Vec::new(),
         },
         ModelInfo {
             own: Chosen::default(),
@@ -133,6 +134,7 @@ fn models() -> Vec<ModelInfo> {
             missing: false,
             repo: None,
             downloaded: true,
+            extra_args: Vec::new(),
         },
     ]
 }

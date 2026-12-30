@@ -226,6 +226,8 @@ fn a_chosen_context_that_needs_more_than_is_free_cannot_be_started() {
     assert_eq!(s.cannot_start(&m(Some(32_768))), None);
     let why = s.cannot_start(&m(Some(262_144))).unwrap();
     assert!(why.contains("256K and the drafter do not fit") && why.contains("GB are missing"), "{why}");
+    // what its own engine arguments make of it is not for ember to say
+    assert_eq!(s.cannot_start(&ModelInfo { extra_args: vec!["--no-mmap".into()], ..m(Some(262_144)) }), None);
     // Auto gives way by itself, so nothing is said to be missing
     s.gpu = Some(card(2_500));
     s.taken[0].mib = 15_000;

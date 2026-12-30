@@ -1,6 +1,6 @@
 //! Newer versions of ember and of the engines: looking for them, offering and installing them.
 
-use super::{AppState, Job, Over, Page, Run, percent_of};
+use super::{AppState, Job, Listing, Over, Page, Run, percent_of};
 use crate::engine::Newer;
 use crate::events::Event;
 use crate::http::first_line;
@@ -107,7 +107,8 @@ impl AppState {
     /// model is not: it goes on, and the new ember finds it.
     pub fn can_update(&self) -> bool {
         let fetching = |kind| matches!(self.engine(kind).update, Update::Fetching { .. });
-        !self.is_downloading() && !self.is_busy() && !fetching(Kind::Llama) && !fetching(Kind::Flyx)
+        let looking = matches!(self.listing, Listing::Loading { .. });
+        !self.is_downloading() && !looking && !self.is_busy() && !fetching(Kind::Llama) && !fetching(Kind::Flyx)
     }
 
     /// Something newer waits in the settings, ember or an engine.
