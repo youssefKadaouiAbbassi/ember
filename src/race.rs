@@ -199,12 +199,7 @@ impl Launch<'_> {
     }
 
     fn keep(&self, race: &Race) -> Result<()> {
-        Config::update(|c| {
-            if let Some(m) = c.models.iter_mut().find(|m| m.path == self.m.path) {
-                m.race = Some(race.clone());
-            }
-        })?;
-        Ok(())
+        Config::edit_model(&self.m.name, |m| m.race = Some(race.clone()))
     }
 
     /// `tools`: also find out whether it can use one.

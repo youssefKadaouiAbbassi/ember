@@ -3,10 +3,9 @@
 
 use crate::events::{Cancel, Event};
 use crate::paths::{self, Config};
-use crate::{download, http, install};
+use crate::{download, github, install};
 use anyhow::{Context, Result};
 use semver::Version;
-use serde_json::Value;
 
 /// What a release calls the package for this system. `scripts/bundle.sh` makes them.
 const SETUP: &str = if cfg!(windows) {
@@ -33,16 +32,14 @@ impl Release {
 }
 
 /// The highest published version above `current` that has a setup with a checksum.
-fn newest(releases: &Value, current: &str) -> Option<Release> {
+fn newest(releases: &[github::Release], current: &str) -> Option<Release> {
     let current = Version::parse(current).ok()?;
-    let read = |release: &Value| {
-        let version = Version::parse(release["tag_name"].as_str()?.trim_start_matches('v')).ok()?;
-        let setup = release["assets"].as_array()?.iter().find(|a| a["name"] == SETUP)?;
-        let sha256 = setup["digest"].as_str()?.strip_prefix("sha256:")?.to_string();
-        let url = setup["browser_download_url"].as_str()?.to_string();
-        (release["draft"] != true && version > current).then_some((version, url, sha256))
+    let read = |release: &github::Release| {
+        let version = Version::parse(release.tag.trim_start_matches('v')).ok()?;
+        let setup = release.assets.iter().find(|a| a.name == SETUP)?;
+        (!release.draft && version > current).then_some((version, setup.url.clone(), setup.sha256()?.to_string()))
     };
-    let (version, url, sha256) = releases.as_array()?.iter().filter_map(read).max_by(|a, b| a.0.cmp(&b.0))?;
+    let (version, url, sha256) = releases.iter().filter_map(read).max_by(|a, b| a.0.cmp(&b.0))?;
     Some(Release { version: version.to_string(), url, sha256 })
 }
 
@@ -72,8 +69,8 @@ fn clear(current: &str) {
 /// Asks GitHub for a version newer than this one.
 pub fn check() -> Result<Option<Release>> {
     clear(env!("CARGO_PKG_VERSION"));
-    let api = env!("CARGO_PKG_REPOSITORY").replace("https://github.com/", "https://api.github.com/repos/");
-    Ok(newest(&http::get_json(&format!("{api}/releases?per_page=20"), None)?, env!("CARGO_PKG_VERSION")))
+    let repo = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/");
+    Ok(newest(&github::releases(repo)?, env!("CARGO_PKG_VERSION")))
 }
 
 /// Downloads the setup of `release` and starts it. It replaces ember and opens the new one, so
@@ -97,7 +94,7 @@ pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn release(tag: &str, draft: bool, digest: Option<&str>) -> Value {
         json!({ "tag_name": tag, "draft": draft, "assets": [
@@ -130,11 +127,12 @@ mod tests {
             release("v0.4.0", false, None),
             { "tag_name": "nightly", "assets": [] },
         ]);
+        let all: Vec<github::Release> = serde_json::from_value(all).unwrap();
         let found = newest(&all, "0.2.0-alpha.3").unwrap();
         assert_eq!((found.version.as_str(), found.sha256.as_str()), ("0.2.0-alpha.10", "ten"));
         assert_eq!(found.url, "https://x/v0.2.0-alpha.10");
         assert_eq!(newest(&all, "0.2.0-alpha.10"), None);
         assert_eq!(newest(&all, "0.2.0"), None, "a preview is older than its final version");
-        assert_eq!(newest(&json!({ "message": "rate limited" }), "0.1.0"), None);
+        assert_eq!(newest(&[], "0.1.0"), None);
     }
 }

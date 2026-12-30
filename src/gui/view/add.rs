@@ -4,9 +4,10 @@
 use super::group::{button, figures, heading, muted, panel, quiet, rows, segments, size};
 use super::makers::logo;
 use super::{change_model, choose_file, memory};
+use crate::fit::{self, Fit};
 use crate::gpu::Gpu;
 use crate::gui::state::{AppState, Listing, Offer, gb};
-use crate::hf::{self, Fit, Version};
+use crate::hf::{self, Version};
 use crate::opencode;
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, Switch, TextInput};
@@ -139,7 +140,7 @@ fn find(s: &AppState, answer: Option<El>, k: &Kit) -> El {
 }
 
 fn versions(s: &AppState, offer: &Offer, k: &Kit) -> El {
-    let model = offer.repo.rsplit('/').next().unwrap_or(&offer.repo).trim_end_matches("-GGUF");
+    let model = hf::short_name(&offer.repo);
     let best = s.best_of(&offer.versions);
     let order = s.version_order(&offer.versions);
     let hidden = |i: usize| s.fit_of(&offer.versions[i]).is_some_and(|fit| !fit.runs_well());
@@ -291,7 +292,7 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         ],
         (Some(Fit::TooBig), Some(room)) => vec![
             line("Too big for the memory that is free right now.".into()).color(k.c.danger.fg),
-            line(hf::too_big(version.in_memory(), version.experts, &room)).color(k.c.text_muted),
+            line(fit::too_big(version.in_memory(), version.experts, &room)).color(k.c.text_muted),
         ],
         (Some(_), _) if s.card_free_mib().is_some_and(|free| needs <= free) => {
             vec![line(format!("Runs fully on your GPU, at full speed. Uses about {} GB of it.", gb(needs)))]

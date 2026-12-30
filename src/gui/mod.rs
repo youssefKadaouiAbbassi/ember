@@ -94,8 +94,7 @@ fn deliver(app: &AppHandle<AppState>, msg: Msg) {
         act(s, next, tx);
         // the model went away while only the tray icon stood for it: say so in the window
         if s.in_tray && s.active_model().is_none() && next == Next::Nothing {
-            s.shown();
-            TRAY.clear();
+            leave_tray(s);
             back.open();
         }
     });

@@ -3,10 +3,11 @@
 
 use crate::engine::Caps;
 use crate::events::Cancel;
-use crate::gpu;
+use crate::fit;
 use crate::memory;
-use crate::paths::{self, ModelEntry};
+use crate::paths::{self, Config, EngineEntry, ModelEntry};
 use crate::server::{self, Experts, Settings, Spec, Vision};
+use crate::{gguf, gpu, hf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -356,19 +357,42 @@ pub fn compare(port: u16, alias: &str) -> Result<Speed> {
 }
 
 pub struct Runner<'a> {
-    pub server: &'a Path,
-    pub caps: &'a Caps,
-    pub model: &'a ModelEntry,
-    pub port: u16,
-    pub safety_mib: u64,
-    pub gpu_index: u32,
-    pub experts: Experts,
-    pub cancel: &'a Cancel,
+    server: &'a Path,
+    caps: &'a Caps,
+    model: &'a ModelEntry,
+    port: u16,
+    safety_mib: u64,
+    gpu_index: u32,
+    experts: Experts,
+    cancel: &'a Cancel,
     /// Only the short measurement, to hold drafters against each other.
     pub short: bool,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    pub fn new(
+        cfg: &Config,
+        engine: &'a EngineEntry,
+        caps: &'a Caps,
+        model: &'a ModelEntry,
+        room: Option<&fit::Room>,
+        cancel: &'a Cancel,
+    ) -> Result<Runner<'a>> {
+        let meta = gguf::read(&model.path)?;
+        let experts = Experts::pick(caps, &meta, hf::in_memory(&model.path), room);
+        Ok(Runner {
+            server: &engine.server,
+            caps,
+            model,
+            port: cfg.port,
+            safety_mib: fit::Room::margin_on(room, cfg),
+            gpu_index: cfg.gpu_index,
+            experts,
+            cancel,
+            short: false,
+        })
+    }
+
     /// Start the model with `s`, measure it, and shut it down again.
     pub fn run(&self, s: &Settings) -> RunResult {
         let mut r = RunResult {
@@ -425,7 +449,7 @@ impl Runner<'_> {
             child.wait().ok();
             Ok((measured?, peaks))
         })();
-        let log_text = std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+        let log_text = server::log_text(&log);
         r.offload = server::parse_offload(&log_text);
         self.wait_for_release(before.as_ref());
 

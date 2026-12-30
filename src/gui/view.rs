@@ -1,5 +1,5 @@
 //! What the window draws: one model at a time with its Start button, the card's memory at the
-//! bottom, and a second page to add a model. The approved design is
+//! bottom, a second page to add a model and a third for the settings. The approved design is
 //! `docs/design/ember-window-design.html`, layout 2. Every function here is a pure function of
 //! `AppState`: handlers call the state's action functions and nothing else.
 
@@ -171,10 +171,10 @@ fn toasts(s: &AppState, height: f32, k: &Kit) -> Option<El> {
     }
     // above the memory band, unless the window is so low that it would cover a button there
     let bottom = match s.page {
-        Page::Home if height >= 600.0 => 140.0,
-        Page::Home | Page::Add | Page::Settings => 24.0,
+        Page::Home if height >= 600.0 => look::ABOVE_MEMORY,
+        Page::Home | Page::Add | Page::Settings => look::NOTICE_MARGIN,
     };
-    let region = ToastRegion::new().pin(None, None, Some(24.0), Some(bottom));
+    let region = ToastRegion::new().pin(None, None, Some(look::NOTICE_MARGIN), Some(bottom));
     (!toasts.is_empty()).then(|| toasts.into_iter().fold(region, ToastRegion::toast).build(k))
 }
 

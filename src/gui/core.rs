@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 /// One registered model, as a row shows it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelInfo {
     pub own: Chosen,
     pub name: String,
@@ -186,14 +186,13 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
     } else {
         Some((Kind::Llama, format!("{}, because it has arguments of its own", Kind::Llama.name())))
     };
-    let on_flyx = engine == Choice::Flyx
-        || engine == Choice::Auto && race.as_ref().is_some_and(|(winner, _)| *winner == Kind::Flyx);
+    let on_flyx = engine.kind(race.as_ref().map(|(winner, _)| *winner)) == Kind::Flyx;
     // measured with llama.cpp
     let measured = tune::TuneFile::load(model).filter(|_| !on_flyx);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
     let meta = gguf::read(&model.path).ok();
     let meta = meta.as_deref();
-    let max_ctx = meta.and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
+    let max_ctx = meta.and_then(gguf::Meta::ctx_train);
     ModelInfo {
         ctx: model.ctx.map(|ctx| ctx.min(max_ctx.unwrap_or(ctx))),
         own: Chosen {
@@ -243,15 +242,6 @@ fn is_ours(model: &ModelEntry) -> bool {
 fn delete_files(model: &ModelEntry, others: &[ModelEntry]) -> Result<()> {
     let parts = hf::parts_of(&model.path);
     models::delete_unused(parts.iter().chain(&model.mmproj).chain(&model.draft).chain(&model.best_draft), others)
-}
-
-fn edit_model(name: &str, edit: impl FnOnce(&mut ModelEntry)) -> Result<()> {
-    Config::update(|c| {
-        if let Some(m) = c.models.iter_mut().find(|m| m.name == name) {
-            edit(m);
-        }
-    })?;
-    Ok(())
 }
 
 impl Core for RealCore {
@@ -310,7 +300,7 @@ impl Core for RealCore {
     }
 
     fn choose(&self, model: &str, own: Own) -> Result<()> {
-        edit_model(model, |m| match own {
+        Config::edit_model(model, |m| match own {
             Own::Context(ctx) => m.ctx = ctx,
             Own::Images(on) => m.images = on,
             Own::Drafter(on) => m.drafter = on,
@@ -319,7 +309,7 @@ impl Core for RealCore {
     }
 
     fn compare_again(&self, model: &str) -> Result<()> {
-        edit_model(model, |m| m.race = None)
+        Config::edit_model(model, |m| m.race = None)
     }
 
     fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
@@ -340,7 +330,7 @@ impl Core for RealCore {
     }
 
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {
-        edit_model(model, |m| m.last_tps = Some(tps))
+        Config::edit_model(model, |m| m.last_tps = Some(tps))
     }
 
     fn remove(&self, model: &str, delete: bool) -> Result<()> {

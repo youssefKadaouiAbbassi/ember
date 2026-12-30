@@ -1,7 +1,8 @@
 //! Small HTTP helpers shared by the GitHub, Hugging Face and local-server calls.
 
 use crate::download::CONNECTIONS;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::Read;
 use std::sync::LazyLock;
@@ -47,28 +48,20 @@ pub fn authorized<B>(req: ureq::RequestBuilder<B>, bearer: Option<&str>) -> ureq
     }
 }
 
-/// GET a JSON document. `bearer` is sent as an Authorization header when present.
-pub fn get_json(url: &str, bearer: Option<&str>) -> Result<Value> {
-    get_json_query(url, &[], bearer)
+/// GET a JSON document. `query` is encoded for the URL, `bearer` is sent as an Authorization header.
+pub fn get_json<T: DeserializeOwned>(url: &str, query: &[(&str, &str)], bearer: Option<&str>) -> Result<T> {
+    get_json_or_status(url, query, bearer)?.map_err(|(status, body)| {
+        anyhow!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>())
+    })
 }
 
-/// Like `get_json`, with query parameters that are encoded for the URL.
-pub fn get_json_query(url: &str, query: &[(&str, &str)], bearer: Option<&str>) -> Result<Value> {
-    match get_json_or_status(url, query, bearer)? {
-        Ok(json) => Ok(json),
-        Err((status, body)) => {
-            bail!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>())
-        }
-    }
-}
-
-/// Like `get_json_query`; an answer other than 200 comes back as its status and text, for callers
+/// Like `get_json`; an answer other than 200 comes back as its status and text, for callers
 /// that give each status its own meaning.
-pub fn get_json_or_status(
+pub fn get_json_or_status<T: DeserializeOwned>(
     url: &str,
     query: &[(&str, &str)],
     bearer: Option<&str>,
-) -> Result<std::result::Result<Value, (u16, String)>> {
+) -> Result<std::result::Result<T, (u16, String)>> {
     let mut req = ask(url, bearer).header("Accept", "application/json");
     for (k, v) in query {
         req = req.query(k, v);
@@ -83,7 +76,7 @@ pub fn get_json_or_status(
         .with_config()
         .limit(64 << 20)
         .read_json()
-        .with_context(|| format!("{url} did not return JSON"))?;
+        .with_context(|| format!("{url} gave an answer that ember does not understand"))?;
     Ok(Ok(json))
 }
 

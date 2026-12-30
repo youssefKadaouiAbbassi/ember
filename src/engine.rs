@@ -2,6 +2,7 @@
 //! llama.cpp's flags change between builds, so ember reads each build's `--help` and only uses what it has.
 
 use crate::events::{Cancel, Event, Step};
+use crate::github::{self, Release};
 use crate::paths::{self, Config, EngineEntry, Kind};
 use crate::run::now_unix;
 use crate::{download, gpu, http};
@@ -171,30 +172,6 @@ impl Caps {
     }
 }
 
-fn github_json(url: &str) -> Result<serde_json::Value> {
-    let token = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")).ok();
-    http::get_json(url, token.as_deref())
-}
-
-/// One file of a release.
-struct Asset {
-    name: String,
-    url: String,
-    /// GitHub's own checksum of it; releases from before 2025 have none.
-    sha256: Option<String>,
-}
-
-fn asset_list(release: &serde_json::Value) -> Vec<Asset> {
-    let read = |x: &serde_json::Value| {
-        Some(Asset {
-            name: x["name"].as_str()?.to_string(),
-            url: x["browser_download_url"].as_str()?.to_string(),
-            sha256: x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
-        })
-    };
-    release["assets"].as_array().map_or_default(|all| all.iter().filter_map(read).collect())
-}
-
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -313,27 +290,22 @@ impl InstallOpts {
         let prefix = if self.repo == DEFAULT_REPO { String::new() } else { format!("{}-", paths::slug(owner)) };
         format!("{prefix}{}-{label}", paths::slug(tag))
     }
-    fn api(&self) -> String {
-        format!("https://api.github.com/repos/{}", self.repo)
-    }
     fn backend(&self) -> String {
         self.backend.clone().unwrap_or_else(|| gpu::backend().to_string())
     }
-    /// The files of `release` for this system, and all it has.
-    fn pick(&self, release: &serde_json::Value) -> Option<(Picked, Vec<Asset>)> {
-        let assets = asset_list(release);
-        let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
-        let picked = match self.kind {
+    /// The files of `release` for this system.
+    fn pick(&self, release: &Release) -> Option<Picked> {
+        let names: Vec<String> = release.assets.iter().map(|a| a.name.clone()).collect();
+        match self.kind {
             Kind::Llama => pick_assets(&names, Os::current(), &self.backend(), self.cuda.as_deref()),
             Kind::Flyx => pick_flyx(&names, Os::current()),
-        };
-        picked.map(|p| (p, assets))
+        }
     }
     /// The newest release that has a build for this system.
-    fn newest(&self) -> Result<serde_json::Value> {
-        github_json(&format!("{}/releases?per_page=20", self.api()))?
-            .as_array()
-            .and_then(|list| list.iter().find(|r| self.pick(r).is_some()).cloned())
+    fn newest(&self) -> Result<Release> {
+        github::releases(&self.repo)?
+            .into_iter()
+            .find(|release| self.pick(release).is_some())
             .ok_or_else(|| anyhow!("no recent release of {} has a {} build for this system", self.repo, self.backend()))
     }
 }
@@ -372,7 +344,7 @@ pub fn newer(cfg: &Config, kind: Kind) -> Result<Option<Newer>> {
         bail!("this engine did not come from {}, so ember does not know what is newer", kind.repo());
     }
     let newest = InstallOpts::of(kind).newest()?;
-    Ok(newer_than(engine, newest["tag_name"].as_str().unwrap_or_default(), now_unix()))
+    Ok(newer_than(engine, &newest.tag, now_unix()))
 }
 
 /// Download a build, unpack it, check that it runs and make it the active engine.
@@ -381,24 +353,23 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
     let Some(_turn) = paths::turn_at("engines", &|_| cancel.is_cancelled())? else {
         bail!("the engine download was cancelled");
     };
-    let api = opts.api();
     let backend = opts.backend();
 
     let mut tag = opts.tag.clone();
     if tag.is_none() && opts.stable {
-        let latest = github_json(&format!("{api}/releases/latest"))?;
+        let latest = github::latest(&opts.repo)?;
         // llama.cpp's versioned releases carry only a pointer to the build they were cut from
-        tag = match asset_list(&latest).into_iter().find(|a| a.name == "nightly-tag.txt") {
-            Some(pointer) => Some(http::get_text(&pointer.url)?.trim().to_string()),
-            None => latest["tag_name"].as_str().map(str::to_string),
-        };
+        tag = Some(match latest.assets.iter().find(|a| a.name == "nightly-tag.txt") {
+            Some(pointer) => http::get_text(&pointer.url)?.trim().to_string(),
+            None => latest.tag,
+        });
     }
     let release = match &tag {
-        Some(t) => github_json(&format!("{api}/releases/tags/{t}"))?,
+        Some(t) => github::tagged(&opts.repo, t)?,
         None => opts.newest()?,
     };
-    let tag = release["tag_name"].as_str().unwrap_or("unknown").to_string();
-    let (picked, assets) = opts.pick(&release).ok_or_else(|| {
+    let tag = release.tag.clone();
+    let picked = opts.pick(&release).ok_or_else(|| {
         anyhow!("release {tag} of {} has no {backend} build for this system (see `--backend`, `--cuda`)", opts.repo)
     })?;
     let name = opts.name(&tag, &picked.label);
@@ -410,13 +381,13 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         on(Event::Note(format!("Downloading engine {name} from {}", opts.repo)));
         let fetch = |file: &str, to: &Path| {
             on(Event::File(file.to_string()));
-            let asset = assets.iter().find(|a| a.name == file).context("the release lost a file")?;
+            let asset = release.assets.iter().find(|a| a.name == file).context("the release lost a file")?;
             // left by a try that ended later on
-            if asset.sha256.as_deref().is_some_and(|sha256| download::has_sha256(to, sha256)) {
+            if asset.sha256().is_some_and(|sha256| download::has_sha256(to, sha256)) {
                 return Ok(());
             }
             let progress = |done, total| on(Event::Progress { done, total });
-            download::fetch(&asset.url, to, None, asset.sha256.as_deref(), cancel, &progress)
+            download::fetch(&asset.url, to, None, asset.sha256(), cancel, &progress)
         };
         // unpacked beside its place and moved there when complete: a start that was cancelled
         // halfway must not leave something that looks like an engine

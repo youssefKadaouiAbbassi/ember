@@ -25,8 +25,10 @@ mod download;
 mod drafter;
 mod engine;
 mod events;
+mod fit;
 mod flyx;
 mod gguf;
+mod github;
 mod gpu;
 mod gui;
 mod hf;
@@ -354,8 +356,9 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Files { repo } => files(&repo),
         Cmd::Pull { repo, quant, file, vision, draft, dir } => {
             let mut cfg = Config::load()?;
+            let meter = RefCell::new(None);
             let o = hf::PullOpts { repo: &repo, quant: quant.as_deref(), file: file.as_deref(), vision, draft, dir };
-            let m = hf::pull(&mut cfg, &o)?;
+            let m = hf::pull(&mut cfg, &o, &|e| print_event(&meter, e))?;
             print_model(&cfg, &m);
             out!("Next: `ember tune {0}` to measure it, or `ember start {0}`.", m.name);
             Ok(())
@@ -521,9 +524,9 @@ fn tune_cmd(
     let caps = engine::caps(&eng)?;
     run::need_port(cfg.port)?;
     let meta = gguf::read(&m.path)?;
-    let train = u32::try_from(meta.ctx_train().unwrap_or(131_072)).unwrap_or(u32::MAX);
+    let train = meta.ctx_train().unwrap_or(server::AUTO_CTX_MAX);
     let min_ctx = min_ctx.unwrap_or(cfg.min_ctx).min(train);
-    let max_ctx = max_ctx.unwrap_or(131_072).min(train).max(min_ctx);
+    let max_ctx = max_ctx.unwrap_or(server::AUTO_CTX_MAX).min(train).max(min_ctx);
     let kvs = if kv.is_empty() {
         let mut v = vec!["f16".to_string()];
         if caps.has("q8_0") {
@@ -541,8 +544,8 @@ fn tune_cmd(
         specs.extend([Spec::Draft, Spec::DraftCpu]);
     }
     let gpu = gpu::query(cfg.gpu_index);
-    let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
-    let avail_mib = room.as_ref().map(hf::Room::avail);
+    let room = gpu.as_ref().map(|g| fit::Room::now(g, &cfg));
+    let avail_mib = room.as_ref().map(fit::Room::avail);
     let vision = vision.unwrap_or_else(|| run::default_vision(&m));
     let plan = tune::Plan { min_ctx, max_ctx, kvs, vision, specs, quick, avail_mib };
 
@@ -553,7 +556,7 @@ fn tune_cmd(
             g.name,
             g.total_mib,
             g.used_mib,
-            hf::Room::margin_on(room.as_ref(), &cfg)
+            fit::Room::margin_on(room.as_ref(), &cfg)
         );
     } else {
         note!("  GPU memory cannot be measured: only speed and stability are compared");
@@ -562,17 +565,7 @@ fn tune_cmd(
 
     let cancel = Cancel::default();
     let _turn = run::turn_at_the_card(&cancel)?;
-    let runner = tune::Runner {
-        server: &eng.server,
-        caps: &caps,
-        model: &m,
-        port: cfg.port,
-        safety_mib: hf::Room::margin_on(room.as_ref(), &cfg),
-        gpu_index: cfg.gpu_index,
-        experts: server::Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()),
-        cancel: &cancel,
-        short: false,
-    };
+    let runner = tune::Runner::new(&cfg, &eng, &caps, &m, room.as_ref(), &cancel)?;
     let results = tune::search(&plan, |s| runner.run(s));
     if cancel.is_cancelled() {
         bail!("tuning was stopped from another window or terminal; nothing was saved");
@@ -736,7 +729,7 @@ fn search(query: &str, uncensored: bool, sort: hf::Sort, limit: usize) -> Result
 
 fn files(repo: &str) -> Result<()> {
     let cfg = Config::load()?;
-    let room = gpu::query(cfg.gpu_index).map(|g| hf::Room::now(&g, &cfg));
+    let room = gpu::query(cfg.gpu_index).map(|g| fit::Room::now(&g, &cfg));
     let mut list = hf::files(repo)?;
     list.sort_by_key(|f| f.size);
     let mut versions = hf::versions(&list);
@@ -744,16 +737,16 @@ fn files(repo: &str) -> Result<()> {
     // every part of a version says how all of it fits
     let fit = |f: &hf::RepoFile| {
         let version = versions.iter().find(|v| v.files.contains(f))?;
-        Some(hf::fit_alone(version.in_memory(), version.experts, &room?))
+        Some(fit::alone(version.in_memory(), version.experts, &room?))
     };
     for f in &list {
         let kind = match models::classify(&f.path) {
             models::Kind::Model => match fit(f) {
                 None => "",
-                Some(hf::Fit::WithDrafter | hf::Fit::Fits) => "fits the GPU right now",
-                Some(hf::Fit::Tight) => "tight: leaves almost no GPU memory free",
-                Some(hf::Fit::Shared) => "good: bigger than the GPU, uses normal RAM too",
-                Some(hf::Fit::TooBig) => "too big for the memory that is free right now",
+                Some(fit::Fit::WithDrafter | fit::Fit::Fits) => "fits the GPU right now",
+                Some(fit::Fit::Tight) => "tight: leaves almost no GPU memory free",
+                Some(fit::Fit::Shared) => "good: bigger than the GPU, uses normal RAM too",
+                Some(fit::Fit::TooBig) => "too big for the memory that is free right now",
             },
             models::Kind::Projector => "image projector (--vision)",
             models::Kind::Draft => "draft model (--draft)",

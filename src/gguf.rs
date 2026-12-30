@@ -47,8 +47,8 @@ impl Meta {
         self.str("general.architecture").unwrap_or("")
     }
     /// The context length the model was trained for.
-    pub fn ctx_train(&self) -> Option<u64> {
-        self.int(&format!("{}.context_length", self.arch()))
+    pub fn ctx_train(&self) -> Option<u32> {
+        self.int(&format!("{}.context_length", self.arch())).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
     }
     /// Size of the vectors the model works with. A drafter only fits a model of the same size.
     pub fn width(&self) -> Option<u64> {

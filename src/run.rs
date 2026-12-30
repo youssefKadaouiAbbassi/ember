@@ -3,8 +3,8 @@
 
 use crate::engine::Caps;
 use crate::events::{Cancel, Event, Step};
+use crate::fit::{self, Fit};
 use crate::gpu::{self, Gpu};
-use crate::hf::Fit;
 use crate::paths::{self, Choice, Config, EngineEntry, Kind, ModelEntry, State};
 use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::{engine, gguf, hf, memory, models, opencode, tune};
@@ -119,13 +119,6 @@ pub fn need_port(port: u16) -> Result<()> {
     Ok(())
 }
 
-fn uses_draft_model(spec: Spec) -> bool {
-    match spec {
-        Spec::None | Spec::Ngram | Spec::BuiltIn => false,
-        Spec::Draft | Spec::DraftCpu => true,
-    }
-}
-
 /// The settings to start with: the best measured result that fits right now (the one needing the
 /// least memory when none fits), else safe defaults for a model that was never measured.
 /// The second value is the measured result the settings were taken from unchanged.
@@ -138,13 +131,12 @@ pub fn pick_settings(
 ) -> Result<(Settings, Option<tune::RunResult>)> {
     let without_draft = without_draft || model.draft.is_none();
     let Some(tuned) = tuned else {
-        let train = gguf::read(&model.path)?.ctx_train().unwrap_or(u64::MAX);
-        let ctx = u32::try_from(u64::from(cfg.min_ctx).min(train)).unwrap_or(cfg.min_ctx);
+        let ctx = cfg.min_ctx.min(gguf::read(&model.path)?.ctx_train().unwrap_or(u32::MAX));
         let spec = if without_draft { Spec::None } else { Spec::Draft };
         return Ok((Settings { ctx, kv: "f16".into(), spec, vision: default_vision(model) }, None));
     };
     let plain: Vec<tune::RunResult> =
-        tuned.results.iter().filter(|r| !uses_draft_model(r.settings.spec)).cloned().collect();
+        tuned.results.iter().filter(|r| !r.settings.spec.uses_drafter_file()).cloned().collect();
     let results = if without_draft && plain.iter().any(tune::RunResult::usable) { &plain } else { &tuned.results };
     let pick = tune::choose(results, avail, cfg.min_ctx).or_else(|| {
         (0..results.len()).filter(|&i| results[i].usable()).min_by_key(|&i| results[i].own_vram_mib.unwrap_or(u64::MAX))
@@ -152,7 +144,7 @@ pub fn pick_settings(
     let Some(best) = pick.map(|i| &results[i]) else {
         bail!("the last `ember tune` found no working settings for {}; run it again", model.name);
     };
-    if without_draft && uses_draft_model(best.settings.spec) {
+    if without_draft && best.settings.spec.uses_drafter_file() {
         // only drafter runs were measured: take that context, drop the drafter
         let plain = Settings {
             ctx: best.settings.ctx,
@@ -187,7 +179,7 @@ impl StartRequest {
     /// A drafter or images that are asked for by name are used, also when they are switched off.
     pub fn with_what_it_names(&self, mut m: ModelEntry) -> ModelEntry {
         let (images, drafter) = models::companions(&m);
-        if matches!(self.spec, Some(Spec::Draft | Spec::DraftCpu)) {
+        if self.spec.is_some_and(Spec::uses_drafter_file) {
             m.draft = m.draft.or(drafter);
         }
         if self.vision.is_some_and(|v| v != Vision::Off) {
@@ -197,11 +189,11 @@ impl StartRequest {
     }
 
     /// How the model fits; an error when it cannot run at all.
-    fn fit(&self, m: &ModelEntry, meta: &gguf::Meta, room: &hf::Room) -> Result<Fit> {
+    fn fit(&self, m: &ModelEntry, meta: &gguf::Meta, room: &fit::Room) -> Result<Fit> {
         let (size, experts) = (hf::in_memory(&m.path), meta.has_experts());
-        let fit = hf::fit_alone(size, experts, room);
+        let fit = fit::alone(size, experts, room);
         if fit == Fit::TooBig && !self.force {
-            bail!("{} cannot run now. {}", m.name, hf::too_big(size, experts, room));
+            bail!("{} cannot run now. {}", m.name, fit::too_big(size, experts, room));
         }
         Ok(fit)
     }
@@ -213,7 +205,7 @@ impl StartRequest {
         m: &ModelEntry,
         tuned: Option<&tune::TuneFile>,
         avail: Option<u64>,
-        train: Option<u64>,
+        train: Option<u32>,
         note: &dyn Fn(&str),
     ) -> Result<(Settings, Option<tune::RunResult>)> {
         if tuned.is_none() {
@@ -230,7 +222,7 @@ impl StartRequest {
     }
 
     /// What was asked for, over what ember picked.
-    fn change(&self, settings: &mut Settings, m: &ModelEntry, train: Option<u64>) {
+    fn change(&self, settings: &mut Settings, m: &ModelEntry, train: Option<u32>) {
         if let Some(v) = self.ctx.or(m.ctx_within(train)) {
             settings.ctx = v;
         }
@@ -255,7 +247,7 @@ pub struct Launch<'a> {
     pub m: ModelEntry,
     pub meta: Arc<gguf::Meta>,
     pub gpu: Option<Gpu>,
-    pub room: Option<hf::Room>,
+    pub room: Option<fit::Room>,
     pub fit: Option<Fit>,
     pub port: u16,
     pub alias: String,
@@ -286,11 +278,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let started = started?;
     if started.state.shares_ram {
         let State { model, kind, ram_mib, .. } = &started.state;
-        Config::update(|c| {
-            if let Some(m) = c.models.iter_mut().find(|m| m.name == *model) {
-                m.last_ram = Some((*kind, *ram_mib));
-            }
-        })?;
+        Config::edit_model(model, |m| m.last_ram = Some((*kind, *ram_mib)))?;
     }
     on(Event::Step(Step::Ready));
     Ok(started)
@@ -312,7 +300,7 @@ impl<'a> Launch<'a> {
             bail!("port {port} is already in use by another program; pass --port or change \"port\" in ember's config");
         }
         let gpu = gpu::query(cfg.gpu_index);
-        let room = gpu.as_ref().map(|g| hf::Room::now(g, &cfg));
+        let room = gpu.as_ref().map(|g| fit::Room::now(g, &cfg));
         let meta = gguf::read(&m.path)?;
         let fit = room.as_ref().map(|room| req.fit(&m, &meta, room)).transpose()?;
         let (alias, log) = (paths::slug(&m.name), paths::logs_dir().join("server.log"));
@@ -354,6 +342,7 @@ impl<'a> Launch<'a> {
             engine: name.to_string(),
             ctx: settings.ctx,
             label: settings.label(),
+            drafter: settings.spec.uses_drafter_file(),
             vision: settings.vision != Vision::Off,
             family: opencode::family(&self.m.name, self.meta.arch()),
             started_unix: now_unix(),
@@ -392,8 +381,8 @@ impl<'a> Launch<'a> {
     pub fn llama(&self) -> Result<Started> {
         let Launch { req, cfg, m, meta, room, .. } = self;
         let caps = engine::caps(&self.llama.1)?;
-        let avail = room.as_ref().map(hf::Room::avail);
-        let keep = hf::Room::margin_on(room.as_ref(), cfg);
+        let avail = room.as_ref().map(fit::Room::avail);
+        let keep = fit::Room::margin_on(room.as_ref(), cfg);
         let tuned = tune::TuneFile::load(m);
         let (settings, measured) =
             req.settings(cfg, m, tuned.as_ref(), avail, meta.ctx_train(), &|text| self.note(text))?;
@@ -464,7 +453,7 @@ fn settle(
     seconds: f64,
 ) -> Result<Started> {
     let gpu_after = gpu::query(gpu_index);
-    let log_text = std::fs::read(&state.log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    let log_text = server::log_text(&state.log);
     state.report = memory::parse_report(&log_text);
     state.host_mib = memory::parse_host(&log_text);
     state.ram_mib = free_ram_mib.saturating_sub(gpu::ram().free_mib);
@@ -530,7 +519,7 @@ impl Attempt {
         if !self.grows || experts == Experts::Plain {
             return Attempt { experts, ..self };
         }
-        let train = model.ctx_train().and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
+        let train = model.ctx_train().unwrap_or(u32::MAX);
         Attempt { ctx: server::SHARED_CTX.min(train).max(self.ctx), grows: false, experts, ..self }
     }
 

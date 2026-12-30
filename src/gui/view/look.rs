@@ -1,6 +1,7 @@
 //! The look the owner approved (`docs/design/ember-window-design.html`, "settings demo" look): Rune's
 //! kit with its own metrics and colours set to those values. Views take every colour from here.
 
+use crate::memory::Part;
 use rune::{Color, Shadow};
 use rune_kit::{
     BadgeMetrics, ButtonMetrics, BySize, Kit, PopoverMetrics, ProgressMetrics, SegmentedLook, SegmentedMetrics,
@@ -12,6 +13,12 @@ pub const TITLE_BAR: f32 = 48.0;
 
 /// Height of the one large button, Start or Stop.
 pub const HERO_BUTTON: f32 = 44.0;
+
+/// Between a notice and the edges of the window.
+pub const NOTICE_MARGIN: f32 = 24.0;
+
+/// From the bottom of the window to a notice that must not cover the memory band.
+pub const ABOVE_MEMORY: f32 = 140.0;
 
 /// The colours, as `0xRRGGBB`. All of them are opaque, so blending does not change them.
 struct Colours {
@@ -150,4 +157,22 @@ fn metrics(k: &mut Kit, look: &Colours) {
 
 fn drop(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { y, blur, color, ..Shadow::default() }
+}
+
+/// ember's own colour. It marks the running model and nothing else.
+pub fn ember(k: &Kit) -> Color {
+    Color::srgb(if k.dark { 0x00e7_6624 } else { 0x00d9_5a1b })
+}
+
+/// One colour per part, in a fixed order that keeps neighbours apart for colour-blind eyes too.
+pub fn memory(part: Part, k: &Kit) -> Color {
+    let (light, dark) = match part {
+        Part::Other => (0x0073_7780, 0x0073_7780),
+        Part::Model => (0x0025_7de0, 0x0033_8ced),
+        Part::Context => (0x00f4_7230, 0x00e7_6624),
+        Part::Drafter => (0x0000_b894, 0x0000_a888),
+        Part::Working => (0x00f2_a600, 0x00d2_8e05),
+        Part::Free => return k.c.surface_weak,
+    };
+    Color::srgb(if k.dark { dark } else { light })
 }

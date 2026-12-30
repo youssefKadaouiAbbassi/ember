@@ -2,8 +2,9 @@
 
 use crate::engine::Caps;
 use crate::events::Cancel;
+use crate::fit;
 use crate::paths::{self, Kind, ModelEntry, State};
-use crate::{flyx, gguf, hf};
+use crate::{flyx, gguf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +43,13 @@ pub enum Vision {
     Gpu,
 }
 
+impl Spec {
+    /// It guesses with a drafter that has a file of its own.
+    pub fn uses_drafter_file(self) -> bool {
+        matches!(self, Spec::Draft | Spec::DraftCpu)
+    }
+}
+
 /// One way of running a model: what ember measures and remembers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -76,7 +84,7 @@ pub fn grow_context(args: &mut Vec<String>, caps: &Caps, model: &gguf::Meta) -> 
     let Some(at) = args.iter().position(|a| a == "-c").filter(|_| caps.has("--fit-ctx")) else { return false };
     let Some(train) = model.ctx_train() else { return false };
     args[at] = "--fit-ctx".into();
-    if train > u64::from(AUTO_CTX_MAX) {
+    if train > AUTO_CTX_MAX {
         // the engine goes up to what the model says it was made for
         args.extend(["--override-kv".into(), format!("{}.context_length=int:{AUTO_CTX_MAX}", model.arch())]);
     }
@@ -102,8 +110,8 @@ pub enum Experts {
 
 impl Experts {
     /// `room` is `None` when the memory of the card is not known.
-    pub fn pick(caps: &Caps, meta: &gguf::Meta, size: u64, room: Option<&hf::Room>) -> Experts {
-        let shared = |room: &&hf::Room| hf::fit_alone(size, meta.has_experts(), room) == hf::Fit::Shared;
+    pub fn pick(caps: &Caps, meta: &gguf::Meta, size: u64, room: Option<&fit::Room>) -> Experts {
+        let shared = |room: &&fit::Room| fit::alone(size, meta.has_experts(), room) == fit::Fit::Shared;
         let Some(room) = room.filter(shared) else { return Experts::Plain };
         // the copies were only measured on an NVIDIA card
         if caps.cuda && caps.has("--moe-cache-fit") && room.holds_all(size) { Experts::Cached } else { Experts::Split }
@@ -302,8 +310,13 @@ fn keep_own_output_private() {
     }
 }
 
+/// All an engine wrote so far. Its log is not always clean text.
+pub fn log_text(log: &Path) -> String {
+    std::fs::read(log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 pub fn log_tail(log: &Path, lines: usize) -> String {
-    let text = std::fs::read(log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
+    let text = log_text(log);
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -373,16 +386,21 @@ pub struct Live {
     /// An answer is being written.
     pub busy: bool,
 }
+
+/// A count in an engine's answer; 0 when it is not there.
+pub fn count(v: &Value) -> u32 {
+    u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
 /// Reads slot 0 of the engine's `/slots` answer.
 pub fn parse_slots(v: &Value) -> Option<Live> {
     let slot = v.as_array()?.first()?;
-    let number = |v: &Value| u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     // one entry per sampled sequence in current builds, a plain object in older ones
     let next = &slot["next_token"];
-    let decoded = number(&next.get(0).unwrap_or(next)["n_decoded"]);
+    let decoded = count(&next.get(0).unwrap_or(next)["n_decoded"]);
     Some(Live {
         ctx: u32::try_from(slot["n_ctx"].as_u64()?).ok()?,
-        used: number(&slot["n_prompt_tokens"]).saturating_add(decoded),
+        used: count(&slot["n_prompt_tokens"]).saturating_add(decoded),
         decoded,
         busy: slot["is_processing"].as_bool().unwrap_or(false),
     })
@@ -603,6 +621,7 @@ mod tests {
             engine: "mine".into(),
             ctx: 1,
             label: String::new(),
+            drafter: false,
             vision: false,
             family: None,
             started_unix: 0,
@@ -676,7 +695,7 @@ mod tests {
         meta.kv.insert("general.architecture".into(), gguf::Value::Str("m".into()));
         let size = 21_713_462_944;
         let pick = |caps: &Caps, meta: &gguf::Meta, size: u64, ram_gb: u64| {
-            Experts::pick(caps, meta, size, Some(&hf::Room { card: 15_458, keep: 512, ram: ram_gb << 10, beyond: 0 }))
+            Experts::pick(caps, meta, size, Some(&fit::Room { card: 15_458, keep: 512, ram: ram_gb << 10, beyond: 0 }))
         };
         assert_eq!(pick(&cuda, &meta, size, 32), Experts::Plain, "no experts");
         meta.kv.insert("m.expert_count".into(), gguf::Value::Int(256));

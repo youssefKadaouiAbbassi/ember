@@ -1,10 +1,12 @@
 //! The model in the launcher: the list it is picked from, and the options beside it.
 
-use super::group::{button, contexts, dot, ember, engines, label, named_setting, quiet, rows, setting, size};
+use super::group::{button, contexts, dot, engines, label, named_setting, quiet, rows, setting, size};
+use super::look;
 use super::makers::logo;
+use crate::fit::{self, Fit};
 use crate::gui::core::{ModelInfo, Own};
 use crate::gui::state::{AppState, Over, Pace, Page, Run, gb};
-use crate::hf::{self, Fit};
+use crate::hf;
 use crate::paths::{AUTO_CTX, Choice};
 use crate::server::SHARED_CTX;
 use rune::{El, TextStyle, col, icon, row, text};
@@ -92,7 +94,7 @@ fn list(s: &AppState, name: &str, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(quiet(option.detail.unwrap_or_default(), k));
             let line = row().w_full().min_h(44.0).px(12.0).py(6.0).gap(10.0).center_y().radius(8.0);
             let line = line.child(logo(family_of(&families, option.id), 20.0, k)).child(names);
-            let line = line.children((running.as_deref() == Some(option.id)).then(|| dot(ember(k))));
+            let line = line.children((running.as_deref() == Some(option.id)).then(|| dot(look::ember(k))));
             let line = if option.selected { line.fill(k.c.hover) } else { line };
             line.focus_highlight(k.c.hover).hover(k.c.hover)
         })
@@ -192,7 +194,7 @@ fn companion(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> Option<El> 
         let cost = if built_in.is_some() {
             "comes inside this model".into()
         } else if drafter {
-            format!("uses about {} GB more", gb((m.drafter_bytes >> 20) + hf::WORK_MIB))
+            format!("uses about {} GB more", gb((m.drafter_bytes >> 20) + fit::WORK_MIB))
         } else {
             "uses normal RAM".into()
         };

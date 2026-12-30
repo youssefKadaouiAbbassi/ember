@@ -78,11 +78,6 @@ pub fn segments(k: &Kit) -> Kit {
     k
 }
 
-/// ember's own colour. It marks the running model and nothing else.
-pub fn ember(k: &Kit) -> Color {
-    Color::srgb(if k.dark { 0x00e7_6624 } else { 0x00d9_5a1b })
-}
-
 pub fn dot(ink: Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(ink)
 }

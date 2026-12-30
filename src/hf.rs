@@ -1,20 +1,90 @@
 //! Hugging Face: find GGUF models, list a repository's files, download with resume and checksum.
 
 use crate::events::{Cancel, Event};
-use crate::gpu::{self, Gpu};
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
 use crate::{download, gguf, http};
 use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const HUB: &str = "https://huggingface.co";
 
 fn token() -> Option<String> {
     std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// What Hugging Face says about a model. Its owner writes the card by hand, so anything can be in there.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Page {
+    id: String,
+    downloads: Option<u64>,
+    likes: Option<u64>,
+    last_modified: Option<String>,
+    created_at: Option<String>,
+    trending_score: Option<f64>,
+    #[serde(rename = "pipeline_tag")]
+    pipeline_tag: Option<String>,
+    gated: Option<Gated>,
+    gguf: Option<Inside>,
+    card_data: Option<Card>,
+}
+
+/// `false`, or how access is granted ("auto", "manual").
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Gated {
+    Always(bool),
+    AfterAsking(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct Inside {
+    architecture: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Card {
+    base_model: Option<Bases>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Bases {
+    One(String),
+    Several(Vec<String>),
+    Unreadable(IgnoredAny),
+}
+
+impl Page {
+    /// The repositories it says it was made from.
+    fn bases(&self) -> Vec<String> {
+        match self.card_data.as_ref().and_then(|card| card.base_model.as_ref()) {
+            Some(Bases::One(base)) => vec![base.clone()],
+            Some(Bases::Several(bases)) => bases.clone(),
+            Some(Bases::Unreadable(_)) | None => Vec::new(),
+        }
+    }
+}
+
+/// A file or folder of a repository.
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(rename = "type")]
+    kind: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    lfs: Option<Large>,
+}
+
+#[derive(Deserialize)]
+struct Large {
+    oid: String,
+    size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +95,19 @@ pub struct Hit {
     pub updated: String,
     pub trending: f64,
     pub images: bool,
+}
+
+impl From<Page> for Hit {
+    fn from(page: Page) -> Hit {
+        Hit {
+            updated: page.last_modified.or(page.created_at).unwrap_or_default().chars().take(10).collect(),
+            images: page.pipeline_tag.is_some_and(|tag| tag.contains("image")),
+            trending: page.trending_score.unwrap_or(0.0),
+            downloads: page.downloads.unwrap_or(0),
+            likes: page.likes.unwrap_or(0),
+            id: page.id,
+        }
+    }
 }
 
 /// Words that model authors use for models with refusals removed.
@@ -79,27 +162,8 @@ pub fn search(query: &str, uncensored: bool, sort: Sort, limit: usize) -> Result
             ("direction", "-1"),
             ("limit", &limit_s),
         ];
-        let page = http::get_json_query(&format!("{HUB}/api/models"), &params, token().as_deref())?;
-        Ok(page.as_array().map_or_default(|a| {
-            a.iter()
-                .filter_map(|m| {
-                    Some(Hit {
-                        id: m["id"].as_str()?.to_string(),
-                        downloads: m["downloads"].as_u64().unwrap_or(0),
-                        likes: m["likes"].as_u64().unwrap_or(0),
-                        updated: m["lastModified"]
-                            .as_str()
-                            .or(m["createdAt"].as_str())
-                            .unwrap_or("")
-                            .chars()
-                            .take(10)
-                            .collect(),
-                        trending: m["trendingScore"].as_f64().unwrap_or(0.0),
-                        images: m["pipeline_tag"].as_str().is_some_and(|t| t.contains("image")),
-                    })
-                })
-                .collect()
-        }))
+        let pages: Vec<Page> = http::get_json(&format!("{HUB}/api/models"), &params, token().as_deref())?;
+        Ok(pages.into_iter().map(Hit::from).collect())
     })?;
     Ok(merge_hits(pages, sort, limit))
 }
@@ -111,50 +175,46 @@ pub struct RepoFile {
     pub sha256: Option<String>,
 }
 
-pub fn parse_tree(tree: &Value) -> Vec<RepoFile> {
-    tree.as_array().map_or_default(|a| {
-        a.iter()
-            .filter(|f| f["type"] == "file")
-            .filter_map(|f| {
-                let path = f["path"].as_str()?.to_string();
-                // a name that would leave the download folder on Windows is not a file ember fetches
-                let safe = !path.contains(['\\', ':']);
-                (safe && path.to_lowercase().ends_with(".gguf")).then(|| RepoFile {
-                    path,
-                    size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0),
-                    sha256: f["lfs"]["oid"].as_str().map(str::to_string),
-                })
-            })
-            .collect()
-    })
+impl RepoFile {
+    /// Its name without the folders it is in.
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// The GGUF files of a repository.
+fn models_in(tree: Vec<Entry>) -> Vec<RepoFile> {
+    // a name that would leave the download folder on Windows is not a file ember fetches
+    let wanted = |path: &str| !path.contains(['\\', ':']) && path.to_lowercase().ends_with(".gguf");
+    let files = tree.into_iter().filter(|entry| entry.kind == "file" && wanted(&entry.path));
+    files
+        .map(|Entry { path, size, lfs, .. }| match lfs {
+            Some(large) => RepoFile { path, size: large.size, sha256: Some(large.oid) },
+            None => RepoFile { path, size, sha256: None },
+        })
+        .collect()
 }
 
 pub fn files(repo: &str) -> Result<Vec<RepoFile>> {
     let url = format!("{HUB}/api/models/{repo}/tree/main");
-    let tree = http::get_json_query(&url, &[("recursive", "true")], token().as_deref())
+    let tree = http::get_json(&url, &[("recursive", "true")], token().as_deref())
         .with_context(|| format!("cannot list {repo} (check the name: owner/repository)"))?;
-    let list = parse_tree(&tree);
+    let list = models_in(tree);
     if list.is_empty() {
         bail!("{repo} has no GGUF files");
     }
     Ok(list)
 }
 
-fn name_of(repo: &str) -> &str {
-    repo.rsplit('/').next().unwrap_or(repo)
-}
-
-/// The repositories a page says it was made from.
-fn bases(page: &Value) -> Vec<String> {
-    let base = &page["cardData"]["base_model"];
-    let several = base.as_array().into_iter().flatten().filter_map(Value::as_str);
-    base.as_str().into_iter().chain(several).map(String::from).collect()
+/// The name of a repository without its owner, and without the word for its file format.
+pub fn short_name(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF")
 }
 
 /// A model's name without what follows its size: finetunes, formats and drafters of one model all
 /// share it. `Qwen3-Coder-30B-A3B-Instruct` is `Qwen3-Coder-30B-A3B`.
 pub fn family_name(repo: &str) -> &str {
-    let name = name_of(repo);
+    let name = short_name(repo);
     let is_size = |word: &str| {
         let count = word.strip_suffix(['B', 'b', 'M', 'm']);
         count.is_some_and(|n| n.ends_with(|c: char| c.is_ascii_digit()))
@@ -168,7 +228,7 @@ pub fn family_name(repo: &str) -> &str {
         }
         at += 1;
     }
-    end.map_or_else(|| name.trim_end_matches("-GGUF"), |end| &name[..end])
+    end.map_or(name, |end| &name[..end])
 }
 
 /// The family names of a repository and of what it was made from.
@@ -178,13 +238,14 @@ pub fn lineage(repo: &str) -> Vec<String> {
     for _ in 0..4 {
         let Some(repo) = next.take() else { break };
         // a page that is gone ends the line: what was found before it still counts
-        let page = http::get_json(&format!("{HUB}/api/models/{repo}"), token().as_deref()).unwrap_or_default();
+        let page: Page =
+            http::get_json(&format!("{HUB}/api/models/{repo}"), &[], token().as_deref()).unwrap_or_default();
         // a renamed repository answers under its new name
-        let name = family_name(page["id"].as_str().unwrap_or(&repo)).to_string();
+        let name = family_name(if page.id.is_empty() { &repo } else { &page.id }).to_string();
         if !names.contains(&name) {
             names.push(name);
         }
-        next = bases(&page).into_iter().next();
+        next = page.bases().into_iter().next();
     }
     names
 }
@@ -210,19 +271,13 @@ pub fn of_architecture(query: &str, architectures: &[&str]) -> Result<Vec<Found>
         ("expand[]", "downloads"),
         ("expand[]", "cardData"),
     ];
-    let page = http::get_json_query(&format!("{HUB}/api/models"), &params, token().as_deref())?;
-    Ok(page.as_array().map_or_default(|a| {
-        a.iter()
-            .filter(|m| m["gguf"]["architecture"].as_str().is_some_and(|arch| architectures.contains(&arch)))
-            .filter_map(|m| {
-                Some(Found {
-                    repo: m["id"].as_str()?.to_string(),
-                    downloads: m["downloads"].as_u64().unwrap_or(0),
-                    bases: bases(m),
-                })
-            })
-            .collect()
-    }))
+    let pages: Vec<Page> = http::get_json(&format!("{HUB}/api/models"), &params, token().as_deref())?;
+    let of_one = |page: &Page| {
+        let architecture = page.gguf.as_ref().and_then(|inside| inside.architecture.as_deref());
+        architecture.is_some_and(|arch| architectures.contains(&arch))
+    };
+    let found = |page: Page| Found { bases: page.bases(), downloads: page.downloads.unwrap_or(0), repo: page.id };
+    Ok(pages.into_iter().filter(of_one).map(found).collect())
 }
 
 /// The start of a file's header, read without downloading the file.
@@ -293,7 +348,7 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     };
     let mut within = None;
     let wanted: Vec<String> = if let Some(name) = file {
-        let named = |f: &&RepoFile| f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let named = |f: &&RepoFile| f.name().eq_ignore_ascii_case(name);
         let hit = files.iter().find(|f| f.path.eq_ignore_ascii_case(name));
         within = hit.map(|f| folder(&f.path));
         let hit = hit.or_else(|| files.iter().find(named));
@@ -328,7 +383,6 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     }
 }
 
-/// A path inside a repository as it goes into a URL.
 /// What stays as it is in the path of an address.
 const IN_A_PATH: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'/');
 
@@ -337,11 +391,11 @@ fn url_of(repo: &str, f: &RepoFile) -> String {
 }
 
 pub fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
-    dir.join(f.path.rsplit('/').next().unwrap_or(&f.path))
+    dir.join(f.name())
 }
 
 /// Fetches one file, unless it is already there, and checks it against the repository's checksum.
-pub fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
     let dest = dest_of(f, dir);
     if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
         progress(f.size, f.size);
@@ -351,10 +405,17 @@ pub fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &d
     Ok(dest)
 }
 
-fn fetch_with_meter(repo: &str, f: &RepoFile, dir: &Path) -> Result<PathBuf> {
-    let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-    let meter = std::cell::RefCell::new(download::Meter::new(name));
-    fetch(repo, f, dir, &Cancel::default(), &|done, total| meter.borrow_mut().tick(done, total))
+/// The same for one of several files that count together: `before` bytes of `total` came earlier.
+pub fn fetch_among(
+    (before, total): (u64, u64),
+    repo: &str,
+    f: &RepoFile,
+    dir: &Path,
+    cancel: &Cancel,
+    on: &dyn Fn(Event),
+) -> Result<PathBuf> {
+    on(Event::File(f.name().to_string()));
+    fetch(repo, f, dir, cancel, &|done, _| on(Event::Progress { done: before + done, total }))
 }
 
 /// Bytes of a model on the disk that have to be in memory while it runs.
@@ -399,7 +460,7 @@ pub struct PullOpts<'a> {
 }
 
 /// Download a model (and, when asked, its image projector and draft model) and register it.
-pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
+pub fn pull(cfg: &mut Config, o: &PullOpts, on: &dyn Fn(Event)) -> Result<ModelEntry> {
     let all = files(o.repo)?;
     let main = select(&all, o.quant, o.file)?;
     if models::classify(&main[0].path) != Kind::Model {
@@ -407,19 +468,20 @@ pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     }
     let dir = o.dir.clone().unwrap_or_else(|| folder_of(o.repo));
     let names: Vec<(String, u64)> = all.iter().map(|f| (f.path.clone(), f.size)).collect();
-    let (proj, draft) = models::pick_companions(main[0].path.rsplit('/').next().unwrap_or(""), &names);
+    let (proj, draft) = models::pick_companions(main[0].name(), &names);
     let by_name = |n: &Option<String>| n.as_ref().and_then(|n| all.iter().find(|f| &f.path == n));
 
     let total: u64 = main.iter().map(|f| f.size).sum();
     note!("Downloading {} ({}) to {}", stem(&main[0].path), http::human_size(total), dir.display());
+    let bring = |f: &RepoFile| fetch_among((0, f.size), o.repo, f, &dir, &Cancel::default(), on);
     let mut first = None;
     for f in &main {
-        let p = fetch_with_meter(o.repo, f, &dir)?;
+        let p = bring(f)?;
         first.get_or_insert(p);
     }
     let got = |want: bool, f: Option<&RepoFile>, what: &str, flag: &str| -> Result<Option<PathBuf>> {
         match (want, f) {
-            (true, Some(f)) => Ok(Some(fetch_with_meter(o.repo, f, &dir)?)),
+            (true, Some(f)) => bring(f).map(Some),
             (true, None) => {
                 note!("This repository has no {what}.");
                 Ok(None)
@@ -587,159 +649,6 @@ pub fn split_quant(name: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// How a version is expected to sit on the card. An estimate, before anything is downloaded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fit {
-    WithDrafter,
-    Fits,
-    /// Only without the safety margin.
-    Tight,
-    /// Bigger than the card, but made of experts: part of it waits in normal RAM and it stays fast.
-    Shared,
-    /// Bigger than the card, and normal RAM is no help: too little of it is free, or the model would be
-    /// many times slower there. It is not started.
-    TooBig,
-}
-
-impl Fit {
-    /// Worth offering: it answers at a good speed.
-    pub fn runs_well(self) -> bool {
-        self != Fit::TooBig
-    }
-    pub fn on_card(self) -> bool {
-        matches!(self, Fit::WithDrafter | Fit::Fits | Fit::Tight)
-    }
-}
-
-/// Normal RAM (MiB) that stays free for everything else on the PC.
-const RAM_KEPT_MIB: u64 = 4096;
-
-/// What a split model leaves to normal RAM beyond its overhang (MiB): the card also holds 64K of context
-/// and a wider margin. `Qwen3.8-35B-A3B` as `Q4_K_M` took 8,300 where 6,800 did not fit.
-const SPLIT_MIB: u64 = 1536;
-
-/// The memory a model can have, in MiB.
-#[derive(Clone, Copy, Debug)]
-pub struct Room {
-    /// Free on the card, and within the limit the user set.
-    pub card: u64,
-    /// To keep free of that.
-    pub keep: u64,
-    /// Free normal RAM; 0 when it is not known, or is the card's memory too, as on a Mac.
-    pub ram: u64,
-    /// Free on the card beyond the limit: no model may take it.
-    pub beyond: u64,
-}
-
-impl Room {
-    pub fn now(card: &Gpu, cfg: &Config) -> Room {
-        Room::within(card.free_mib(), cfg.vram_cap_mib, cfg.safety_mib, gpu::ram().free_mib)
-    }
-    /// `free` on the card, of which a model may have `cap` and has to leave `safety`.
-    pub fn within(free: u64, cap: Option<u64>, safety: u64, ram: u64) -> Room {
-        let card = cap.map_or(free, |cap| cap.min(free));
-        let beyond = free - card;
-        Room { card, keep: safety.saturating_sub(beyond), ram, beyond }
-    }
-    /// What a model may take on the card.
-    pub fn avail(&self) -> u64 {
-        self.card.saturating_sub(self.keep)
-    }
-    /// What the engine has to leave free on the card.
-    pub fn margin(&self) -> u64 {
-        self.beyond + self.keep
-    }
-    /// The same where the card may not be readable.
-    pub fn margin_on(room: Option<&Room>, cfg: &Config) -> u64 {
-        room.map_or(cfg.safety_mib, Room::margin)
-    }
-    fn ram(&self) -> u64 {
-        self.ram.saturating_sub(RAM_KEPT_MIB)
-    }
-    /// What a model of `size` bytes does not find on the card, in MiB.
-    fn over(&self, size: u64) -> u64 {
-        ((size >> 20) + WORK_MIB + self.keep).saturating_sub(self.card)
-    }
-    /// There is RAM for all experts, and the card can keep copies of the busy ones.
-    pub fn holds_all(&self, size: u64) -> bool {
-        size >> 20 <= self.ram()
-    }
-    /// Normal RAM (MiB) that a model of experts takes.
-    pub fn ram_for(&self, size: u64) -> u64 {
-        if self.holds_all(size) { size >> 20 } else { self.over(size) + SPLIT_MIB }
-    }
-    /// Normal RAM (MiB) that has to be free before ember starts a model of experts of `size` bytes.
-    pub fn ram_wanted(&self, size: u64) -> u64 {
-        self.ram_for(size) + RAM_KEPT_MIB
-    }
-}
-
-/// The least the engine needs beyond the file for its context and working memory, and what a
-/// drafter needs beyond its own file: measured on the test model at 16k context.
-pub const WORK_MIB: u64 = 512;
-
-/// The memory a version needs on the card, in MiB, without the drafter.
-pub fn needs_mib(version: &Version) -> u64 {
-    (version.in_memory() >> 20) + WORK_MIB
-}
-
-/// `free_mib` is the card minus what other programs hold. The image projector is not counted:
-/// ember runs it on the CPU.
-pub fn fit(version: &Version, room: &Room) -> Fit {
-    let drafter = version.drafter.as_ref().map(|d| (d.size >> 20) + WORK_MIB);
-    if drafter.is_some_and(|d| needs_mib(version) + d + room.keep <= room.card) {
-        return Fit::WithDrafter;
-    }
-    fit_alone(version.in_memory(), version.experts, room)
-}
-
-/// The same for the model without its drafter, from what it has in memory.
-pub fn fit_alone(size: u64, experts: bool, room: &Room) -> Fit {
-    let alone = (size >> 20) + WORK_MIB;
-    if room.over(size) == 0 {
-        Fit::Fits
-    } else if alone <= room.card {
-        Fit::Tight
-    } else if experts && room.ram_for(size) <= room.ram() {
-        Fit::Shared
-    } else {
-        Fit::TooBig
-    }
-}
-
-/// Why a model that is `Fit::TooBig` cannot run, and what helps.
-pub fn too_big(size: u64, experts: bool, room: &Room) -> String {
-    let gb = |mib| format!("{} GB", http::gb(mib));
-    let limit = if room.beyond > 0 { ", raise the GPU memory limit in Settings" } else { "" };
-    if experts && room.ram > 0 {
-        let (needs, has) = (gb(room.ram_wanted(size)), gb(room.ram));
-        return format!(
-            "It needs about {needs} of free normal RAM, and you have {has}. Close other programs{limit} or pick a smaller version."
-        );
-    }
-    let ram = if experts { "" } else { " Normal RAM is no help: this kind of model would be very slow there." };
-    format!(
-        "It needs about {}, and your GPU has {} for it.{ram} Close other programs{limit} or pick a smaller version.",
-        gb((size >> 20) + WORK_MIB),
-        gb(room.avail())
-    )
-}
-
-/// The largest version that fits safely. A smaller one that has room for its drafter, and so
-/// answers faster, is better only while it is at most an eighth smaller: speed is not worth more
-/// quality than that.
-pub fn best_fit(versions: &[Version], room: &Room) -> Option<usize> {
-    let largest = |wanted: &[Fit]| {
-        (0..versions.len()).filter(|&i| wanted.contains(&fit(&versions[i], room))).max_by_key(|&i| versions[i].size())
-    };
-    let Some(safe) = largest(&[Fit::WithDrafter, Fit::Fits]) else {
-        // none on the card alone: a model of experts still runs well with normal RAM
-        return largest(&[Fit::Shared]);
-    };
-    let close = |i: &usize| versions[*i].size() >= versions[safe].size() / 8 * 7;
-    largest(&[Fit::WithDrafter]).filter(close).or(Some(safe))
-}
-
 /// What Hugging Face says about a model that ember cannot download.
 fn refusal(repo: &str, status: u16) -> String {
     match status {
@@ -753,17 +662,16 @@ fn refusal(repo: &str, status: u16) -> String {
 /// The versions of a model on Hugging Face. The error is a plain line saying why there are none.
 pub fn list_versions(repo: &str) -> Result<Vec<Version>> {
     let url = format!("{HUB}/api/models/{repo}");
-    let info = http::get_json_or_status(&url, &[], token().as_deref())
+    let info: Page = http::get_json_or_status(&url, &[], token().as_deref())
         .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
         .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
-    // `gated` is false, or how access is granted ("auto", "manual")
-    if info["gated"].is_string() && token().is_none() {
+    if matches!(info.gated, Some(Gated::AfterAsking(_) | Gated::Always(true))) && token().is_none() {
         bail!("{repo} is gated: its owner only lets people download it after asking on Hugging Face.");
     }
     let tree = http::get_json_or_status(&format!("{url}/tree/main"), &[("recursive", "true")], token().as_deref())
         .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
         .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
-    let mut found = versions(&parse_tree(&tree));
+    let mut found = versions(&models_in(tree));
     if found.is_empty() {
         bail!("{repo} has no GGUF model files. Look for a repository of the same model with GGUF in its name.");
     }
@@ -827,10 +735,7 @@ impl Pending {
         let mut before = 0;
         let mut got = Vec::new();
         for f in self.version.all() {
-            on(Event::File(f.path.rsplit('/').next().unwrap_or(&f.path).to_string()));
-            got.push(fetch(&self.repo, f, &dir, cancel, &|done, _| {
-                on(Event::Progress { done: before + done, total });
-            })?);
+            got.push(fetch_among((before, total), &self.repo, f, &dir, cancel, on)?);
             before += f.size;
         }
         let first = got.first().context("nothing was downloaded")?;
@@ -843,18 +748,14 @@ impl Pending {
             models::add(&mut Config::load()?, first, None, images.clone(), drafter.clone(), Some(self.repo.clone()))?;
         (entry.mmproj, entry.draft) = (images, drafter);
         models::keep_off_what_is_off(&mut entry);
-        Config::update(|c| {
-            if let Some(m) = c.models.iter_mut().find(|m| m.path == entry.path) {
-                m.clone_from(&entry);
-            }
-        })?;
+        Config::edit_model(&entry.name, |m| m.clone_from(&entry))?;
         std::fs::remove_file(Pending::record()).ok();
         Ok(entry)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
 
@@ -934,7 +835,7 @@ mod tests {
     }
 
     /// The test model's real sizes.
-    fn muse() -> Vec<Version> {
+    pub fn muse() -> Vec<Version> {
         let m = "Muse-Glimmer-1.5-30B-Uncensored";
         versions(&[
             sized(&format!("{m}-IQ3_S.gguf"), 12_524_102_336),
@@ -973,7 +874,7 @@ mod tests {
     }
 
     /// Some of the files of AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF, with their real sizes.
-    fn qwen4() -> Vec<RepoFile> {
+    pub fn qwen4() -> Vec<RepoFile> {
         let m = "Qwen4-35B-A3B-Uncensored-AD";
         vec![
             sized(&format!("recompute-20261205/gguf/{m}-IQ3_S-00001-of-00002.gguf"), 19_570_000_000),
@@ -998,64 +899,6 @@ mod tests {
         assert_eq!(paths_of(copy.unwrap()), [files[2].path.as_str()], "a file named in full is that one");
     }
 
-    /// A card with this much free, on a PC with 24 GB of free RAM.
-    fn room(card_mib: u64) -> Room {
-        Room { card: card_mib, keep: 512, ram: 24 << 10, beyond: 0 }
-    }
-
-    #[test]
-    fn a_model_of_experts_may_be_bigger_than_the_card() {
-        let size = 21_713_462_944; // Qwen3.8-35B-A3B Q4_K_M
-        let pc = |ram_gb: u64| Room { ram: ram_gb << 10, ..room(15_458) };
-        assert_eq!(fit_alone(size, true, &pc(24)), Fit::Shared);
-        assert_eq!(fit_alone(size, false, &pc(24)), Fit::TooBig, "it would crawl in normal RAM");
-        assert_eq!(fit_alone(size, true, &pc(12)), Fit::Shared);
-        assert_eq!(fit_alone(size, true, &pc(11)), Fit::TooBig, "it would take 7.6 GB and leave less than 4");
-        assert_eq!(fit_alone(size, true, &pc(0)), Fit::TooBig, "a Mac, or not known");
-        assert_eq!(fit_alone(size / 2, true, &pc(24)), Fit::Fits);
-        // all of it in RAM when there is room for that, else only what the card cannot take
-        assert_eq!((pc(28).ram_for(size), pc(16).ram_for(size)), (20_707, 7_809));
-    }
-
-    #[test]
-    fn a_limit_is_what_a_model_may_take_of_the_card() {
-        let free = 15_458;
-        let whole = Room::within(free, None, 512, 0);
-        assert_eq!((whole.avail(), whole.margin()), (free - 512, 512));
-        // the limit leaves more than enough beside the model: all of it is for the model
-        let half = Room::within(free, Some(8192), 512, 0);
-        assert_eq!((half.avail(), half.margin()), (8192, free - 8192));
-        // a limit just under what is free still keeps the safety margin
-        let near = Room::within(free, Some(free - 100), 512, 0);
-        assert_eq!((near.avail(), near.margin()), (free - 512, 512));
-        // more than there is free
-        assert_eq!(Room::within(free, Some(16_384), 512, 0).avail(), free - 512);
-    }
-
-    #[test]
-    fn what_is_recommended_follows_the_limit() {
-        let all = muse();
-        let (whole, capped) = (Room::within(15_458, None, 512, 0), Room::within(15_458, Some(13 << 10), 512, 0));
-        assert!(all.iter().any(|v| fit(v, &whole).on_card() && !fit(v, &capped).on_card()), "the limit rules one out");
-        let best = &all[best_fit(&all, &capped).unwrap()];
-        assert!(fit(best, &capped).on_card() && (best.size() >> 20) + WORK_MIB <= 13 << 10, "{}", best.label);
-        assert!(too_big(20 << 30, false, &Room::within(15_458, Some(8192), 512, 0)).contains("limit"));
-        assert!(!too_big(20 << 30, false, &Room::within(15_458, None, 512, 0)).contains("limit"));
-    }
-
-    #[test]
-    fn a_word_table_needs_no_memory() {
-        let mut all = versions(&qwen4()).into_iter().map(|v| Version { experts: true, ..v }).collect::<Vec<_>>();
-        // 15 GB free on the card and 16 GB of normal RAM
-        let pc = Room { ram: 16 << 10, ..room(15_458) };
-        assert_eq!(all.iter().map(|v| fit(v, &pc)).collect::<Vec<_>>(), [Fit::TooBig, Fit::TooBig]);
-        for version in &mut all {
-            version.table = version.files[1].size;
-        }
-        assert_eq!(all.iter().map(|v| fit(v, &pc)).collect::<Vec<_>>(), [Fit::Shared, Fit::Shared]);
-        assert_eq!(all[1].size(), 31_090_258_240, "all of it is downloaded");
-    }
-
     #[test]
     fn a_model_on_the_disk_counts_without_its_table() {
         let dir = std::env::temp_dir().join(format!("ember-table-{}", std::process::id()));
@@ -1070,31 +913,9 @@ mod tests {
     }
 
     #[test]
-    fn the_fit_labels_and_the_best_fit_follow_the_card() {
-        let all = muse();
-        // a 16 GB card with 0.9 GB held by other programs
-        let free = 16380 - 922;
-        assert_eq!(
-            all.iter().map(|v| fit(v, &room(free))).collect::<Vec<_>>(),
-            [Fit::TooBig, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
-        );
-        let best = |free| best_fit(&all, &room(free)).map(|i| all[i].label.as_str());
-        assert_eq!(best(free), Some("IQ3_S"));
-        // less room: the largest alone, not a much smaller one with its drafter; then nothing
-        assert_eq!(best(16380 - 2048), Some("Q3_K_M"));
-        assert_eq!(best(16380 - 2600), Some("IQ3_XXS"));
-        assert_eq!(best(16380 - 2830), Some("IQ3_S"));
-        assert_eq!(best(11700), Some("IQ3_XXS"));
-        assert_eq!(best(6000), None);
-        // no drafter in the repository: the largest that fits alone
-        let plain: Vec<Version> = all.iter().cloned().map(|v| Version { drafter: None, ..v }).collect();
-        assert_eq!(best_fit(&plain, &room(free)).map(|i| plain[i].label.as_str()), Some("Q3_K_M"));
-    }
-
-    #[test]
     fn a_file_name_that_would_leave_the_folder_is_dropped() {
         let tree = json!([{"type": "file", "path": "..\\..\\x.gguf", "size": 1}, {"type": "file", "path": "C:x.gguf", "size": 1}]);
-        assert_eq!(parse_tree(&tree), []);
+        assert_eq!(models_in(serde_json::from_value(tree).unwrap()), []);
         assert_eq!(utf8_percent_encode("a b/ü#1.gguf", IN_A_PATH).to_string(), "a%20b/%C3%BC%231.gguf");
     }
 
@@ -1186,9 +1007,23 @@ mod tests {
             {"type": "file", "path": "a.gguf", "size": 135, "lfs": {"oid": "abc", "size": 7_205_246_144u64}},
         ]);
         assert_eq!(
-            parse_tree(&tree),
+            models_in(serde_json::from_value(tree).unwrap()),
             [RepoFile { path: "a.gguf".into(), size: 7_205_246_144, sha256: Some("abc".into()) }]
         );
+    }
+
+    #[test]
+    fn a_page_is_read_whatever_its_owner_wrote() {
+        let page = |json| serde_json::from_value::<Page>(json).unwrap();
+        assert_eq!(page(json!({"cardData": {"base_model": "a/b"}})).bases(), ["a/b"]);
+        assert_eq!(page(json!({"cardData": {"base_model": ["a/b", "c/d"]}})).bases(), ["a/b", "c/d"]);
+        for card in [json!(null), json!({}), json!({"base_model": null}), json!({"base_model": {"x": 1}})] {
+            assert_eq!(page(json!({"cardData": card})).bases(), [""; 0]);
+        }
+        assert!(matches!(page(json!({"gated": false})).gated, Some(Gated::Always(false))));
+        assert!(matches!(page(json!({"gated": "manual"})).gated, Some(Gated::AfterAsking(_))));
+        let hit = Hit::from(page(json!({"id": "a/b", "createdAt": "2026-12-01T10:00:00", "likes": null})));
+        assert_eq!((hit.id.as_str(), hit.updated.as_str(), hit.likes), ("a/b", "2026-12-01", 0));
     }
 
     #[test]

@@ -2,10 +2,11 @@
 //! beside the one in use, and the best one stays. No model and no drafter is named here.
 
 use crate::events::{Cancel, Event, Step};
+use crate::fit;
 use crate::hf::{self, RepoFile};
 use crate::models::{self, Kind};
 use crate::paths::{Config, ModelEntry};
-use crate::server::{self, Experts, Settings, Spec, Vision};
+use crate::server::{self, Settings, Spec, Vision};
 use crate::tune::{NEAR, RunResult, Runner};
 use crate::{download, engine, gguf, gpu, http, run};
 use anyhow::{Result, bail};
@@ -124,10 +125,7 @@ fn fetch(found: Vec<Candidate>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<V
     let mut before = 0;
     let mut here = Vec::new();
     for c in found {
-        on(Event::File(c.path().file_name().unwrap_or_default().to_string_lossy().into_owned()));
-        let got = hf::fetch(&c.repo, &c.file, &hf::folder_of(&c.repo), cancel, &|done, _| {
-            on(Event::Progress { done: before + done, total });
-        });
+        let got = hf::fetch_among((before, total), &c.repo, &c.file, &hf::folder_of(&c.repo), cancel, on);
         before += c.file.size;
         match got {
             Ok(_) => here.push(c),
@@ -192,11 +190,10 @@ fn measure(
     on(Event::Step(Step::FetchingDrafters));
     let found = fetch(found, cancel, on)?;
 
-    let ctx = u32::try_from(meta.ctx_train().unwrap_or(u64::MAX)).unwrap_or(u32::MAX).min(cfg.min_ctx);
+    let ctx = cfg.min_ctx.min(meta.ctx_train().unwrap_or(u32::MAX));
     let card = gpu::query(cfg.gpu_index);
-    let room = card.as_ref().map(|g| hf::Room::now(g, cfg));
-    let avail = room.as_ref().map(hf::Room::avail);
-    let experts = Experts::pick(&caps, meta, hf::in_memory(&model.path), room.as_ref());
+    let room = card.as_ref().map(|g| fit::Room::now(g, cfg));
+    let avail = room.as_ref().map(fit::Room::avail);
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
     let mut runs = Vec::new();
@@ -210,17 +207,8 @@ fn measure(
             None => Spec::None,
         };
         let with = ModelEntry { draft: drafter.clone(), ..model.clone() };
-        let runner = Runner {
-            server: &eng.server,
-            caps: &caps,
-            model: &with,
-            port: cfg.port,
-            safety_mib: hf::Room::margin_on(room.as_ref(), cfg),
-            gpu_index: cfg.gpu_index,
-            experts,
-            cancel,
-            short: true,
-        };
+        let mut runner = Runner::new(cfg, &eng, &caps, &with, room.as_ref(), cancel)?;
+        runner.short = true;
         runs.push(runner.run(&Settings { ctx, kv: "f16".into(), spec, vision: Vision::Off }));
         if cancel.is_cancelled() {
             bail!("measuring was cancelled");
@@ -238,12 +226,10 @@ fn measure(
         return Ok(format!("Tried {tried}. {end}"));
     };
     let kept = &found[winner];
-    Config::update(|c| {
-        if let Some(m) = c.models.iter_mut().find(|m| m.path == model.path) {
-            (m.draft, m.best_draft) = (Some(kept.path()), Some(kept.path()));
-            // it was looked for to be used
-            m.drafter = models::switched_on(m.drafter, c.defaults.drafter);
-        }
+    Config::edit_model(&model.name, |m| {
+        (m.draft, m.best_draft) = (Some(kept.path()), Some(kept.path()));
+        // it was looked for to be used
+        m.drafter = models::switched_on(m.drafter, cfg.defaults.drafter);
     })?;
     let size = http::human_size(kept.file.size);
     Ok(format!("Found a better drafter ({size}): {}.", speed_and_memory(&runs[winner + 1], &runs[0])))

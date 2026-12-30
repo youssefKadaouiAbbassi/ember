@@ -2,6 +2,7 @@
 
 use super::group::{button, panel, quiet, size};
 use crate::gui::state::{AppState, Phase, Transfer};
+use crate::hf;
 use rune::{El, col, row, text};
 use rune_kit::{ButtonVariant, Kit, Progress};
 
@@ -52,7 +53,7 @@ pub fn card(t: &Transfer, k: &Kit) -> Option<El> {
         ],
         Phase::Done(_) => return None,
     };
-    let name = t.what.repo.rsplit('/').next().unwrap_or(&t.what.repo).trim_end_matches("-GGUF");
+    let name = hf::short_name(&t.what.repo);
     let line = quiet(figures(t), k)
         .font(super::group::figures(k.ty.small.lh(16.0)))
         .key("transfer:figures")

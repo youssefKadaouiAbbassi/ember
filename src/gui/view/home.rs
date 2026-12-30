@@ -1,6 +1,6 @@
 //! The first page: one model, and the button that starts or stops it.
 
-use super::group::{button, dot, ember, figures, muted, panel, quiet};
+use super::group::{button, dot, figures, muted, panel, quiet};
 use super::memory::about;
 use super::{choose_file, look, open_add, picker, transfer};
 use crate::events::Step;
@@ -154,7 +154,7 @@ fn running(s: &AppState, tps: Option<f64>, k: &Kit) -> El {
         None | Some(0) => "Running for less than a minute".to_string(),
         Some(minutes) => format!("Running for {minutes} min"),
     };
-    let mark = dot(ember(k));
+    let mark = dot(look::ember(k));
     let Some(tps) = tps else {
         let line = row().gap(8.0).center_y().child(mark).child(title("Running", k));
         return state_line(line.key("speed"), format!("{up}, no answer yet"), k);

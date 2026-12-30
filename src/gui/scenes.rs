@@ -204,6 +204,7 @@ fn engine() -> State {
         engine: "b13681".into(),
         ctx: 65536,
         label: "ctx 65536 kv f16 +draft".into(),
+        drafter: true,
         vision: true,
         family: None,
         started_unix: STARTED_UNIX,

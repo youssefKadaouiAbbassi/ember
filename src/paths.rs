@@ -121,6 +121,17 @@ pub enum Choice {
     Flyx,
 }
 
+impl Choice {
+    /// The engine it comes to. `winner` is the one that was faster, when they were compared.
+    pub fn kind(self, winner: Option<Kind>) -> Kind {
+        match self {
+            Choice::Auto => winner.unwrap_or_default(),
+            Choice::Llama => Kind::Llama,
+            Choice::Flyx => Kind::Flyx,
+        }
+    }
+}
+
 /// How the engines did with a model on this GPU, and with what: when that changes, it says nothing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Race {
@@ -191,9 +202,8 @@ pub struct ModelEntry {
 
 impl ModelEntry {
     /// The context to start with, no more than the model was made for: a default can be.
-    pub fn ctx_within(&self, train: Option<u64>) -> Option<u32> {
-        let most = train.and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
-        self.ctx.map(|ctx| ctx.min(most))
+    pub fn ctx_within(&self, train: Option<u32>) -> Option<u32> {
+        self.ctx.map(|ctx| ctx.min(train.unwrap_or(u32::MAX)))
     }
 }
 
@@ -281,6 +291,9 @@ pub struct State {
     pub engine: String,
     pub ctx: u32,
     pub label: String,
+    /// It guesses ahead with a drafter that has a file of its own.
+    #[serde(default)]
+    pub drafter: bool,
     pub vision: bool,
     /// The model's family, for its logo in opencode.
     #[serde(default)]
@@ -391,6 +404,15 @@ impl Config {
     /// Apply `change` to the config on disk and return the result.
     pub fn update(change: impl FnOnce(&mut Config)) -> Result<Config> {
         update_file(&config_file(), change)
+    }
+    /// Changes one model in the config on disk. One that was removed meanwhile stays removed.
+    pub fn edit_model(name: &str, change: impl FnOnce(&mut ModelEntry)) -> Result<()> {
+        Config::update(|c| {
+            if let Some(m) = c.models.iter_mut().find(|m| m.name == name) {
+                change(m);
+            }
+        })?;
+        Ok(())
     }
 }
 

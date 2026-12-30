@@ -1,6 +1,6 @@
 //! FLYX, the second engine: its command line, its status page, and starting a model with it.
 
-use crate::hf;
+use crate::fit;
 use crate::memory::MemoryReport;
 use crate::paths::{self, EngineEntry, Kind, ModelEntry};
 use crate::run::{Launch, Started};
@@ -52,16 +52,12 @@ pub fn status(port: u16) -> Option<Value> {
     crate::http::local_json(port, "/v1/telemetry")
 }
 
-fn number(v: &Value) -> u32 {
-    u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
-}
-
 pub fn live(status: &Value) -> Option<Live> {
     let state = &status["state"];
     let busy = state["running"].as_u64().is_some_and(|n| n > 0);
-    let kept = status["memory"]["sessions"].as_array().into_iter().flatten().map(|s| number(&s["tokens"])).max();
-    let decoded = number(&state["generated"]);
-    let writing = number(&state["prompt_tokens"]).saturating_add(decoded);
+    let kept = status["memory"]["sessions"].as_array().into_iter().flatten().map(|s| server::count(&s["tokens"])).max();
+    let decoded = server::count(&state["generated"]);
+    let writing = server::count(&state["prompt_tokens"]).saturating_add(decoded);
     Some(Live {
         ctx: u32::try_from(status["model"]["context"].as_u64()?).ok()?,
         used: if busy { writing } else { kept.unwrap_or(0) },
@@ -95,8 +91,8 @@ impl Launch<'_> {
     /// Starts the model with FLYX: with as much context as was asked for, or as fits.
     pub fn flyx(&self, name: &str, engine: &EngineEntry) -> Result<Started> {
         let asked = self.req.ctx.or(self.m.ctx_within(self.meta.ctx_train()));
-        let train = self.meta.ctx_train().and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
-        let most = if self.fit == Some(hf::Fit::Shared) { SHARED_CTX } else { AUTO_CTX_MAX };
+        let train = self.meta.ctx_train().unwrap_or(u32::MAX);
+        let most = if self.fit == Some(fit::Fit::Shared) { SHARED_CTX } else { AUTO_CTX_MAX };
         let own = if self.built_in_drafter() { Spec::BuiltIn } else { Spec::None };
         let mut settings = Settings {
             ctx: asked.unwrap_or(most.min(train)),
@@ -122,7 +118,7 @@ impl Launch<'_> {
     }
 
     pub fn load_flyx(&self, name: &str, engine: &EngineEntry, settings: &Settings) -> Result<Started> {
-        let margin = hf::Room::margin_on(self.room.as_ref(), &self.cfg);
+        let margin = fit::Room::margin_on(self.room.as_ref(), &self.cfg);
         let args = build_args(&self.m, settings, self.port, &self.alias, margin);
         let mut started = self
             .load(Kind::Flyx, (name, engine), &args, &env(), settings.clone(), None)
@@ -137,7 +133,7 @@ impl Launch<'_> {
                 draft: None,
             });
         }
-        started.state.shares_ram = self.fit == Some(hf::Fit::Shared);
+        started.state.shares_ram = self.fit == Some(fit::Fit::Shared);
         started.state.host_mib = started.state.ram_mib;
         started.state.save()?;
         Ok(started)

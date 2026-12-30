@@ -2,6 +2,7 @@
 //! version that is about to be downloaded. What a model will take before it runs is striped.
 
 use super::group::{dot, figures, muted, quiet};
+use super::look;
 use crate::gui::state::{AppState, Forecast, RamStrip, Run, gb};
 use crate::hf;
 use crate::memory::Part;
@@ -42,19 +43,6 @@ fn name(part: Part) -> &'static str {
         Part::Working => "Working memory",
         Part::Free => "Free",
     }
-}
-
-/// One colour per part, in a fixed order that keeps neighbours apart for colour-blind eyes too.
-fn colour(part: Part, k: &Kit) -> Color {
-    let (light, dark) = match part {
-        Part::Other => (0x0073_7780, 0x0073_7780),
-        Part::Model => (0x0025_7de0, 0x0033_8ced),
-        Part::Context => (0x00f4_7230, 0x00e7_6624),
-        Part::Drafter => (0x0000_b894, 0x0000_a888),
-        Part::Working => (0x00f2_a600, 0x00d2_8e05),
-        Part::Free => return k.c.surface_weak,
-    };
-    Color::srgb(if k.dark { dark } else { light })
 }
 
 /// Diagonal stripes of 3 points with 3 points between them.
@@ -109,8 +97,12 @@ fn legend(block: &Block, k: &Kit) -> El {
 
 /// The bar of the version about to be downloaded, on a card of `total_mib`.
 pub fn preview(others_mib: u64, needs_mib: u64, total_mib: u64, k: &Kit) -> El {
-    let others =
-        Block { key: "seg:others", label: String::new(), mib: others_mib, ink: Ink::Solid(colour(Part::Other, k)) };
+    let others = Block {
+        key: "seg:others",
+        label: String::new(),
+        mib: others_mib,
+        ink: Ink::Solid(look::memory(Part::Other, k)),
+    };
     let needs = striped(String::new(), needs_mib.min(total_mib.saturating_sub(others_mib)), k);
     bar(&[others, needs], total_mib, 20.0, 6.0, k).key("version-bar").role("img").label("GPU memory it would use")
 }
@@ -155,7 +147,7 @@ fn ram(s: &AppState, k: &Kit) -> Option<El> {
     let RamStrip { others, model, planned, grows } = s.ram_strip()?;
     let solid = |part, label: &str, mib| {
         let key = if part == Part::Model { "ram:model" } else { "ram:other" };
-        Block { key, label: label.into(), mib, ink: Ink::Solid(colour(part, k)) }
+        Block { key, label: label.into(), mib, ink: Ink::Solid(look::memory(part, k)) }
     };
     let rest = if s.is_busy() { "In use" } else { name(Part::Other) };
     let mut blocks = vec![solid(Part::Other, rest, others)];
@@ -201,7 +193,7 @@ pub fn band(s: &AppState, k: &Kit) -> El {
             // while a model comes or goes nobody can tell its part from the rest
             let name = if segment.part == Part::Other && s.is_busy() { "In use" } else { name(segment.part) };
             let (key, label) = (key(segment.part), name.to_string());
-            blocks.push(Block { key, label, mib: segment.mib, ink: Ink::Solid(colour(segment.part, k)) });
+            blocks.push(Block { key, label, mib: segment.mib, ink: Ink::Solid(look::memory(segment.part, k)) });
         }
     }
     let mut names: Vec<El> = blocks.iter().map(|b| legend(b, k)).collect();
