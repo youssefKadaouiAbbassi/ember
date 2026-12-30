@@ -48,7 +48,7 @@ rune-update = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71f
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9eadd8fa63f0735800f2", default-features = false, features = ["win-resources"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
