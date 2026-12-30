@@ -55,6 +55,10 @@ impl Meta {
     pub fn has_experts(&self) -> bool {
         self.int(&format!("{}.expert_count", self.arch())).is_some_and(|n| n > 0)
     }
+    /// Its last layers guess the words after the next one: a drafter inside the model.
+    pub fn has_drafter(&self) -> bool {
+        self.int(&format!("{}.nextn_predict_layers", self.arch())).is_some_and(|n| n > 0)
+    }
     /// The model comes with a word table, in this file or in another part.
     pub fn has_table(&self) -> bool {
         ["ple.layers", "embedding_length_per_layer_input"]

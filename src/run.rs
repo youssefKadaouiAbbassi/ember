@@ -114,7 +114,7 @@ pub fn need_port(port: u16) -> Result<()> {
 
 fn uses_draft_model(spec: Spec) -> bool {
     match spec {
-        Spec::None | Spec::Ngram => false,
+        Spec::None | Spec::Ngram | Spec::BuiltIn => false,
         Spec::Draft | Spec::DraftCpu => true,
     }
 }
@@ -162,13 +162,15 @@ pub fn pick_settings(
 impl StartRequest {
     /// Without a drafter, repeats are still guessed, unless something else was asked for: that costs
     /// no memory and does not slow new text down, and edited code comes many times faster.
-    /// `drafter` is false when the one ember picked turned out not to fit.
-    fn guessing(&self, picked: Spec, drafter: bool, caps: &Caps) -> Spec {
+    /// `drafter` is false when the one ember picked turned out not to fit; `built_in` is true when the
+    /// model has one inside.
+    fn guessing(&self, picked: Spec, drafter: bool, built_in: bool, caps: &Caps) -> Spec {
         if self.spec.is_some() {
             return picked;
         }
         match picked {
             Spec::Draft if drafter => Spec::Draft,
+            Spec::None | Spec::Draft if built_in && caps.has("draft-mtp") => Spec::BuiltIn,
             Spec::None | Spec::Draft if caps.has("ngram-mod") => Spec::Ngram,
             Spec::Draft => Spec::None,
             other => other,
@@ -268,7 +270,7 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let alias = paths::slug(&m.name);
     let log = paths::logs_dir().join("server.log");
     let load = |attempt: &Attempt| -> Result<Started> {
-        let spec = req.guessing(settings.spec, attempt.drafter, &caps);
+        let spec = req.guessing(settings.spec, attempt.drafter, attempt.built_in, &caps);
         let mut settings = Settings { ctx: attempt.ctx, spec, ..settings.clone() };
         let mut args = server::build_args(&caps, &m, &settings, port, &alias, attempt.margin_mib, attempt.experts)?;
         let grows = attempt.grows && server::grow_context(&mut args, &caps, &meta);
@@ -319,17 +321,18 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     let auto = tuned.is_none() && req.ctx.or(m.ctx).is_none();
     let mut attempt = Attempt {
         drafter: settings.spec == Spec::Draft && req.spec.is_none(),
+        built_in: meta.has_drafter() && m.drafter == Some(true) && !req.without_draft,
         ..Attempt::first(settings.ctx, auto, keep)
     }
     .sharing(Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()), &meta);
     let started = loop {
-        let started = match (load(&attempt), attempt.experts.simpler(&caps)) {
-            (Err(_), Some(simpler)) if !cancel.is_cancelled() => {
+        let started = match load(&attempt) {
+            Err(why) if !cancel.is_cancelled() => {
+                attempt = attempt.simpler(&caps).ok_or(why)?;
                 note("The engine did not start that way. Trying once more with simpler settings.");
-                attempt.experts = simpler;
                 continue;
             }
-            (other, _) => other?,
+            other => other?,
         };
         let Some(next) = attempt.after(&started, size_mib(&m.path), keep) else {
             break started;
@@ -395,6 +398,8 @@ struct Attempt {
     margin_mib: u64,
     /// The drafter is on, and ember may switch it off.
     drafter: bool,
+    /// The same for the one inside the model, which is used when there is no other.
+    built_in: bool,
     experts: Experts,
 }
 
@@ -405,8 +410,17 @@ impl Attempt {
             grows,
             margin_mib: if grows { AUTO_MARGIN_MIB.max(safety_mib) } else { safety_mib },
             drafter: false,
+            built_in: false,
             experts: Experts::Plain,
         }
+    }
+
+    /// What to try when the engine would not start this way.
+    fn simpler(&self, caps: &Caps) -> Option<Attempt> {
+        if self.built_in && !self.drafter {
+            return Some(Attempt { built_in: false, ..self.clone() });
+        }
+        self.experts.simpler(caps).map(|experts| Attempt { experts, ..self.clone() })
     }
 
     /// A model of experts that is bigger than the card gets a context by itself that leaves it fast.
@@ -612,14 +626,30 @@ mod tests {
     fn repeats_are_guessed_unless_something_else_was_asked_for() {
         let caps = Caps::from_help("--spec-type none,draft-dflash,ngram-mod");
         let req = |spec| StartRequest { spec, ..Default::default() };
-        let pick = |spec, drafter| req(None).guessing(spec, drafter, &caps);
+        let pick = |spec, drafter| req(None).guessing(spec, drafter, false, &caps);
         assert_eq!([pick(Spec::None, false), pick(Spec::Draft, true)], [Spec::Ngram, Spec::Draft]);
         assert_eq!(pick(Spec::Draft, false), Spec::Ngram, "its drafter did not fit");
         assert_eq!(pick(Spec::DraftCpu, false), Spec::DraftCpu, "measured as the best");
-        assert_eq!(req(None).guessing(Spec::None, false, &Caps::default()), Spec::None);
+        assert_eq!(req(None).guessing(Spec::None, false, true, &Caps::default()), Spec::None);
+        // the drafter inside the model, unless there is another that fits
+        let caps = Caps::from_help("--spec-type none,draft-dflash,draft-mtp,ngram-mod");
+        let pick = |spec, drafter| req(None).guessing(spec, drafter, true, &caps);
+        assert_eq!([pick(Spec::None, false), pick(Spec::Draft, true)], [Spec::BuiltIn, Spec::Draft]);
+        assert_eq!(pick(Spec::Draft, false), Spec::BuiltIn);
         for asked in [Spec::None, Spec::Draft] {
-            assert_eq!(req(Some(asked)).guessing(asked, false, &caps), asked);
+            assert_eq!(req(Some(asked)).guessing(asked, false, true, &caps), asked);
         }
+    }
+
+    #[test]
+    fn an_engine_that_does_not_start_is_tried_without_what_may_be_too_much_for_it() {
+        let caps = Caps::from_help("--load-mode MODE");
+        let first = Attempt { built_in: true, experts: Experts::Cached, ..Attempt::first(16384, true, 512) };
+        let second = first.simpler(&caps).unwrap();
+        assert_eq!((second.built_in, second.experts), (false, Experts::Cached));
+        let third = second.simpler(&caps).unwrap();
+        assert_eq!(third.experts, Experts::Split);
+        assert!(Attempt::first(16384, true, 512).simpler(&caps).is_none());
     }
 
     #[test]

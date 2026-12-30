@@ -649,6 +649,7 @@ impl AppState {
             drafter: None,
             found_images: None,
             found_drafter: None,
+            built_in_drafter: None,
             measured_tps: None,
             last_tps: None,
             experts: false,

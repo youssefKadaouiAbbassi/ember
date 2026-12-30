@@ -85,7 +85,8 @@ pub fn companions(model: &ModelEntry) -> (Option<PathBuf>, Option<PathBuf>) {
     (model.mmproj.clone().or(images), model.draft.clone().or(best).or(drafter))
 }
 
-/// The model as it is started: with its own choices, and the defaults where it has none.
+/// The model as it is started: with its own choices, and the defaults where it has none. `images` and
+/// `drafter` then say what is on, also for a drafter inside the model.
 pub fn as_set(cfg: &Config, model: &ModelEntry) -> ModelEntry {
     with_companions(cfg, model, companions(model))
 }
@@ -96,9 +97,13 @@ pub fn with_companions(
     model: &ModelEntry,
     (images, drafter): (Option<PathBuf>, Option<PathBuf>),
 ) -> ModelEntry {
+    let reads = model.images.unwrap_or(cfg.defaults.images);
+    let drafts = model.drafter.unwrap_or(cfg.defaults.drafter);
     ModelEntry {
-        mmproj: images.filter(|_| model.images.unwrap_or(cfg.defaults.images)),
-        draft: drafter.filter(|_| model.drafter.unwrap_or(cfg.defaults.drafter)),
+        mmproj: images.filter(|_| reads),
+        draft: drafter.filter(|_| drafts),
+        images: Some(reads),
+        drafter: Some(drafts),
         ctx: model.ctx.or(cfg.defaults.ctx).filter(|ctx| *ctx != AUTO_CTX),
         ..model.clone()
     }

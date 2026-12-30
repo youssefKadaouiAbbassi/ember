@@ -159,9 +159,13 @@ fn companion(s: &AppState, m: &ModelInfo, drafter: bool, k: &Kit) -> Option<El> 
     } else {
         (&m.found_images, m.images.is_some(), m.own.images)
     };
+    let built_in = m.built_in_drafter.filter(|_| drafter && found.is_none());
+    let on = built_in.unwrap_or(on);
     let choice = move |on| if drafter { Own::Drafter(on) } else { Own::Images(on) };
-    if found.is_some() {
-        let cost = if drafter {
+    if found.is_some() || built_in.is_some() {
+        let cost = if built_in.is_some() {
+            "comes inside this model".into()
+        } else if drafter {
             format!("uses about {} GB more", gb((m.drafter_bytes >> 20) + hf::WORK_MIB))
         } else {
             "uses normal RAM".into()

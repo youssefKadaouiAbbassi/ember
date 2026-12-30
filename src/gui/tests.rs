@@ -54,6 +54,7 @@ fn info(name: &str) -> ModelInfo {
         drafter: Some("dflash.gguf".into()),
         found_images: None,
         found_drafter: Some("dflash.gguf".into()),
+        built_in_drafter: None,
         measured_tps: Some(40.0),
         last_tps: None,
         experts: false,
@@ -2309,6 +2310,18 @@ fn a_chosen_context_that_needs_more_than_is_free_cannot_be_started() {
     assert_eq!(s.cannot_start(&m(None)), None);
     let free = s.card_free_mib().unwrap();
     assert!(s.forecast(&m(None)).unwrap().mib < free);
+}
+
+#[test]
+fn a_drafter_inside_a_model_has_its_switch_too() {
+    let (mut s, jobs, _) = app();
+    (s.models[0].drafter, s.models[0].found_drafter) = (None, None);
+    s.models[0].built_in_drafter = Some(true);
+    s.toggle_options();
+    let mut rt = window(s);
+    assert_shows(&rt, "Makes answers faster, comes inside this model");
+    rt.click("drafter");
+    assert!(matches!(&jobs.take()[..], [Job::Choose { own: Own::Drafter(Some(false)), .. }]));
 }
 
 #[test]

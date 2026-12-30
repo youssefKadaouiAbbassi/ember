@@ -24,6 +24,10 @@ pub enum Spec {
     Draft,
     /// draft model on the CPU
     DraftCpu,
+    /// the drafter that is inside the model's own file
+    #[value(name = "builtin")]
+    #[serde(rename = "builtin")]
+    BuiltIn,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -54,6 +58,7 @@ impl Settings {
             Spec::Ngram => " +ngram",
             Spec::Draft => " +draft",
             Spec::DraftCpu => " +draft(cpu)",
+            Spec::BuiltIn => " +built-in draft",
         };
         format!("ctx {} kv {}{spec}", self.ctx, self.kv)
     }
@@ -184,6 +189,12 @@ pub fn build_args(
                 bail!("this engine has no ngram-mod speculative decoding");
             }
             push(&["--spec-type", "ngram-mod"]);
+        }
+        Spec::BuiltIn => {
+            if !caps.has("draft-mtp") {
+                bail!("this engine cannot use the drafter inside a model; update it");
+            }
+            push(&["--spec-type", &with_repeats(caps, "draft-mtp")]);
         }
         Spec::Draft | Spec::DraftCpu => {
             let draft = model.draft.as_ref().ok_or_else(|| {
@@ -599,6 +610,16 @@ mod tests {
         ));
         assert!(args(&caps, &s).contains("--spec-type draft-dflash,ngram-mod "));
         assert!(args(&caps, &s).contains("--spec-draft-n-ubatch 256"));
+    }
+
+    #[test]
+    fn the_drafter_inside_a_model_needs_no_file() {
+        let s = Settings { ctx: 32768, kv: "f16".into(), spec: Spec::BuiltIn, vision: Vision::Off };
+        let old = Caps::from_help(HELP);
+        assert!(build_args(&old, &model(), &s, 9931, "m", 512, Experts::Plain).is_err(), "an older engine");
+        let new = args(&Caps::from_help(format!("{HELP}  draft-mtp\n")), &s);
+        assert!(new.contains("--spec-type draft-mtp") && !new.contains("-md "), "{new}");
+        assert_eq!(serde_json::to_string(&Spec::BuiltIn).unwrap(), "\"builtin\"");
     }
 
     #[test]

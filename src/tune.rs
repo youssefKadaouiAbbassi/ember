@@ -542,7 +542,7 @@ mod tests {
         tps *= match s.spec {
             Spec::Draft => 1.5,
             Spec::DraftCpu => 0.8,
-            Spec::Ngram => 1.02,
+            Spec::Ngram | Spec::BuiltIn => 1.02,
             Spec::None => 1.0,
         };
         let mut r = res(s.ctx, &s.kv, s.spec, tps, need.min(14000));

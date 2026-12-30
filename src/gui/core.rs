@@ -31,6 +31,8 @@ pub struct ModelInfo {
     /// The projector that turning images on would use: the one in use, else the one in the model's folder.
     pub found_images: Option<String>,
     pub found_drafter: Option<String>,
+    /// There is a drafter inside the model's own file, and whether it is on.
+    pub built_in_drafter: Option<bool>,
     /// Speed of the best measured result, when the model was measured.
     pub measured_tps: Option<f64>,
     /// How fast it answered last.
@@ -178,6 +180,10 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
+        built_in_drafter: meta
+            .as_ref()
+            .is_some_and(gguf::Meta::has_drafter)
+            .then(|| model.drafter.unwrap_or(cfg.defaults.drafter)),
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
         experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
