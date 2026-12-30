@@ -32,8 +32,12 @@ fn common_prefix(a: &str, b: &str) -> usize {
 fn base_name(file_name: &str) -> &str {
     let n = file_name;
     for prefix in ["mmproj-", "dflash-", "dspark-", "draft-", "eagle3-", "mtp-"] {
-        if n.len() > prefix.len() && n[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return &n[prefix.len()..];
+        // a name may have letters of several bytes, which cannot be cut anywhere
+        if let Some((start, rest)) = n.split_at_checked(prefix.len())
+            && start.eq_ignore_ascii_case(prefix)
+            && !rest.is_empty()
+        {
+            return rest;
         }
     }
     n
@@ -304,6 +308,10 @@ mod tests {
             ("dflash-Other-Q4_0.gguf", 1),
         ]);
         assert_eq!(pick_companions("Qwen4-35B-Q4_K_M.gguf", &files), (None, None));
+        // `mtp-` would be cut in the middle of the è
+        let accent = [("modèle-draft.gguf".to_string(), 1)];
+        assert_eq!(pick_companions("modèle.gguf", &accent).1.as_deref(), Some("modèle-draft.gguf"));
+        assert_eq!((base_name("MMPROJ-é.gguf"), base_name("draft-")), ("é.gguf", "draft-"));
         // a lone projector in the model's own folder is taken even when named differently
         let lone = f(&[("model-q4.gguf", 1), ("mmproj-model-f16.gguf", 1)]);
         assert_eq!(pick_companions("model-q4.gguf", &lone).0.as_deref(), Some("mmproj-model-f16.gguf"));

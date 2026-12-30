@@ -22,6 +22,21 @@ pub fn interactive(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
+/// Whether ember has a terminal. The window has none on Windows, and a program started from it the
+/// interactive way would open one.
+#[cfg(windows)]
+pub fn has_terminal() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut pid = 0;
+    // SAFETY: the buffer is valid for the one entry the call is told it may write.
+    unsafe { GetConsoleProcessList(&raw mut pid, 1) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn has_terminal() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

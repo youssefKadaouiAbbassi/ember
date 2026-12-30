@@ -383,6 +383,10 @@ impl Runner<'_> {
             offload: None,
             load_secs: 0.0,
         };
+        if self.cancel.is_cancelled() {
+            r.error = Some("stopped".into());
+            return r;
+        }
         note_part!("  {:<34}", s.label());
         let alias = paths::slug(&self.model.name);
         let args = match server::build_args(self.caps, self.model, s, self.port, &alias, self.safety_mib, self.experts)
@@ -414,6 +418,9 @@ impl Runner<'_> {
                     }
                 });
             let peaks = sampler.finish();
+            if measured.is_err() {
+                server::heed_a_stop(child.id(), self.cancel);
+            }
             child.kill().ok();
             child.wait().ok();
             Ok((measured?, peaks))

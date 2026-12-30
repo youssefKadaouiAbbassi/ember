@@ -2,7 +2,8 @@
 //! handed to the setup. Nothing is looked up or installed unless ember is open and asks.
 
 use crate::events::{Cancel, Event};
-use crate::{http, install, paths};
+use crate::paths::{self, Config};
+use crate::{http, install};
 use anyhow::{Context, Result};
 use semver::Version;
 use serde_json::Value;
@@ -49,14 +50,28 @@ fn folder() -> std::path::PathBuf {
     paths::home().join("update")
 }
 
-/// Deletes the setup of the last update: it is of no use, and must not be continued as another.
-fn clear() {
-    std::fs::remove_dir_all(folder()).ok();
+/// Deletes what earlier updates left behind. A version newer than this ember stays: a terminal may be
+/// downloading it right now, or it is continued later.
+fn clear(current: &str) {
+    let newer = |name: &std::ffi::OsStr| {
+        let version = |text: &str| Version::parse(text).ok();
+        name.to_str().and_then(version).zip(version(current)).is_some_and(|(there, here)| there > here)
+    };
+    for entry in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
+        if !newer(&entry.file_name()) {
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).ok()
+            } else {
+                std::fs::remove_file(path).ok()
+            };
+        }
+    }
 }
 
 /// Asks GitHub for a version newer than this one.
 pub fn check() -> Result<Option<Release>> {
-    clear();
+    clear(env!("CARGO_PKG_VERSION"));
     let api = env!("CARGO_PKG_REPOSITORY").replace("https://github.com/", "https://api.github.com/repos/");
     Ok(newest(&http::get_json(&format!("{api}/releases?per_page=20"), None)?, env!("CARGO_PKG_VERSION")))
 }
@@ -64,12 +79,19 @@ pub fn check() -> Result<Option<Release>> {
 /// Downloads the setup of `release` and starts it. It replaces ember and opens the new one, so
 /// this ember has to end right after.
 pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<()> {
-    clear();
-    let setup = folder().join(SETUP);
+    let setup = folder().join(&release.version).join(SETUP);
     http::download(&release.url, &setup, None, Some(&release.sha256), cancel, &|done, total| {
         on(Event::Progress { done, total });
     })?;
-    install::replace_with(&setup).context("the update could not be started")
+    // noted before, because the setup closes this ember: a version whose setup does not work is not
+    // installed again and again. One that was not even downloaded is tried again
+    let before = Config::load()?.installed;
+    Config::update(|c| c.installed = Some(release.version.clone()))?;
+    let done = install::replace_with(&setup).context("the update could not be started");
+    if done.is_err() {
+        Config::update(|c| c.installed = before)?;
+    }
+    done
 }
 
 #[cfg(test)]
@@ -82,6 +104,21 @@ mod tests {
             { "name": "ember.exe", "digest": "sha256:no", "browser_download_url": "no" },
             { "name": SETUP, "digest": digest, "browser_download_url": format!("https://x/{tag}") },
         ]})
+    }
+
+    #[test]
+    fn looking_for_an_update_leaves_a_newer_one_that_is_arriving() {
+        let home = std::env::temp_dir().join(format!("ember-update-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        for version in ["0.2.0-alpha.9", "0.2.0-alpha.10", "0.2.0-alpha.11"] {
+            std::fs::create_dir_all(folder().join(version)).unwrap();
+        }
+        std::fs::write(folder().join(SETUP), "of an ember up to 0.2.0-alpha.20").unwrap();
+        clear("0.2.0-alpha.10");
+        let left: Vec<_> = std::fs::read_dir(folder()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["0.2.0-alpha.11"]);
+        paths::test_home::set(None);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

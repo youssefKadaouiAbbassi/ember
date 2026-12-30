@@ -411,14 +411,7 @@ impl Core for RealCore {
     }
 
     fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {
-        // written first, because the setup closes this ember
-        let before = Config::load()?.installed;
-        Config::update(|c| c.installed = Some(to.version.clone()))?;
-        let done = update::apply(to, &Cancel::default(), on);
-        if done.is_err() {
-            Config::update(|c| c.installed = before)?;
-        }
-        done
+        update::apply(to, &Cancel::default(), on)
     }
 }
 

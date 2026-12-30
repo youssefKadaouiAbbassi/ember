@@ -114,12 +114,12 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     if m.missing {
         return state_line(title("File missing", k), "It was moved or deleted.".into(), k);
     }
+    if let Some(why) = s.cannot_start(m) {
+        return state_line(title("Cannot start", k), why, k);
+    }
     if let Some(other) = s.active_model() {
         let words = format!("{} is on the card. Only one model runs at a time.", hf::split_quant(other).0);
         return state_line(title("Ready to start", k), words, k);
-    }
-    if let Some(why) = s.cannot_start(m) {
-        return state_line(title("Cannot start", k), why, k);
     }
     let free = s.card_free_mib();
     let slow = m.last_tps.filter(|tps| Pace::of(*tps) == Pace::Slow);

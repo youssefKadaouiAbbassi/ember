@@ -238,6 +238,17 @@ fn start_on_another_model_asks_then_stops_then_starts() {
 }
 
 #[test]
+fn a_switch_starts_the_other_model_when_the_first_ended_while_the_question_was_open() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.press_start("B", false);
+    s.apply(Msg::Reading(Box::new(reading(None, None, None))), now);
+    jobs.take();
+    s.confirm_switch();
+    assert_eq!(jobs.starts(), ["B"]);
+}
+
+#[test]
 fn a_switch_that_is_dismissed_leaves_the_model_running() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
@@ -434,11 +445,24 @@ fn a_stop_that_fails_does_not_leave_the_row_stuck() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
     s.press_stop();
-    s.apply(Msg::Failed("cannot stop the engine".into()), now);
+    s.apply(Msg::StopFailed("cannot stop the engine".into()), now);
     assert!(matches!(s.run, Run::Idle) && s.notice.as_deref() == Some("cannot stop the engine"));
     // the snapshot the job sends next shows what is really there
     s.apply(Msg::Snapshot(Box::new(snapshot(Some("A")))), now);
     assert!(matches!(s.run, Run::Running { .. }));
+}
+
+#[test]
+fn something_else_that_fails_during_a_stop_does_not_undo_what_follows_it() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.press_start("B", false);
+    s.confirm_switch();
+    jobs.take();
+    s.apply(Msg::Failed("the config file cannot be written".into()), now);
+    assert!(matches!(s.run, Run::Stopping { .. }) && s.notice.is_some());
+    s.apply(Msg::Stopped(stopped()), now);
+    assert_eq!(jobs.starts(), ["B"]);
 }
 
 // ---- the memory strip
@@ -1039,6 +1063,10 @@ fn with_automatic_updates_a_newer_ember_installs_itself_when_nobody_is_disturbed
     s.apply(Msg::Looked(Err("offline".into())), now);
     assert!(jobs.is_empty(), "a model is being chosen");
     s.show_page(Page::Home);
+    s.picker.open();
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(jobs.is_empty(), "the list of models is open");
+    s.picker.close();
     s.apply(Msg::Looked(Err("offline".into())), now);
     assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.0"));
     // one that fails is left to the button, a newer one is not
@@ -1047,6 +1075,20 @@ fn with_automatic_updates_a_newer_ember_installs_itself_when_nobody_is_disturbed
     assert!(jobs.is_empty() && s.can_update());
     s.apply(found("9.0.1"), now);
     assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.1"));
+}
+
+#[test]
+fn nothing_begins_while_ember_updates_itself() {
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.apply(Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due: true }))), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    s.press_update();
+    assert!(matches!(&jobs.take()[..], [Job::Update(_)]));
+    s.press_restart();
+    s.update_engine(Kind::Llama);
+    assert!(jobs.is_empty(), "the setup would cut it off");
+    assert!(s.notice.as_deref().is_some_and(|n| n.contains("updating itself")));
 }
 
 #[test]
@@ -1280,6 +1322,34 @@ fn stop_ends_the_search_for_a_drafter_and_the_search_reports_it() {
     run_job(&core, Job::FindDrafter { model, cancel }, &|msg| sent.lock().unwrap().push(msg));
     let sent = sent.into_inner().unwrap();
     assert!(matches!(&sent[..], [Msg::Event(_), Msg::Stopped(_), Msg::Snapshot(_)]), "{sent:?}");
+}
+
+#[test]
+fn stop_pressed_as_the_search_ends_still_stops() {
+    let (mut s, jobs, now) = app();
+    s.find_drafter("A");
+    s.press_stop();
+    jobs.take();
+    s.apply(Msg::DrafterFound(Ok("Found a better drafter.".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::Stop]), "or it would say Stopping for good");
+    s.apply(Msg::Stopped(stopped()), now);
+    assert!(matches!(s.run, Run::Idle));
+}
+
+#[test]
+fn a_stop_from_a_terminal_ends_a_start_and_the_window_says_so() {
+    let (mut s, jobs, now) = app();
+    s.press_start("A", false);
+    let Some(Job::Start { model, without_draft, cancel }) = jobs.take().pop() else { panic!("no start") };
+    cancel.stop_from_elsewhere();
+    let core = FakeCore::default();
+    *core.start.lock().unwrap() = Some(Err("it was stopped".into()));
+    let sent = Mutex::new(Vec::new());
+    run_job(&core, Job::Start { model, without_draft, cancel }, &|msg| sent.lock().unwrap().push(msg));
+    for msg in sent.into_inner().unwrap() {
+        s.apply(msg, now);
+    }
+    assert!(matches!(&s.run, Run::Failed { error, .. } if error == "it was stopped"), "{:?}", s.run);
 }
 
 #[test]
@@ -2394,6 +2464,16 @@ fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
     rt.click("start:A");
     assert_eq!(jobs.starts(), Vec::<String>::new());
     assert_shows(&rt, "more than it may take");
+    // also while another one runs, which is no reason for a grey button
+    running(&mut rt.state, "B", Instant::now());
+    rt.state.select("A");
+    rt.state.prefs.vram_cap_mib = Some(4 << 10);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(is_disabled(&rt, "start:A"));
+    assert_shows(&rt, "Cannot start");
+    rt.state.run = Run::Idle;
+    rt.state.gpu = Some(card(1057));
     // without the limit there is room
     rt.state.prefs.vram_cap_mib = None;
     rt.invalidate();

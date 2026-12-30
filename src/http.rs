@@ -88,6 +88,16 @@ pub fn get_json_or_status(
     Ok(Ok(json))
 }
 
+/// GET a short text.
+pub fn get_text(url: &str) -> Result<String> {
+    let mut resp = agent(60).get(url).call().with_context(|| format!("cannot reach {url}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("{url} answered HTTP {status}");
+    }
+    Ok(resp.body_mut().read_to_string()?)
+}
+
 /// The first `count` bytes of a file.
 pub fn first_bytes(url: &str, count: u64, bearer: Option<&str>) -> Result<Vec<u8>> {
     let req = agent(60).get(url).header("Range", format!("bytes=0-{}", count.saturating_sub(1)));
@@ -111,9 +121,10 @@ pub fn gb(mib: u64) -> String {
     format!("{:.1}", mib as f64 / 1024.0)
 }
 
+/// The size of a file, in the same GB as GPU memory: the two are compared.
 pub fn human_size(bytes: u64) -> String {
-    let gb = bytes as f64 / 1e9;
-    if gb >= 1.0 { format!("{gb:.2} GB") } else { format!("{:.0} MB", bytes as f64 / 1e6) }
+    let mib = bytes as f64 / f64::from(1 << 20);
+    if mib >= 1024.0 { format!("{:.2} GB", mib / 1024.0) } else { format!("{mib:.0} MB") }
 }
 
 /// Prints one download's progress line on the terminal, at most twice a second.
@@ -195,6 +206,26 @@ fn hash_file(file: &mut std::fs::File, hasher: &mut Sha256, cancel: &Cancel) -> 
     }
 }
 
+/// The full size in `bytes 0-9/SIZE`, or in `bytes */SIZE` when there is nothing from there on.
+fn size_in(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    resp.headers().get("content-range")?.to_str().ok()?.rsplit('/').next()?.parse().ok()
+}
+
+fn hex(hasher: Sha256) -> String {
+    hasher.finalize().iter().fold(String::new(), |mut hex, byte| {
+        // writing to a String cannot fail
+        write!(hex, "{byte:02x}").ok();
+        hex
+    })
+}
+
+/// Whether the file is there with this checksum.
+pub fn has_sha256(path: &Path, sha256: &str) -> bool {
+    let mut hasher = Sha256::new();
+    let read = std::fs::File::open(path).map(|mut file| hash_file(&mut file, &mut hasher, &Cancel::default()));
+    matches!(read, Ok(Ok(()))) && sha256.eq_ignore_ascii_case(&hex(hasher))
+}
+
 /// Download `url` to `dest`, resuming a partial `.part` file. A file that does not match `sha256`
 /// is deleted before it gets its name.
 /// `progress` gets the bytes done and the full size (0 while unknown) after every piece; its last
@@ -213,29 +244,33 @@ pub fn download(
     let mut part = dest.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
-    let mut have = std::fs::metadata(&part).map_or(0, |m| m.len());
-
     if cancel.is_cancelled() {
         bail!("the download was cancelled");
     }
-    let mut req = authorized(download_agent().get(url), bearer);
-    if have > 0 {
-        req = req.header("Range", format!("bytes={have}-"));
+    // the window and a terminal may both fetch it: writing side by side would ruin the file. Its length
+    // counts only once it is ours, and it is no longer there when the other one has just finished
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
+    if file.try_lock().is_err() || !part.exists() {
+        bail!("{} is already being downloaded by another ember", dest.display());
     }
-    let resp = req.call().with_context(|| format!("cannot reach {url}"))?;
+    let mut have = file.metadata()?.len();
+    let ask = |from: u64| {
+        let req = authorized(download_agent().get(url), bearer);
+        let req = if from > 0 { req.header("Range", format!("bytes={from}-")) } else { req };
+        req.call().with_context(|| format!("cannot reach {url}"))
+    };
+    let mut resp = ask(have)?;
+    if resp.status().as_u16() == 416 && size_in(&resp) != Some(have) {
+        // the partial file is longer than what is there now: start over
+        have = 0;
+        resp = ask(0)?;
+    }
     let status = resp.status().as_u16();
-    // `bytes */SIZE`: nothing is left to send when the partial file has that size
-    let size = resp.headers().get("content-range").and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok());
-    let complete = status == 416 && size == Some(have);
+    let complete = status == 416 && have > 0;
     match status {
         206 => {}
         416 if complete => {}
         200 => have = 0,
-        // the partial file is longer than what is there now: start over
-        416 => {
-            std::fs::remove_file(&part).ok();
-            return download(url, dest, bearer, sha256, cancel, progress);
-        }
         401 | 403 => {
             bail!("{url} needs a login (HTTP {status}): set HF_TOKEN to a Hugging Face token")
         }
@@ -244,11 +279,6 @@ pub fn download(
     let total = if complete { Some(have) } else { resp.body().content_length().map(|n| n + have) };
 
     let mut hasher = Sha256::new();
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
-    // the window and a terminal may both fetch it: writing side by side would ruin the file
-    if file.try_lock().is_err() || file.metadata()?.len() < have {
-        bail!("{} is already being downloaded by another ember", dest.display());
-    }
     if have > 0 {
         // told first: reading many gigabytes again takes a while
         progress(have, total.unwrap_or(0).max(have + 1));
@@ -288,21 +318,18 @@ pub fn download(
         }
     }
     file.flush()?;
-    drop(file);
     if let Some(t) = total
         && done != t
     {
         bail!("the download of {name} stopped at {done} of {t} bytes; {RESUMES}");
     }
-    let mut hex = String::new();
-    for byte in hasher.finalize() {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    if sha256.is_some_and(|want| !want.eq_ignore_ascii_case(&hex)) {
+    if sha256.is_some_and(|want| !want.eq_ignore_ascii_case(&hex(hasher))) {
         std::fs::remove_file(&part).ok();
         bail!("{name} arrived damaged (checksum mismatch); it was deleted, download it again");
     }
+    // still ours while it gets its name: another ember must not continue it now
     std::fs::rename(&part, dest).with_context(|| format!("cannot write {}", dest.display()))?;
+    drop(file);
     progress(done, done);
     Ok(())
 }
@@ -421,6 +448,32 @@ mod tests {
         let err = download(&url, &dest, None, Some(ABC), &Cancel::default(), &|_, _| {}).unwrap_err();
         assert!(err.to_string().contains("damaged"), "{err}");
         assert!(!dest.exists() && !dest.with_extension("bin.part").exists());
+    }
+
+    #[test]
+    fn a_part_file_that_is_too_long_is_fetched_anew() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let head = BufReader::new(stream.try_clone().unwrap()).lines().map_while(std::io::Result::ok);
+                let asks_for_the_rest =
+                    head.take_while(|l| !l.is_empty()).any(|l| l.to_lowercase().starts_with("range:"));
+                let reply = if asks_for_the_rest {
+                    "HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let dest = dest("too-long");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest.with_extension("bin.part"), "abcdef").unwrap();
+        download(&url, &dest, None, Some(ABC), &Cancel::default(), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        assert!(has_sha256(&dest, ABC) && !has_sha256(&dest, "0") && !has_sha256(Path::new("/nowhere"), ABC));
     }
 
     #[test]

@@ -340,6 +340,8 @@ pub enum Msg {
     /// What came of the search for a better drafter, or why it failed.
     DrafterFound(Result<String, String>),
     Stopped(Stopped),
+    /// The engine could not be stopped.
+    StopFailed(String),
     Log(String),
     Added(Result<String, String>),
     Listed {
@@ -674,7 +676,8 @@ impl AppState {
         let quiet = matches!(self.run, Run::Idle | Run::Failed { .. })
             && self.page != Page::Add
             && self.over == Over::Nothing
-            && self.dialog.is_none();
+            && self.dialog.is_none()
+            && !self.picker.is_open();
         if self.prefs.auto_update && untried && quiet {
             self.press_update();
         }
@@ -841,8 +844,11 @@ impl AppState {
                 }
             }
             Msg::DrafterFound(result) => {
-                if matches!(self.run, Run::Measuring { .. }) {
-                    self.run = Run::Idle;
+                match self.run {
+                    Run::Measuring { .. } => self.run = Run::Idle,
+                    // Stop was pressed as the search ended, so the search did not see it
+                    Run::Stopping { .. } => self.send(Job::Stop),
+                    _ => {}
                 }
                 self.notice = Some(result.unwrap_or_else(|why| first_line(&why)));
             }
@@ -882,7 +888,7 @@ impl AppState {
                 self.select(&name);
                 self.send(Job::Refresh);
             }
-            Msg::Added(Err(text)) => self.notice = Some(text),
+            Msg::Added(Err(text)) | Msg::Failed(text) => self.notice = Some(text),
             Msg::Listed { repo, found } => self.listed(&repo, found),
             Msg::Transfer(Event::Progress { done, .. }) => {
                 if let Some(transfer) = &mut self.transfer {
@@ -901,7 +907,7 @@ impl AppState {
                     };
                 }
             }
-            Msg::Failed(text) => {
+            Msg::StopFailed(text) => {
                 // a stop that failed leaves the slot unknown: the snapshot that follows settles it
                 if matches!(self.run, Run::Stopping { .. }) {
                     self.run = Run::Idle;
@@ -1478,6 +1484,9 @@ impl AppState {
 
     /// Stops the running model and starts it again with the options it has now.
     pub fn press_restart(&mut self) {
+        if self.held_by_update() {
+            return;
+        }
         if let Run::Running { model, .. } = &self.run {
             let model = model.clone();
             self.over = Over::Nothing;
@@ -1493,8 +1502,17 @@ impl AppState {
 
     /// "Stop X and start Y" was accepted.
     pub fn confirm_switch(&mut self) {
-        if let Some(Dialog::Switch { to, .. }) = self.dialog.take() {
-            self.begin_stop(Then::Start(to));
+        let Some(Dialog::Switch { to, .. }) = self.dialog.take() else { return };
+        if self.held_by_update() {
+            return;
+        }
+        match &mut self.run {
+            Run::Stopping { then, .. } => *then = Then::Start(to),
+            // the other one ended by itself while the question was open
+            Run::Idle | Run::Failed { .. } => self.begin_start(&to, false),
+            Run::Starting { .. } | Run::Running { .. } | Run::Measuring { .. } => {
+                self.begin_stop(Then::Start(to));
+            }
         }
     }
 
@@ -1642,6 +1660,9 @@ impl AppState {
     }
 
     pub fn update_engine(&mut self, kind: Kind) {
+        if self.held_by_update() {
+            return;
+        }
         let engine = self.engine_mut(kind);
         if let Update::Ready(to) = &engine.update {
             engine.update = Update::Fetching { to: to.clone(), percent: 0 };

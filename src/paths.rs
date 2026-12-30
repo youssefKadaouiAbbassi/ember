@@ -5,7 +5,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub fn user_home() -> PathBuf {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -70,6 +73,10 @@ pub fn config_file() -> PathBuf {
 }
 fn state_file() -> PathBuf {
     home().join("state.json")
+}
+/// The engines that were stopped because somebody asked for it.
+fn stopped_file() -> PathBuf {
+    home().join("stopped.json")
 }
 
 /// Lowercase letters, digits and dashes only: safe as a file name, an API alias and a config key.
@@ -314,7 +321,10 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
+    let text = serde_json::to_string_pretty(value)?;
+    // on the disk before it gets its name: a power cut must not leave an empty file
+    File::create(&tmp)
+        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all()))
         .with_context(|| format!("cannot write {}", tmp.display()))?;
     if let Ok(old) = std::fs::metadata(path) {
         std::fs::set_permissions(&tmp, old.permissions())?;
@@ -323,12 +333,35 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn lock_file(path: &Path) -> Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let open = File::options().create(true).write(true).truncate(false).open(path);
+    open.with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Waits for the turn at a job that only one ember may do at a time, the window and terminals alike.
+/// The turn ends when the file is dropped. None: `give_up`, which gets the time waited, said so.
+pub fn turn_at(job: &str, give_up: &dyn Fn(Duration) -> bool) -> Result<Option<File>> {
+    let file = lock_file(&home().join(format!("{job}.lock")))?;
+    let began = Instant::now();
+    while let Err(TryLockError::WouldBlock) = file.try_lock() {
+        if give_up(began.elapsed()) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(Some(file))
+}
+
 /// Read the newest copy on disk, change it, write it back: a change made from a copy read
 /// earlier cannot undo what another part of ember saved since.
 fn update_file<T: Default + Serialize + DeserializeOwned>(path: &Path, change: impl FnOnce(&mut T)) -> Result<T> {
-    // the window's jobs run side by side: one change at a time
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // the window's jobs run side by side, and terminals beside them: one change at a time
+    let turn = lock_file(&path.with_extension("lock"))?;
+    // a disk that knows no locks still takes the change
+    turn.lock().ok();
     let mut value: T = load_json(path)?.unwrap_or_default();
     change(&mut value);
     save_json(path, &value)?;
@@ -369,6 +402,18 @@ impl State {
     pub fn clear() {
         let _ = std::fs::remove_file(state_file());
     }
+    /// Notes, before they end, that these engines did not fail but were stopped.
+    pub fn note_stopped(pids: &[u32]) {
+        // without the note a start under way takes the stop for a failure, which is no reason not to stop
+        save_json(&stopped_file(), &pids).ok();
+    }
+    pub fn was_stopped(pid: u32) -> bool {
+        load_json::<Vec<u32>>(&stopped_file()).ok().flatten().is_some_and(|pids| pids.contains(&pid))
+    }
+    /// Numbers of processes are used again: older notes say nothing about an engine that starts now.
+    pub fn forget_stopped() {
+        std::fs::remove_file(stopped_file()).ok();
+    }
     /// Forgets the engine with this pid, unless another one was started since.
     pub fn clear_of(pid: u32) {
         if State::load().ok().flatten().is_some_and(|s| s.pid == pid) {
@@ -398,6 +443,42 @@ mod tests {
         update_file(&file, |c: &mut Config| c.safety_mib = 777).unwrap();
         let c: Config = load_json(&file).unwrap().unwrap();
         assert_eq!((c.port, c.safety_mib), (1234, 777));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn many_changes_at_once_all_survive() {
+        let dir = std::env::temp_dir().join(format!("ember-paths-many-{}", std::process::id()));
+        let file = dir.join("config.json");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let file = &file;
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        update_file(file, |c: &mut Config| {
+                            c.models.push(ModelEntry { name: format!("m{n}"), ..Default::default() });
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let c: Config = load_json(&file).unwrap().unwrap();
+        assert_eq!(c.models.len(), 40);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_job_has_one_turn_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("ember-turn-{}", std::process::id()));
+        test_home::set(Some(dir.clone()));
+        let first = turn_at("start", &|_| true).unwrap();
+        assert!(first.is_some());
+        assert!(turn_at("start", &|waited| waited > Duration::from_millis(150)).unwrap().is_none());
+        assert!(turn_at("engines", &|_| true).unwrap().is_some(), "another job");
+        drop(first);
+        assert!(turn_at("start", &|_| true).unwrap().is_some());
+        test_home::set(None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -264,12 +264,23 @@ fn probe(server: &Path) -> Result<Caps> {
     Ok(Caps::from_help(text))
 }
 
+/// What it said the last time, unless it was built anew since.
+fn known_help(server: &Path) -> Option<String> {
+    let help = help_file(server);
+    let changed = |file: &Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    let text = std::fs::read_to_string(&help).ok()?;
+    (text.contains("--port") && changed(&help) >= changed(server)).then_some(text)
+}
+
+/// Whether the engine was built for NVIDIA cards: that part of it is a library beside the program.
+fn has_cuda(server: &Path) -> bool {
+    let beside = server.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    beside.is_some_and(|files| files.flatten().any(|f| f.file_name().to_string_lossy().contains("ggml-cuda")))
+}
+
 pub fn caps(entry: &EngineEntry) -> Result<Caps> {
-    let caps = match std::fs::read_to_string(help_file(&entry.server)) {
-        Ok(text) if text.contains("--port") => Caps::from_help(text),
-        _ => probe(&entry.server)?,
-    };
-    Ok(Caps { cuda: entry.server.to_string_lossy().contains("cuda"), ..caps })
+    let caps = known_help(&entry.server).map_or_else(|| probe(&entry.server), |text| Ok(Caps::from_help(text)))?;
+    Ok(Caps { cuda: has_cuda(&entry.server), ..caps })
 }
 
 pub struct InstallOpts {
@@ -366,9 +377,10 @@ pub fn newer(cfg: &Config, kind: Kind) -> Result<Option<Newer>> {
 
 /// Download a build, unpack it, check that it runs and make it the active engine.
 pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
-    // a start that was cancelled can still be unpacking when the next one gets here
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // a start that was cancelled can still be unpacking when the next one gets here, and so can a terminal
+    let Some(_turn) = paths::turn_at("engines", &|_| cancel.is_cancelled())? else {
+        bail!("the engine download was cancelled");
+    };
     let api = opts.api();
     let backend = opts.backend();
 
@@ -377,10 +389,7 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         let latest = github_json(&format!("{api}/releases/latest"))?;
         // llama.cpp's versioned releases carry only a pointer to the build they were cut from
         tag = match asset_list(&latest).into_iter().find(|a| a.name == "nightly-tag.txt") {
-            Some(pointer) => {
-                let mut resp = http::agent(30).get(&pointer.url).call()?;
-                Some(resp.body_mut().read_to_string()?.trim().to_string())
-            }
+            Some(pointer) => Some(http::get_text(&pointer.url)?.trim().to_string()),
             None => latest["tag_name"].as_str().map(str::to_string),
         };
     }
@@ -396,11 +405,16 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
     let dir = paths::engines_dir().join(&name);
     let program = opts.kind.file_name();
 
-    if find_file(&dir, &program).is_none() {
+    let fresh = find_file(&dir, &program).is_none();
+    if fresh {
         on(Event::Note(format!("Downloading engine {name} from {}", opts.repo)));
         let fetch = |file: &str, to: &Path| {
             on(Event::File(file.to_string()));
             let asset = assets.iter().find(|a| a.name == file).context("the release lost a file")?;
+            // left by a try that ended later on
+            if asset.sha256.as_deref().is_some_and(|sha256| http::has_sha256(to, sha256)) {
+                return Ok(());
+            }
             let progress = |done, total| on(Event::Progress { done, total });
             http::download(&asset.url, to, None, asset.sha256.as_deref(), cancel, &progress)
         };
@@ -428,8 +442,14 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         std::fs::remove_dir_all(&tmp).ok();
     }
     let server = find_file(&dir, &program).context("engine has no server binary")?;
-    if opts.kind == Kind::Llama {
-        probe(&server)?;
+    if opts.kind == Kind::Llama
+        && let Err(why) = probe(&server)
+    {
+        if fresh {
+            // it would be found the next time and never fetched again
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        return Err(why);
     }
     let entry = EngineEntry { kind: opts.kind, server, tag, source: opts.repo.clone(), fetched_unix: now_unix() };
     *cfg = Config::update(|c| {
@@ -523,6 +543,28 @@ mod tests {
         assert_eq!(found("v2.0.0", 30), None);
         let flyx = EngineEntry { kind: Kind::Flyx, tag: "v0.4.9".into(), ..engine.clone() };
         assert!(newer_than(&flyx, "v0.4.10", 0).is_some() && newer_than(&flyx, "v0.4.9", 0).is_none());
+    }
+
+    #[test]
+    fn an_engine_that_was_built_anew_is_asked_again() {
+        let dir = std::env::temp_dir().join(format!("ember-built-anew-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = dir.join("llama-server");
+        let at = |file: &Path, seconds| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+        };
+        std::fs::write(&server, "").unwrap();
+        std::fs::write(help_file(&server), "--port").unwrap();
+        at(&server, 1000);
+        at(&help_file(&server), 2000);
+        assert!(known_help(&server).is_some());
+        at(&server, 3000);
+        assert!(known_help(&server).is_none());
+        assert!(!has_cuda(&server));
+        std::fs::write(dir.join("libggml-cuda.so"), "").unwrap();
+        assert!(has_cuda(&server));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

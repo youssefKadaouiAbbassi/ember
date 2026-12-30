@@ -30,32 +30,41 @@ pub struct Hit {
 /// Words that model authors use for models with refusals removed.
 const UNCENSORED_TERMS: [&str; 3] = ["uncensored", "abliterated", "heretic"];
 
-fn sort_key(sort: &str) -> &'static str {
-    match sort {
-        "downloads" => "downloads",
-        "recent" => "lastModified",
-        _ => "trendingScore",
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Sort {
+    Trending,
+    Downloads,
+    Recent,
+}
+
+impl Sort {
+    fn key(self) -> &'static str {
+        match self {
+            Sort::Trending => "trendingScore",
+            Sort::Downloads => "downloads",
+            Sort::Recent => "lastModified",
+        }
     }
 }
 
 /// Merge result pages, drop duplicates and order by the chosen measure.
-pub fn merge_hits(pages: Vec<Vec<Hit>>, sort: &str, limit: usize) -> Vec<Hit> {
+pub fn merge_hits(pages: Vec<Vec<Hit>>, sort: Sort, limit: usize) -> Vec<Hit> {
     let mut all: Vec<Hit> = Vec::new();
     for hit in pages.into_iter().flatten() {
         if !all.iter().any(|h| h.id == hit.id) {
             all.push(hit);
         }
     }
-    match sort_key(sort) {
-        "downloads" => all.sort_by_key(|h| std::cmp::Reverse(h.downloads)),
-        "lastModified" => all.sort_by(|a, b| b.updated.cmp(&a.updated)),
-        _ => all.sort_by(|a, b| b.trending.total_cmp(&a.trending)),
+    match sort {
+        Sort::Downloads => all.sort_by_key(|h| std::cmp::Reverse(h.downloads)),
+        Sort::Recent => all.sort_by(|a, b| b.updated.cmp(&a.updated)),
+        Sort::Trending => all.sort_by(|a, b| b.trending.total_cmp(&a.trending)),
     }
     all.truncate(limit);
     all
 }
 
-pub fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<Vec<Hit>> {
+pub fn search(query: &str, uncensored: bool, sort: Sort, limit: usize) -> Result<Vec<Hit>> {
     let queries: Vec<String> = if uncensored {
         UNCENSORED_TERMS.iter().map(|t| format!("{query} {t}").trim().to_string()).collect()
     } else {
@@ -67,7 +76,7 @@ pub fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result
         let params = [
             ("search", q.as_str()),
             ("filter", "gguf"),
-            ("sort", sort_key(sort)),
+            ("sort", sort.key()),
             ("direction", "-1"),
             ("limit", &limit_s),
         ];
@@ -410,6 +419,9 @@ pub struct PullOpts<'a> {
 pub fn pull(cfg: &mut Config, o: &PullOpts) -> Result<ModelEntry> {
     let all = files(o.repo)?;
     let main = select(&all, o.quant, o.file)?;
+    if models::classify(&main[0].path) != Kind::Model {
+        bail!("{} goes with a model and does not run alone; pull the model with --vision or --draft", main[0].path);
+    }
     let dir = o.dir.clone().unwrap_or_else(|| folder_of(o.repo));
     let names: Vec<(String, u64)> = all.iter().map(|f| (f.path.clone(), f.size)).collect();
     let (proj, draft) = models::pick_companions(main[0].path.rsplit('/').next().unwrap_or(""), &names);
@@ -1221,7 +1233,7 @@ mod tests {
             trending: t,
             images: false,
         };
-        let out = merge_hits(vec![vec![h("a", 1.0), h("b", 5.0)], vec![h("b", 5.0), h("c", 3.0)]], "trending", 2);
+        let out = merge_hits(vec![vec![h("a", 1.0), h("b", 5.0)], vec![h("b", 5.0), h("c", 3.0)]], Sort::Trending, 2);
         assert_eq!(out.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
     }
 }

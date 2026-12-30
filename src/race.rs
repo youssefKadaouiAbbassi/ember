@@ -215,7 +215,8 @@ impl Launch<'_> {
         self.comparing.set(false);
         let started = started?;
         let (port, alias, ctx) = (self.port, self.alias.as_str(), started.state.ctx);
-        let score = unless_cancelled(self.cancel, move || score(port, alias, ctx, tools))?;
+        let score = unless_cancelled(self.cancel, move || score(port, alias, ctx, tools))
+            .inspect_err(|_| self.heed_a_stop(started.state.pid))?;
         self.note(&format!("{}: {:.0} tok/s", started.state.engine, score.tps));
         Ok((started, score))
     }

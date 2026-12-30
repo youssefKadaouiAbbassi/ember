@@ -237,8 +237,8 @@ pub fn build_args(
     Ok(a)
 }
 
-/// Start an engine. `alone`: it keeps running after ember exits and has no window; otherwise
-/// Ctrl+C in the terminal ends it together with ember.
+/// Start an engine. `alone`: it keeps running after ember exits; otherwise Ctrl+C in the terminal
+/// ends it together with ember. It never opens a window of its own.
 pub fn spawn(
     server: &Path,
     args: &[String],
@@ -250,9 +250,11 @@ pub fn spawn(
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    State::forget_stopped();
     let out = std::fs::File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
     let dir = server.parent().unwrap_or(Path::new("."));
-    let mut cmd = if alone { crate::proc::command(server) } else { crate::proc::interactive(server) };
+    let shares_terminal = !alone && crate::proc::has_terminal();
+    let mut cmd = if shares_terminal { crate::proc::interactive(server) } else { crate::proc::command(server) };
     cmd.args(args).envs(env.iter().cloned()).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     if gpu_index > 0 {
         // the card whose memory ember reads, numbered the way nvidia-smi does
@@ -339,6 +341,14 @@ pub fn wait_ready(child: &mut Child, port: u16, log: &Path, timeout: Duration, c
             bail!("the model did not finish loading within {} s; see {}", timeout.as_secs(), log.display());
         }
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// An engine that ended because somebody stopped it, from another window or terminal, did not fail:
+/// nothing else is to be tried.
+pub fn heed_a_stop(pid: u32, cancel: &Cancel) {
+    if !cancel.is_cancelled() && State::was_stopped(pid) {
+        cancel.stop_from_elsewhere();
     }
 }
 
@@ -509,27 +519,30 @@ pub fn running() -> Option<State> {
 /// Stop the engine ember started, and those of its own engines a crash left behind. A server
 /// the user runs from an engine that was only added is not touched. Returns their PIDs.
 pub fn stop_all() -> Result<Vec<u32>> {
-    let engines = paths::engines_dir();
+    let folder = paths::engines_dir();
     let recorded = State::load().ok().flatten();
     let sys = system_with(None)?;
-    let mut killed = Vec::new();
-    for (pid, proc) in sys.processes() {
+    let to_end = |(pid, proc): &(&Pid, &sysinfo::Process)| {
         // threads show up as processes on Linux; only act on real ones
         if proc.thread_kind().is_some() {
-            continue;
+            return false;
         }
         let exe = proc.exe();
-        let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&engines));
-        let started = recorded.as_ref().is_some_and(|s| s.pid == pid.as_u32() && is_recorded(proc, s) != Some(false));
-        if ours || started {
-            #[cfg(unix)]
-            proc.kill_with(sysinfo::Signal::Term);
-            #[cfg(not(unix))]
-            proc.kill();
-            killed.push(pid.as_u32());
-        }
+        let ours = is_server(exe) && exe.is_some_and(|e| e.starts_with(&folder));
+        ours || recorded.as_ref().is_some_and(|s| s.pid == pid.as_u32() && is_recorded(proc, s) != Some(false))
+    };
+    let engines: Vec<_> = sys.processes().iter().filter(to_end).collect();
+    let pids: Vec<Pid> = engines.iter().map(|(pid, _)| **pid).collect();
+    let killed: Vec<u32> = pids.iter().map(|pid| pid.as_u32()).collect();
+    if !killed.is_empty() {
+        State::note_stopped(&killed);
     }
-    let pids: Vec<Pid> = killed.iter().map(|p| Pid::from_u32(*p)).collect();
+    for (_, proc) in engines {
+        #[cfg(unix)]
+        proc.kill_with(sysinfo::Signal::Term);
+        #[cfg(not(unix))]
+        proc.kill();
+    }
     let start = Instant::now();
     while !pids.is_empty() {
         std::thread::sleep(Duration::from_millis(150));
@@ -606,7 +619,18 @@ mod tests {
         state(born(pid)).save().unwrap();
         assert_eq!(running().map(|s| s.pid), Some(pid));
         let waiting = reap(child);
+        assert!(!State::was_stopped(pid));
         assert_eq!(stop_all().unwrap(), [pid]);
+        let (cancel, own) = (Cancel::default(), Cancel::default());
+        heed_a_stop(pid + 1, &cancel);
+        assert!(!cancel.is_cancelled(), "another engine");
+        heed_a_stop(pid, &cancel);
+        assert!(cancel.stopped_elsewhere() && cancel.is_cancelled() && !cancel.cancelled_here());
+        own.cancel();
+        heed_a_stop(pid, &own);
+        assert!(own.cancelled_here(), "the window's own Stop");
+        State::forget_stopped();
+        assert!(!State::was_stopped(pid));
         waiting.join().unwrap();
         std::fs::remove_dir_all(home).unwrap();
         paths::test_home::set(None);

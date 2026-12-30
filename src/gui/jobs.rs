@@ -40,7 +40,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
     let stop = || match core.stop() {
         Ok(stopped) => send(Msg::Stopped(stopped)),
         Err(e) => {
-            send(failed(e));
+            send(Msg::StopFailed(format!("{e:#}")));
             snapshot();
         }
     };
@@ -70,7 +70,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             let forward = paced(|event| send(Msg::Event(event)));
             match core.start(&model, without_draft, &cancel, &forward) {
                 // another start may be under way by now, and must not take this for its own end
-                _ if cancel.is_cancelled() => snapshot(),
+                _ if cancel.cancelled_here() => snapshot(),
                 Ok(started) => {
                     let running = started.state.clone();
                     send(Msg::Started(Box::new(started)));
@@ -88,7 +88,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::FindDrafter { model, cancel } => {
             let forward = paced(|event| send(Msg::Event(event)));
             let done = core.find_drafter(&model, &cancel, &forward).map_err(|e| format!("{e:#}"));
-            if cancel.is_cancelled() {
+            if cancel.cancelled_here() {
                 // its downloads are deleted by now, so the window may close
                 stop();
             } else {

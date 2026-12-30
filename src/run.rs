@@ -8,9 +8,10 @@ use crate::hf::Fit;
 use crate::paths::{self, Choice, Config, EngineEntry, Kind, ModelEntry, State};
 use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::{engine, gguf, hf, memory, models, opencode, tune};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::cell::Cell;
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -264,10 +265,24 @@ pub struct Launch<'a> {
     pub on: &'a dyn Fn(Event),
 }
 
+/// The turn at starting or measuring a model. Two at once would both find the card free, and only one of
+/// their engines could be stopped again.
+pub fn turn_at_the_card(cancel: &Cancel) -> Result<File> {
+    // one that was cancelled may still be ending
+    let give_up = |waited| cancel.is_cancelled() || waited > Duration::from_secs(10);
+    paths::turn_at("start", &give_up)?
+        .context("another ember is starting or measuring a model right now; try again when it is done")
+}
+
 /// Start a model and wait until it answers. Installs the default engine first when there is none.
 /// Cancelling stops the download or the load and returns an error.
 pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
-    let started = Launch::prepare(req, cancel, on)?.with_the_best_engine()?;
+    let _turn = turn_at_the_card(cancel)?;
+    let started = Launch::prepare(req, cancel, on).and_then(|launch| launch.with_the_best_engine());
+    if cancel.stopped_elsewhere() {
+        bail!("it was stopped from another window or terminal while it was starting");
+    }
+    let started = started?;
     if started.state.shares_ram {
         let State { model, kind, ram_mib, .. } = &started.state;
         Config::update(|c| {
@@ -349,11 +364,17 @@ impl<'a> Launch<'a> {
         if let Err(e) = server::wait_ready(&mut child, self.port, &self.log, Duration::from_mins(15), self.cancel) {
             // that engine has ended; another start may have begun since a cancelled one
             State::clear_of(state.pid);
+            self.heed_a_stop(state.pid);
             return Err(e);
         }
         server::reap(child);
         let seconds = began.elapsed().as_secs_f64();
         settle(state, settings, measured, (self.gpu.as_ref(), free_ram_mib), self.cfg.gpu_index, &self.m.path, seconds)
+    }
+
+    /// An engine that ended because somebody stopped it did not fail: nothing else is to be tried.
+    pub fn heed_a_stop(&self, pid: u32) {
+        server::heed_a_stop(pid, self.cancel);
     }
 
     /// The drafter is wanted.
@@ -422,7 +443,8 @@ impl<'a> Launch<'a> {
         // a model that belongs on the card whole is many times slower otherwise; one of experts only when
         // the context somebody chose is what pushed it off
         let whole = (chosen || !meta.has_experts()) && self.fit.is_some_and(Fit::on_card);
-        if let Some(why) = started.left_out(chosen).filter(|_| whole && !req.force && req.extra.is_empty()) {
+        let as_asked = req.force || !req.extra.is_empty() || !m.extra_args.is_empty();
+        if let Some(why) = started.left_out(chosen).filter(|_| whole && !as_asked) {
             stop()?;
             bail!(why);
         }

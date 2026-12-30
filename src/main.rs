@@ -189,9 +189,8 @@ enum Cmd {
         /// Only models with refusals removed (uncensored, abliterated, heretic)
         #[arg(long, short)]
         uncensored: bool,
-        /// trending, downloads or recent
-        #[arg(long, default_value = "trending")]
-        sort: String,
+        #[arg(long, value_enum, default_value = "trending")]
+        sort: hf::Sort,
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
@@ -350,7 +349,7 @@ fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Search { query, uncensored, sort, limit } => search(&query.join(" "), uncensored, &sort, limit),
+        Cmd::Search { query, uncensored, sort, limit } => search(&query.join(" "), uncensored, sort, limit),
         Cmd::Files { repo } => files(&repo),
         Cmd::Pull { repo, quant, file, vision, draft, dir } => {
             let mut cfg = Config::load()?;
@@ -373,7 +372,7 @@ fn run(cmd: Cmd) -> Result<()> {
 
 fn print_model(cfg: &Config, m: &paths::ModelEntry) {
     let (m, default) = (&models::as_set(cfg, m), cfg.default_model.as_deref() == Some(&m.name));
-    let size = std::fs::metadata(&m.path).map_or_else(|_| "missing!".into(), |md| http::human_size(md.len()));
+    let size = if m.path.is_file() { http::human_size(hf::size_of(&m.path)) } else { "missing!".into() };
     out!("{}{}  ({size})", m.name, if default { "  [default]" } else { "" });
     out!("    file:   {}", m.path.display());
     if let Some(p) = &m.mmproj {
@@ -560,6 +559,8 @@ fn tune_cmd(
     }
     note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
+    let cancel = Cancel::default();
+    let _turn = run::turn_at_the_card(&cancel)?;
     let runner = tune::Runner {
         server: &eng.server,
         caps: &caps,
@@ -568,10 +569,13 @@ fn tune_cmd(
         safety_mib: hf::Room::margin_on(room.as_ref(), &cfg),
         gpu_index: cfg.gpu_index,
         experts: server::Experts::pick(&caps, &meta, hf::in_memory(&m.path), room.as_ref()),
-        cancel: &Cancel::default(),
+        cancel: &cancel,
         short: false,
     };
     let results = tune::search(&plan, |s| runner.run(s));
+    if cancel.is_cancelled() {
+        bail!("tuning was stopped from another window or terminal; nothing was saved");
+    }
     let chosen = tune::choose(&results, avail_mib, min_ctx).or_else(|| tune::choose(&results, None, min_ctx));
     let file = tune::TuneFile {
         model_path: m.path.clone(),
@@ -718,7 +722,7 @@ fn opencode_cmd(
     Ok(())
 }
 
-fn search(query: &str, uncensored: bool, sort: &str, limit: usize) -> Result<()> {
+fn search(query: &str, uncensored: bool, sort: hf::Sort, limit: usize) -> Result<()> {
     let hits = hf::search(query, uncensored, sort, limit)?;
     if hits.is_empty() {
         out!("Nothing found.");

@@ -44,6 +44,7 @@ pub struct Cancel(Arc<Flags>);
 struct Flags {
     cancel: AtomicBool,
     skip: AtomicBool,
+    elsewhere: AtomicBool,
 }
 
 impl Cancel {
@@ -54,12 +55,23 @@ impl Cancel {
     pub fn skip(&self) {
         self.0.skip.store(true, Ordering::Relaxed);
     }
+    /// The engine was stopped from another window or terminal, which ends the operation too.
+    pub fn stop_from_elsewhere(&self) {
+        self.0.elsewhere.store(true, Ordering::Relaxed);
+    }
+    pub fn stopped_elsewhere(&self) -> bool {
+        self.0.elsewhere.load(Ordering::Relaxed)
+    }
+    /// It was cancelled where it was asked for, which nobody has to be told.
+    pub fn cancelled_here(&self) -> bool {
+        self.is_cancelled() && !self.stopped_elsewhere()
+    }
     /// What is under way has to end now.
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancel.load(Ordering::Relaxed) || self.0.skip.load(Ordering::Relaxed)
+        self.0.cancel.load(Ordering::Relaxed) || self.0.skip.load(Ordering::Relaxed) || self.stopped_elsewhere()
     }
     /// It ended because of `skip`, and the operation goes on from here.
     pub fn take_skip(&self) -> bool {
-        self.0.skip.swap(false, Ordering::Relaxed) && !self.0.cancel.load(Ordering::Relaxed)
+        self.0.skip.swap(false, Ordering::Relaxed) && !self.is_cancelled()
     }
 }

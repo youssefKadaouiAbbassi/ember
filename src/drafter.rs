@@ -62,7 +62,7 @@ fn names(model: &ModelEntry, meta: &gguf::Meta) -> Vec<String> {
     }
     // a file from the disk: the page of the most downloaded model of that name tells its base
     let name = hf::family_name(&model.name).to_string();
-    let page = hf::search(&name, false, "downloads", 1).ok().and_then(|hits| hits.into_iter().next());
+    let page = hf::search(&name, false, hf::Sort::Downloads, 1).ok().and_then(|hits| hits.into_iter().next());
     let mut names = page.map_or_default(|hit| hf::lineage(&hit.id));
     if !names.contains(&name) {
         names.insert(0, name);
@@ -159,6 +159,7 @@ pub fn find(model: Option<&str>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     if let Some(st) = server::running() {
         bail!("{} is running; stop it first (measuring needs the GPU to itself)", st.model);
     }
+    let _turn = run::turn_at_the_card(cancel)?;
     let model = models::resolve(&mut cfg, model)?;
     let meta = gguf::read(&model.path)?;
     on(Event::Step(Step::FindingDrafters));
@@ -197,7 +198,13 @@ fn measure(
     let mut runs = Vec::new();
     for (i, drafter) in drafters.iter().enumerate() {
         on(Event::Step(Step::TestingDrafter { at: i + 1, of: drafters.len() }));
-        let spec = if drafter.is_some() { Spec::Draft } else { Spec::None };
+        // without a drafter of its own file it runs on the one inside it, when there is one
+        let built_in = model.drafter == Some(true) && meta.has_drafter() && caps.has("draft-mtp");
+        let spec = match drafter {
+            Some(_) => Spec::Draft,
+            None if built_in => Spec::BuiltIn,
+            None => Spec::None,
+        };
         let with = ModelEntry { draft: drafter.clone(), ..model.clone() };
         let runner = Runner {
             server: &eng.server,
