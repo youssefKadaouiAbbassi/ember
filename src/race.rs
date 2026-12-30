@@ -3,6 +3,7 @@
 
 use crate::engine::{self, InstallOpts};
 use crate::events::{Cancel, Event, Step};
+use crate::http::first_line;
 use crate::paths::{Choice, Config, EngineEntry, Kind, Race};
 use crate::run::{self, Launch, Started};
 use crate::{gpu, server};
@@ -20,7 +21,7 @@ const RAM_LEFT_MIB: u64 = 3072;
 struct Score {
     /// Tokens a second over everything it was asked, waiting for the first word included.
     tps: f64,
-    /// It used a tool when the question needed one.
+    /// It used a tool when the question needed one, as far as that was asked.
     uses_tools: bool,
     /// Free normal RAM at its lowest; 0 when that is not known.
     ram_left_mib: u64,
@@ -43,15 +44,15 @@ fn decide(flyx: &Score, llama: Option<&Score>) -> (Kind, Option<String>) {
 
 /// What came of it, in words that go after "it uses".
 pub fn result(race: &Race) -> String {
-    let (winner, other) = match race.winner {
-        Kind::Flyx => (Kind::Flyx, Kind::Llama),
-        Kind::Llama => (Kind::Llama, Kind::Flyx),
+    let winner = race.winner.name();
+    let (won, lost, other) = match race.winner {
+        Kind::Flyx => (race.flyx_tps, race.llama_tps, Kind::Llama),
+        Kind::Llama => (race.llama_tps, race.flyx_tps, Kind::Flyx),
     };
-    let tps = |kind| if kind == Kind::Flyx { race.flyx_tps } else { race.llama_tps };
-    match (&race.why, tps(winner), tps(other)) {
-        (Some(why), ..) => format!("{}, because {why}", winner.name()),
-        (None, Some(won), Some(lost)) => format!("{} ({won:.0} tok/s, {} {lost:.0})", winner.name(), other.name()),
-        (None, ..) => winner.name().to_string(),
+    match (&race.why, won, lost) {
+        (Some(why), ..) => format!("{winner}, because {why}"),
+        (None, Some(won), Some(lost)) => format!("{winner} ({won:.0} tok/s, {} {lost:.0})", other.name()),
+        (None, ..) => winner.to_string(),
     }
 }
 
@@ -93,7 +94,7 @@ fn body(alias: &str, question: &str, most: u32) -> Value {
     })
 }
 
-fn score(port: u16, alias: &str) -> Result<Score> {
+fn score(port: u16, alias: &str, tools: bool) -> Result<Score> {
     // the first answer also warms the engine up
     server::chat(port, &body(alias, "Say hello.", 8), 300)?;
     let (mut tokens, mut seconds, mut ram_left_mib) = (0.0, 0.0, u64::MAX);
@@ -107,7 +108,8 @@ fn score(port: u16, alias: &str) -> Result<Score> {
     if tokens < 1.0 {
         bail!("the model said nothing");
     }
-    Ok(Score { tps: tokens / seconds, uses_tools: crate::tune::uses_a_tool(port, alias), ram_left_mib })
+    let uses_tools = tools && crate::tune::uses_a_tool(port, alias);
+    Ok(Score { tps: tokens / seconds, uses_tools, ram_left_mib })
 }
 
 impl Launch<'_> {
@@ -130,10 +132,14 @@ impl Launch<'_> {
             Err(why) => return self.llama_because(&format!("FLYX could not be downloaded ({why:#})")),
         };
         let counts = |race: &&Race| race.counts(&self.m, &engine.tag, &self.llama.1.tag);
+        if choice == Choice::Flyx && for_llama {
+            self.note("Arguments and settings for llama.cpp do not count with FLYX.");
+        }
         match self.m.race.as_ref().filter(counts).map(|race| race.winner) {
-            _ if choice == Choice::Flyx => self.flyx_or_llama(&name, &engine),
-            Some(Kind::Flyx) => self.flyx_or_llama(&name, &engine),
-            Some(Kind::Llama) => self.llama(),
+            winner if choice == Choice::Flyx || winner == Some(Kind::Flyx) => {
+                self.or_llama(&engine, self.flyx(&name, &engine))
+            }
+            Some(_) => self.llama(),
             None => self.compare(&name, &engine),
         }
     }
@@ -159,12 +165,13 @@ impl Launch<'_> {
         Ok(Started { about_engine: Some(format!("{why}, so it runs on llama.cpp.")), ..self.llama()? })
     }
 
-    fn flyx_or_llama(&self, name: &str, engine: &EngineEntry) -> Result<Started> {
-        match self.flyx(name, engine) {
+    /// Starts llama.cpp when FLYX did not, and remembers that.
+    fn or_llama(&self, engine: &EngineEntry, flyx: Result<Started>) -> Result<Started> {
+        match flyx {
             Err(why) if !self.cancel.is_cancelled() => {
-                let why = format!("{why:#}");
-                self.keep(&self.lost(engine, format!("FLYX did not start: {}", first_line(&why))))?;
-                self.llama_because(&format!("FLYX did not start ({})", first_line(&why)))
+                let why = in_short(&why);
+                self.keep(&self.lost(engine, format!("FLYX did not start: {why}")))?;
+                self.llama_because(&format!("FLYX did not start ({why})"))
             }
             other => other,
         }
@@ -194,11 +201,15 @@ impl Launch<'_> {
         Ok(())
     }
 
-    fn timed(&self, at: usize, start: impl FnOnce() -> Result<Started>) -> Result<(Started, Score)> {
+    /// `tools`: also find out whether it can use one.
+    fn timed(&self, at: usize, tools: bool, start: impl FnOnce() -> Result<Started>) -> Result<(Started, Score)> {
         (self.on)(Event::Step(Step::ComparingEngines { at, of: 2 }));
-        let started = start()?;
+        self.comparing.set(true);
+        let started = start();
+        self.comparing.set(false);
+        let started = started?;
         let (port, alias) = (self.port, self.alias.as_str());
-        let score = unless_cancelled(self.cancel, move || score(port, alias))?;
+        let score = unless_cancelled(self.cancel, move || score(port, alias, tools))?;
         self.note(&format!("{}: {:.0} tok/s", started.state.engine, score.tps));
         Ok((started, score))
     }
@@ -206,16 +217,16 @@ impl Launch<'_> {
     /// Both answer the same questions, one after the other. The model is left running on the winner.
     fn compare(&self, name: &str, engine: &EngineEntry) -> Result<Started> {
         self.note("Comparing the two engines with this model. This is done once.");
-        self.comparing.set(true);
-        let flyx = self.timed(1, || self.flyx(name, engine));
-        let flyx = match flyx {
-            Ok((_, score)) => score,
-            Err(why) => return self.without_flyx(name, engine, &why),
+        let (settings, flyx) = match self.timed(1, true, || self.flyx(name, engine)) {
+            Ok((started, score)) => (started.settings, score),
+            Err(_) if self.cancel.is_cancelled() => return self.skipped(name, engine),
+            Err(why) => return self.refused(engine, &why),
         };
         run::stop()?;
-        let llama = self.timed(2, || self.llama());
+        // that llama.cpp can use tools only matters when FLYX cannot
+        let llama = self.timed(2, !flyx.uses_tools, || self.llama());
         if self.cancel.is_cancelled() {
-            return self.without_flyx(name, engine, &anyhow!("cancelled"));
+            return self.skipped(name, engine);
         }
         let llama_score = llama.as_ref().ok().map(|(_, score)| score);
         let (winner, why) = decide(&flyx, llama_score);
@@ -227,44 +238,45 @@ impl Launch<'_> {
             ..self.lost(engine, String::new())
         };
         self.keep(&race)?;
-        self.comparing.set(false);
         // pressed as the last answer came: there is nothing left to skip
         self.cancel.take_skip();
         let started = if let (Kind::Llama, Ok((started, _))) = (winner, llama) {
             started
         } else {
             run::stop()?;
-            self.flyx_or_llama(name, engine)?
+            // the way it was found to start
+            self.or_llama(engine, self.load_flyx(name, engine, &settings))?
         };
         let about_engine = started.about_engine.clone().or_else(|| Some(format!("Fastest here: {}.", result(&race))));
         Ok(Started { about_engine, ..started })
     }
 
-    /// FLYX refused the model, or the comparison was skipped.
-    fn without_flyx(&self, name: &str, engine: &EngineEntry, why: &anyhow::Error) -> Result<Started> {
-        self.comparing.set(false);
-        let cancelled = self.cancel.is_cancelled();
+    fn refused(&self, engine: &EngineEntry, why: &anyhow::Error) -> Result<Started> {
+        run::stop()?;
+        self.keep(&self.lost(engine, format!("FLYX cannot run this model: {}", in_short(why))))?;
+        self.llama()
+    }
+
+    /// The comparison was cancelled, alone or with the whole start.
+    fn skipped(&self, name: &str, engine: &EngineEntry) -> Result<Started> {
         if self.gave_up() {
             bail!("starting was cancelled");
         }
         run::stop()?;
-        let lost = |why: String| self.lost(engine, why);
-        if !cancelled {
-            self.keep(&lost(format!("FLYX cannot run this model: {}", first_line(&format!("{why:#}")))))?;
-            return self.llama();
-        }
+        let now = self.lost(engine, "the comparison was skipped".into());
         // it may have won with the versions before these, which is a better guess than none
-        if let Some(race) = self.m.race.clone().filter(|race| race.winner == Kind::Flyx) {
-            self.keep(&Race { flyx: engine.tag.clone(), llama: self.llama.1.tag.clone(), ..race })?;
-            return self.flyx_or_llama(name, engine);
+        if let Some(Race { winner: Kind::Flyx, flyx_tps, llama_tps, why, .. }) = self.m.race.clone() {
+            self.keep(&Race { winner: Kind::Flyx, flyx_tps, llama_tps, why, ..now })?;
+            return self.or_llama(engine, self.flyx(name, engine));
         }
-        self.keep(&lost("the comparison was skipped".into()))?;
+        self.keep(&now)?;
         self.llama()
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().trim_end_matches('.').to_string()
+/// An error as part of a sentence.
+fn in_short(why: &anyhow::Error) -> String {
+    first_line(&format!("{why:#}")).trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]

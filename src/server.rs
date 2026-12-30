@@ -61,7 +61,9 @@ impl Settings {
             Spec::DraftCpu => " +draft(cpu)",
             Spec::BuiltIn => " +built-in draft",
         };
-        format!("ctx {} kv {}{spec}", self.ctx, self.kv)
+        // FLYX chooses that by itself
+        let kv = if self.kv == "auto" { String::new() } else { format!(" kv {}", self.kv) };
+        format!("ctx {}{kv}{spec}", self.ctx)
     }
 }
 
@@ -379,14 +381,13 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
 /// answer in 2 s or says something else.
 pub fn now(engine: &State) -> (Option<Live>, Option<f64>) {
     match engine.kind {
-        Kind::Llama => (slots(engine.port).as_ref().and_then(parse_slots), last_speed(&engine.log)),
+        Kind::Llama => {
+            (crate::http::local_json(engine.port, "/slots").as_ref().and_then(parse_slots), last_speed(&engine.log))
+        }
         Kind::Flyx => {
             flyx::status(engine.port).map_or((None, None), |page| (flyx::live(&page), flyx::last_speed(&page)))
         }
     }
-}
-fn slots(port: u16) -> Option<Value> {
-    crate::http::local_agent(2).get(&format!("http://127.0.0.1:{port}/slots")).call().ok()?.body_mut().read_json().ok()
 }
 /// Turns successive `Live` samples into tokens per second.
 #[derive(Default)]

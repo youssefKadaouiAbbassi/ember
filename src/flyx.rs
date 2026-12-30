@@ -47,10 +47,9 @@ fn env() -> Vec<(&'static str, OsString)> {
         .collect()
 }
 
-/// What its status page says. None when it does not answer in 2 s.
+/// What its status page says.
 pub fn status(port: u16) -> Option<Value> {
-    let url = format!("http://127.0.0.1:{port}/v1/telemetry");
-    crate::http::local_agent(2).get(&url).call().ok()?.body_mut().read_json().ok()
+    crate::http::local_json(port, "/v1/telemetry")
 }
 
 fn number(v: &Value) -> u32 {
@@ -98,12 +97,11 @@ impl Launch<'_> {
         let asked = self.req.ctx.or(self.m.ctx_within(self.meta.ctx_train()));
         let train = self.meta.ctx_train().and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
         let most = if self.fit == Some(hf::Fit::Shared) { SHARED_CTX } else { AUTO_CTX_MAX };
-        let drafts = self.m.drafter == Some(true) && !self.req.without_draft;
-        let own = if drafts && self.meta.has_drafter() { Spec::BuiltIn } else { Spec::None };
+        let own = if self.built_in_drafter() { Spec::BuiltIn } else { Spec::None };
         let mut settings = Settings {
             ctx: asked.unwrap_or(most.min(train)),
             kv: "auto".into(),
-            spec: if drafts && self.m.draft.is_some() { Spec::Draft } else { own },
+            spec: if self.drafts() && self.m.draft.is_some() { Spec::Draft } else { own },
             vision: self.req.vision.unwrap_or(crate::run::default_vision(&self.m)),
         };
         loop {
@@ -123,7 +121,7 @@ impl Launch<'_> {
         }
     }
 
-    fn load_flyx(&self, name: &str, engine: &EngineEntry, settings: &Settings) -> Result<Started> {
+    pub fn load_flyx(&self, name: &str, engine: &EngineEntry, settings: &Settings) -> Result<Started> {
         let ram = gpu::free_ram_mib();
         let margin = hf::Room::margin_on(self.room.as_ref(), &self.cfg);
         let args = build_args(&self.m, settings, self.port, &self.alias, margin);

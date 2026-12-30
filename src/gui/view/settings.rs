@@ -2,7 +2,7 @@
 
 use super::group::{button, contexts, engines, figures, heading, panel, quiet, rows, segments, setting};
 use super::{update_button, update_engine_button};
-use crate::gui::state::{AppState, Update, engine_words, gb};
+use crate::gui::state::{AppState, Update, engine_version, gb};
 use crate::paths::{Defaults, Kind};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Slider, Switch};
@@ -150,8 +150,7 @@ fn engine(s: &AppState, kind: Kind, k: &Kit) -> El {
         |newer| update_engine_button(&format!("Update to {}", newer.tag), kind),
         move |s: &mut AppState| s.press_look_for_engine(kind),
     );
-    let words = engine_words(name);
-    let version = words.trim_start_matches(kind.name()).trim();
+    let version = engine_version(kind, name);
     let key = format!("update-engine:{}", kind.program());
     setting(kind.name(), Some(&known(version, &engine.update)), control.build(k).key(key), k)
 }

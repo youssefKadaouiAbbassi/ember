@@ -32,7 +32,7 @@ impl Os {
 
 impl Kind {
     /// What people call it.
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Kind::Llama => "llama.cpp",
             Kind::Flyx => "FLYX",

@@ -347,6 +347,16 @@ impl<'a> Launch<'a> {
         settle(state, settings, measured, self.gpu.as_ref(), self.cfg.gpu_index, &self.m.path, seconds)
     }
 
+    /// The drafter is wanted.
+    pub fn drafts(&self) -> bool {
+        self.m.drafter == Some(true) && !self.req.without_draft
+    }
+
+    /// The model brings its own drafter, and that is wanted.
+    pub fn built_in_drafter(&self) -> bool {
+        self.drafts() && self.meta.has_drafter()
+    }
+
     /// Starts the model with llama.cpp, with as much on the card as fits.
     pub fn llama(&self) -> Result<Started> {
         let Launch { req, cfg, m, meta, room, .. } = self;
@@ -380,7 +390,7 @@ impl<'a> Launch<'a> {
         let chosen = req.ctx.or(m.ctx).is_some();
         let mut attempt = Attempt {
             drafter: settings.spec == Spec::Draft && req.spec.is_none(),
-            built_in: meta.has_drafter() && m.drafter == Some(true) && !req.without_draft,
+            built_in: self.built_in_drafter(),
             ..Attempt::first(settings.ctx, tuned.is_none() && !chosen, keep)
         }
         .sharing(Experts::pick(&caps, meta, hf::in_memory(&m.path), room.as_ref()), meta);

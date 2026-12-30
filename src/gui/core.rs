@@ -174,7 +174,17 @@ fn file_name(path: &Path) -> String {
 fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
     let (found_images, found_drafter) = models::companions(own);
     let model = &models::with_companions(cfg, own, (found_images.clone(), found_drafter.clone()));
-    let measured = tune::TuneFile::load(model);
+    let engine = model.engine.unwrap_or_default();
+    // Auto goes to llama.cpp when there are arguments for it
+    let race = if model.extra_args.is_empty() {
+        model.race.as_ref().filter(|race| counts(cfg, model, race)).map(|r| (r.winner, race::result(r)))
+    } else {
+        Some((Kind::Llama, format!("{}, because it has arguments of its own", Kind::Llama.name())))
+    };
+    let on_flyx = engine == Choice::Flyx
+        || engine == Choice::Auto && race.as_ref().is_some_and(|(winner, _)| *winner == Kind::Flyx);
+    // measured with llama.cpp
+    let measured = tune::TuneFile::load(model).filter(|_| !on_flyx);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
     let meta = gguf::read(&model.path).ok();
     let max_ctx = meta.as_ref().and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
@@ -186,8 +196,8 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
             drafter: own.drafter.is_some(),
             engine: own.engine.is_some(),
         },
-        engine: model.engine.unwrap_or_default(),
-        race: model.race.as_ref().filter(|race| counts(cfg, model, race)).map(|r| (r.winner, race::result(r))),
+        engine,
+        race,
         auto_ctx: best.map(|r| r.settings.ctx),
         max_ctx,
         name: model.name.clone(),
@@ -198,10 +208,7 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
-        built_in_drafter: meta
-            .as_ref()
-            .is_some_and(gguf::Meta::has_drafter)
-            .then(|| model.drafter.unwrap_or(cfg.defaults.drafter)),
+        built_in_drafter: meta.as_ref().is_some_and(gguf::Meta::has_drafter).then(|| model.drafter == Some(true)),
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
         experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
@@ -396,5 +403,19 @@ impl Core for RealCore {
 
     fn update(&self, to: &Release, on: &dyn Fn(Event)) -> Result<()> {
         update::apply(to, &Cancel::default(), on)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_with_arguments_of_its_own_is_said_to_stay_on_llama_cpp() {
+        let mut model = ModelEntry { name: "m".into(), path: "/nowhere/m.gguf".into(), ..Default::default() };
+        let auto = |model: &ModelEntry| info(&Config::default(), model).race;
+        assert_eq!(auto(&model), None, "to be compared");
+        model.extra_args = vec!["--threads".into(), "8".into()];
+        assert_eq!(auto(&model).map(|(winner, _)| winner), Some(Kind::Llama));
     }
 }

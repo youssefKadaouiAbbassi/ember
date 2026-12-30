@@ -136,7 +136,7 @@ pub struct Race {
 impl Race {
     /// Whether it still counts for `model` as it is started now, with these versions.
     pub fn counts(&self, model: &ModelEntry, flyx: &str, llama: &str) -> bool {
-        // a model that FLYX refused is refused again, whatever llama.cpp does meanwhile
+        // what FLYX refused it refuses again, and what was skipped stays skipped, whatever llama.cpp does meanwhile
         let same_llama = self.llama == llama || self.flyx_tps.is_none();
         let same = (&self.draft, Some(self.drafts), self.ctx) == (&model.draft, model.drafter, model.ctx);
         same && self.flyx == flyx && same_llama

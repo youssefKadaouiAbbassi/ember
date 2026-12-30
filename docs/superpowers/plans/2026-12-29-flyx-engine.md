@@ -24,7 +24,7 @@ and on 2026-12-29 the choice "Add FLYX beside llama.cpp". Waiting for the owner'
 7. **Fall back**: when FLYX does not start, ember starts llama.cpp, says so in one line, and does not try that version again.
 8. **opencode** keeps the same address, name, logo and asking agent; tool calls and images are tried through both engines.
 9. **Command line**: `ember start --engine`, `ember engine list/install` and `ember status` know both.
-10. Tests, README, manual, HANDOFF, release notes; clean-up pass, /simplify, end check, release as alpha.16.
+10. Tests, README, manual, HANDOFF, release notes; clean-up pass, /simplify, end check, release as alpha.18.
 
 ## Assumed
 - NVIDIA only; Mac, AMD and Intel stay on llama.cpp and see nothing new.
@@ -43,3 +43,9 @@ drafter, memory, config and state files, opencode link. Command line, README, ma
 ## Open points (my pick is taken unless told otherwise)
 - Race at the first Start, or only when "Compare engines" is pressed? Pick: at the first Start.
 - Release before Muse works on FLYX? Pick: yes, it helps Qwen4 now.
+
+## Added on 2026-12-30, same version
+- The engine is chosen per model, with a default for all models in Settings, and FLYX has its own update row and button.
+- The page for adding a model links to leaderboards. Normal: "HF Local LLM Leaderboard" and "LocalAI Moa". Uncensored: "UGI
+  Leaderboard" and Hugging Face's trending "heretic". Hugging Face links are filtered by the PC's graphics card; the others where the
+  site has a filter (LocalAI Moa by memory). The owner chose all four and the filter.

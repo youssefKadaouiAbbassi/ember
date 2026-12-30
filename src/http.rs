@@ -31,6 +31,11 @@ pub fn local_agent(secs: u64) -> ureq::Agent {
     builder().timeout_global(Some(Duration::from_secs(secs))).proxy(None).build().into()
 }
 
+/// What the engine on this computer says at `path`. None when it does not answer in 2 s.
+pub fn local_json(port: u16, path: &str) -> Option<Value> {
+    local_agent(2).get(&format!("http://127.0.0.1:{port}{path}")).call().ok()?.body_mut().read_json().ok()
+}
+
 /// For large downloads: no overall limit, only a limit on waiting for the response to start.
 fn download_agent() -> ureq::Agent {
     builder().timeout_recv_response(Some(Duration::from_secs(60))).build().into()
@@ -95,6 +100,10 @@ pub fn first_bytes(url: &str, count: u64, bearer: Option<&str>) -> Result<Vec<u8
     let mut bytes = Vec::new();
     resp.into_body().into_reader().take(count).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+pub fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_string()
 }
 
 /// MiB as GB with one decimal, the way GPU memory is shown.

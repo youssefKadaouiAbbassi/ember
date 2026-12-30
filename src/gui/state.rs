@@ -6,6 +6,7 @@ use crate::engine::Newer;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Room, Version};
+use crate::http::first_line;
 pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
 use crate::paths::{Choice, Kind, State};
@@ -471,16 +472,17 @@ fn percent_of(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0)
 }
 
-/// `b13805-cuda13.5` or `flyx-0.4.3` for a person.
-pub fn engine_words(name: &str) -> String {
-    match name.strip_prefix("flyx-") {
-        Some(version) => format!("FLYX {version}"),
-        None => format!("llama.cpp {}", name.split('-').next().unwrap_or(name)),
+/// The version in an engine's name: `b13805` of `b13805-cuda13.5`, `0.4.3` of `flyx-0.4.3`.
+pub fn engine_version(kind: Kind, name: &str) -> &str {
+    match kind {
+        Kind::Llama => name.split('-').next().unwrap_or(name),
+        Kind::Flyx => name.strip_prefix("flyx-").unwrap_or(name),
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().to_string()
+/// The engine and its version, for a person.
+pub fn engine_words((kind, name): (Kind, &str)) -> String {
+    format!("{} {}", kind.name(), engine_version(kind, name))
 }
 
 impl AppState {
@@ -614,9 +616,9 @@ impl AppState {
     }
 
     /// The engine that runs, or that the shown model would run on as far as that is known.
-    pub fn shown_engine(&self) -> Option<&str> {
+    pub fn shown_engine(&self) -> Option<(Kind, &str)> {
         if let Run::Running { state, .. } = &self.run {
-            return Some(&state.engine);
+            return Some((state.kind, &state.engine));
         }
         let on_flyx = self.has_flyx()
             && self.picked().is_some_and(|m| match m.engine {
@@ -624,7 +626,8 @@ impl AppState {
                 Choice::Llama => false,
                 Choice::Auto => m.race.as_ref().is_some_and(|(winner, _)| *winner == Kind::Flyx),
             });
-        self.flyx.name.as_deref().filter(|_| on_flyx).or(self.llama.name.as_deref())
+        let known = |kind| self.engine(kind).name.as_deref().map(|name| (kind, name));
+        known(Kind::Flyx).filter(|_| on_flyx).or_else(|| known(Kind::Llama))
     }
 
     /// The setup closes ember, so nothing may be under way that this would cut off. A running
@@ -1570,9 +1573,9 @@ impl AppState {
         }
         self.notice = Some(match done {
             Ok(name) if matches!(self.run, Run::Running { .. }) => {
-                format!("Updated to {}. It counts from the next start.", engine_words(&name))
+                format!("Updated to {}. It counts from the next start.", engine_words((kind, &name)))
             }
-            Ok(name) => format!("Updated to {}.", engine_words(&name)),
+            Ok(name) => format!("Updated to {}.", engine_words((kind, &name))),
             Err(why) => format!("{} could not be updated: {}", kind.name(), first_line(&why)),
         });
     }

@@ -2447,11 +2447,11 @@ mod second_engine {
         let (mut s, _, _) = app();
         s.gpu = Some(with_driver("591.44"));
         s.flyx.name = Some("flyx-0.4.3".into());
-        assert_eq!(s.shown_engine(), Some("b13681"));
+        assert_eq!(s.shown_engine(), Some((Kind::Llama, "b13681")));
         s.models[0].race = Some((Kind::Flyx, String::new()));
-        assert_eq!(s.shown_engine(), Some("flyx-0.4.3"));
+        assert_eq!(s.shown_engine(), Some((Kind::Flyx, "flyx-0.4.3")));
         s.models[0].engine = Choice::Llama;
-        assert_eq!(s.shown_engine(), Some("b13681"));
+        assert_eq!(s.shown_engine(), Some((Kind::Llama, "b13681")));
     }
 }
 
