@@ -97,7 +97,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
             snapshot();
         }
         Job::List { repo } => {
-            if core.fetch_engine_to_see_gpu() {
+            if core.fetch_engine_to_see_gpu(&paced(|event| send(Msg::FetchingFirst(event)))) {
                 snapshot();
             }
             let found = core.versions(&repo).map_err(|e| format!("{e:#}"));

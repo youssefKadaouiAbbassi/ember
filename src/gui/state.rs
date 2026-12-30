@@ -165,9 +165,22 @@ pub struct Taken {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Listing {
     Empty,
-    Loading { repo: String, file: Option<String> },
+    /// `engine` is how far the engine is, in percent, when it had to be fetched first.
+    Loading {
+        repo: String,
+        file: Option<String>,
+        engine: Option<u64>,
+    },
     Ready(Offer),
     Failed(String),
+}
+
+impl Listing {
+    fn progress(&mut self, event: &Event) {
+        if let (Listing::Loading { engine, .. }, Event::Progress { done, total }) = (self, event) {
+            *engine = Some(percent_of(*done, *total)).filter(|percent| *percent < 100);
+        }
+    }
 }
 
 /// The versions of one model, and what is chosen among them.
@@ -344,6 +357,8 @@ pub enum Msg {
     StopFailed(String),
     Log(String),
     Added(Result<String, String>),
+    /// The engine that a list of versions waits for: only it can tell what the card is.
+    FetchingFirst(Event),
     Listed {
         repo: String,
         found: Result<Vec<Version>, String>,
@@ -890,6 +905,7 @@ impl AppState {
             }
             Msg::Added(Err(text)) | Msg::Failed(text) => self.notice = Some(text),
             Msg::Listed { repo, found } => self.listed(&repo, found),
+            Msg::FetchingFirst(event) => self.listing.progress(&event),
             Msg::Transfer(Event::Progress { done, .. }) => {
                 if let Some(transfer) = &mut self.transfer {
                     transfer.progress(done, now);
@@ -1049,7 +1065,7 @@ impl AppState {
         self.copied = false;
         match hf::parse_link(&self.link.text) {
             Ok(link) => {
-                self.listing = Listing::Loading { repo: link.repo.clone(), file: link.file };
+                self.listing = Listing::Loading { repo: link.repo.clone(), file: link.file, engine: None };
                 self.send(Job::List { repo: link.repo });
             }
             Err(why) => self.listing = Listing::Failed(why),
@@ -1063,7 +1079,7 @@ impl AppState {
             self.known.push((repo.to_string(), versions.clone()));
         }
         // an answer about a model that is no longer the one asked for
-        let Listing::Loading { repo: asked, file } = &self.listing else { return };
+        let Listing::Loading { repo: asked, file, .. } = &self.listing else { return };
         if asked != repo {
             return;
         }

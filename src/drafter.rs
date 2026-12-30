@@ -7,7 +7,7 @@ use crate::models::{self, Kind};
 use crate::paths::{Config, ModelEntry};
 use crate::server::{self, Experts, Settings, Spec, Vision};
 use crate::tune::{NEAR, RunResult, Runner};
-use crate::{engine, gguf, gpu, http, run};
+use crate::{download, engine, gguf, gpu, http, run};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
@@ -81,17 +81,14 @@ fn made_for(bases: &[String], names: &[String]) -> Option<bool> {
 /// The drafters worth trying: those made for this model, from the most downloaded repositories.
 fn look(model: &ModelEntry, meta: &gguf::Meta, cancel: &Cancel) -> Result<Vec<Candidate>> {
     let names = names(model, meta);
+    if cancel.is_cancelled() {
+        bail!("the search was cancelled");
+    }
+    let queries: Vec<String> = names.iter().flat_map(|name| WORDS.map(|word| format!("{name} {word}"))).collect();
     let mut repos: Vec<hf::Found> = Vec::new();
-    for name in &names {
-        for word in WORDS {
-            if cancel.is_cancelled() {
-                bail!("the search was cancelled");
-            }
-            for found in hf::of_architecture(&format!("{name} {word}"), &ARCHITECTURES)? {
-                if !repos.iter().any(|r| r.repo == found.repo) {
-                    repos.push(found);
-                }
-            }
+    for found in http::at_once(&queries, |query| hf::of_architecture(query, &ARCHITECTURES))?.into_iter().flatten() {
+        if !repos.iter().any(|r| r.repo == found.repo) {
+            repos.push(found);
         }
     }
     repos.retain(|r| made_for(&r.bases, &names) != Some(false));
@@ -99,18 +96,25 @@ fn look(model: &ModelEntry, meta: &gguf::Meta, cancel: &Cancel) -> Result<Vec<Ca
     let size = hf::size_of(&model.path);
     let in_use = model.draft.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len());
     let mut out: Vec<Candidate> = Vec::new();
-    for hf::Found { repo, .. } in repos {
-        if out.len() == TRIED || cancel.is_cancelled() {
+    // a repository that cannot be read is one drafter less, not the end of the search
+    let open = |found: &hf::Found| -> Result<Option<Candidate>> {
+        let Ok(files) = hf::files(&found.repo) else { return Ok(None) };
+        let file = choose_file(&files, size).filter(|file| in_use != Some(file.size)).filter(|file| {
+            hf::header(&found.repo, file).is_ok_and(|h| h.width().is_some() && h.width() == meta.width())
+        });
+        Ok(file.map(|file| Candidate { repo: found.repo.clone(), file: file.clone() }))
+    };
+    for some in repos.chunks(TRIED) {
+        if out.len() >= TRIED || cancel.is_cancelled() {
             break;
         }
-        // a repository that cannot be read is one drafter less, not the end of the search
-        let Ok(files) = hf::files(&repo) else { continue };
-        let Some(file) = choose_file(&files, size) else { continue };
-        let known = in_use == Some(file.size) || out.iter().any(|c| c.file.size == file.size);
-        if !known && hf::header(&repo, file).is_ok_and(|h| h.width().is_some() && h.width() == meta.width()) {
-            out.push(Candidate { repo, file: file.clone() });
+        for candidate in http::at_once(some, open)?.into_iter().flatten() {
+            if !out.iter().any(|c| c.file.size == candidate.file.size) {
+                out.push(candidate);
+            }
         }
     }
+    out.truncate(TRIED);
     Ok(out)
 }
 
@@ -167,7 +171,7 @@ pub fn find(model: Option<&str>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     if found.is_empty() {
         return Ok("Hugging Face has no other drafter that fits this model.".into());
     }
-    let downloads: Vec<PathBuf> = found.iter().flat_map(|c| [hf::part_of(&c.path()), c.path()]).collect();
+    let downloads: Vec<PathBuf> = found.iter().flat_map(|c| [download::part_of(&c.path()), c.path()]).collect();
     let done = measure(&mut cfg, &model, &meta, found, cancel, on);
     // the one that was kept is in use now, so it stays
     models::delete_unused(downloads.iter().chain(&model.draft), &Config::load()?.models)?;

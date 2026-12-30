@@ -1,9 +1,12 @@
 //! Reads the header of a GGUF file (not the tensors themselves), enough to know what a file is.
 
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -216,9 +219,21 @@ fn parse_into<R: Read + Seek>(r: R, meta: &mut Meta) -> Result<()> {
     Ok(())
 }
 
-pub fn read(path: &Path) -> Result<Meta> {
-    let f = std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    parse(BufReader::with_capacity(1 << 16, f)).with_context(|| format!("cannot read {}", path.display()))
+/// What a file is. It has to be read past every word the model knows, so the answer is kept until the file
+/// changes.
+pub fn read(path: &Path) -> Result<Arc<Meta>> {
+    type Known = HashMap<PathBuf, ((u64, Option<SystemTime>), Arc<Meta>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let is = file.metadata().map(|m| (m.len(), m.modified().ok()))?;
+    if let Some((_, meta)) = known().get(path).filter(|(was, _)| *was == is) {
+        return Ok(meta.clone());
+    }
+    let meta = parse(BufReader::with_capacity(1 << 16, file));
+    let meta = Arc::new(meta.with_context(|| format!("cannot read {}", path.display()))?);
+    known().insert(path.into(), (is, meta.clone()));
+    Ok(meta)
 }
 
 #[cfg(test)]
@@ -266,6 +281,18 @@ pub mod tests {
         b.extend(10u32.to_le_bytes());
         b.extend(32u64.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn a_file_is_read_again_only_when_it_changed() {
+        let path = std::env::temp_dir().join(format!("ember-gguf-known-{}.gguf", std::process::id()));
+        std::fs::write(&path, sample("qwen4", 4096)).unwrap();
+        let first = read(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &read(&path).unwrap()));
+        std::fs::write(&path, sample("muse-glimmer", 8192)).unwrap();
+        assert_eq!(read(&path).unwrap().ctx_train(), Some(8192));
+        std::fs::remove_file(&path).unwrap();
+        assert!(read(&path).is_err());
     }
 
     #[test]

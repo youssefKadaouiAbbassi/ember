@@ -4,7 +4,7 @@
 use crate::events::{Cancel, Event, Step};
 use crate::paths::{self, Config, EngineEntry, Kind};
 use crate::run::now_unix;
-use crate::{gpu, http};
+use crate::{download, gpu, http};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
@@ -412,11 +412,11 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
             on(Event::File(file.to_string()));
             let asset = assets.iter().find(|a| a.name == file).context("the release lost a file")?;
             // left by a try that ended later on
-            if asset.sha256.as_deref().is_some_and(|sha256| http::has_sha256(to, sha256)) {
+            if asset.sha256.as_deref().is_some_and(|sha256| download::has_sha256(to, sha256)) {
                 return Ok(());
             }
             let progress = |done, total| on(Event::Progress { done, total });
-            http::download(&asset.url, to, None, asset.sha256.as_deref(), cancel, &progress)
+            download::fetch(&asset.url, to, None, asset.sha256.as_deref(), cancel, &progress)
         };
         // unpacked beside its place and moved there when complete: a start that was cancelled
         // halfway must not leave something that looks like an engine

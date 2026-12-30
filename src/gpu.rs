@@ -5,8 +5,9 @@
 use crate::paths::Config;
 use nvml_wrapper::{Nvml, error::NvmlError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,13 +253,12 @@ fn adapters_used_mib() -> Option<u64> {
 
 /// Watches GPU memory in the background while a model loads and runs, keeping the peaks.
 pub struct Sampler {
-    stop: Arc<AtomicBool>,
-    peak_used: Arc<AtomicU64>,
-    peak_shared: Arc<AtomicU64>,
-    saw_shared: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Dropped to say that it is over.
+    stop: Sender<()>,
+    thread: JoinHandle<Peaks>,
 }
 
+#[derive(Default)]
 pub struct Peaks {
     pub used_mib: Option<u64>,
     pub shared_mib: Option<u64>,
@@ -266,36 +266,27 @@ pub struct Peaks {
 
 impl Sampler {
     pub fn start(gpu_index: u32, pid: u32) -> Sampler {
-        let stop = Arc::new(AtomicBool::new(false));
-        let peak_used = Arc::new(AtomicU64::new(0));
-        let peak_shared = Arc::new(AtomicU64::new(0));
-        let saw_shared = Arc::new(AtomicBool::new(false));
-        let (s, u, sh, saw) = (stop.clone(), peak_used.clone(), peak_shared.clone(), saw_shared.clone());
+        let (stop, stopped) = channel::<()>();
         let thread = std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                if let Some(g) = query(gpu_index) {
-                    u.fetch_max(g.used_mib, Ordering::Relaxed);
+            let mut peaks = Peaks::default();
+            loop {
+                let last = !matches!(stopped.recv_timeout(Duration::from_millis(400)), Err(RecvTimeoutError::Timeout));
+                // where the engine has to be asked, it would take speed from the one that is measured
+                let age = if last { Duration::ZERO } else { Duration::from_secs(5) };
+                peaks.used_mib = peaks.used_mib.max(query_since(gpu_index, age).map(|gpu| gpu.used_mib));
+                peaks.shared_mib = peaks.shared_mib.max(shared_mib(pid));
+                if last {
+                    return peaks;
                 }
-                if let Some(v) = shared_mib(pid) {
-                    saw.store(true, Ordering::Relaxed);
-                    sh.fetch_max(v, Ordering::Relaxed);
-                }
-                std::thread::sleep(Duration::from_millis(400));
             }
         });
-        Sampler { stop, peak_used, peak_shared, saw_shared, thread: Some(thread) }
+        Sampler { stop, thread }
     }
 
-    pub fn finish(mut self) -> Peaks {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let used = self.peak_used.load(Ordering::Relaxed);
-        Peaks {
-            used_mib: (used > 0).then_some(used),
-            shared_mib: self.saw_shared.load(Ordering::Relaxed).then(|| self.peak_shared.load(Ordering::Relaxed)),
-        }
+    /// Reads a last time, so the engine must still be there.
+    pub fn finish(self) -> Peaks {
+        drop(self.stop);
+        self.thread.join().unwrap_or_default()
     }
 }
 

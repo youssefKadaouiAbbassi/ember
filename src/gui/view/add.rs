@@ -56,8 +56,12 @@ pub fn page(s: &AppState, k: &Kit) -> El {
     let content = match &s.listing {
         Listing::Ready(offer) => versions(s, offer, k),
         Listing::Empty => find(s, None, k),
-        Listing::Loading { repo, .. } => {
-            let words = muted(format!("Reading the versions of {repo}"), k).truncate().shrink();
+        Listing::Loading { repo, engine, .. } => {
+            let words = match engine {
+                Some(percent) => format!("Fetching the engine first, to see what fits your card: {percent}%"),
+                None => format!("Reading the versions of {repo}"),
+            };
+            let words = muted(words, k).truncate().shrink();
             let line = row().gap(10.0).center_y().child(Spinner::new().color(k.c.icon_muted).build(k)).child(words);
             find(s, Some(line), k)
         }

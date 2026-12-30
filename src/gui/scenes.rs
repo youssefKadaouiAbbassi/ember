@@ -328,7 +328,7 @@ fn find(s: &mut AppState) {
 fn download_loading(s: &mut AppState) {
     find(s);
     s.link = TextEdit::new(format!("https://huggingface.co/{REPO}"));
-    s.listing = Listing::Loading { repo: REPO.into(), file: None };
+    s.listing = Listing::Loading { repo: REPO.into(), file: None, engine: None };
 }
 
 /// The versions the design page shows.

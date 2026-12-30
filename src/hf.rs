@@ -4,7 +4,7 @@ use crate::events::{Cancel, Event};
 use crate::gpu::{self, Gpu};
 use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
-use crate::{gguf, http};
+use crate::{download, gguf, http};
 use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -70,8 +70,7 @@ pub fn search(query: &str, uncensored: bool, sort: Sort, limit: usize) -> Result
     } else {
         vec![query.to_string()]
     };
-    let mut pages = Vec::new();
-    for q in &queries {
+    let pages = http::at_once(&queries, |q| {
         let limit_s = limit.to_string();
         let params = [
             ("search", q.as_str()),
@@ -81,7 +80,7 @@ pub fn search(query: &str, uncensored: bool, sort: Sort, limit: usize) -> Result
             ("limit", &limit_s),
         ];
         let page = http::get_json_query(&format!("{HUB}/api/models"), &params, token().as_deref())?;
-        pages.push(page.as_array().map_or_default(|a| {
+        Ok(page.as_array().map_or_default(|a| {
             a.iter()
                 .filter_map(|m| {
                     Some(Hit {
@@ -100,8 +99,8 @@ pub fn search(query: &str, uncensored: bool, sort: Sort, limit: usize) -> Result
                     })
                 })
                 .collect()
-        }));
-    }
+        }))
+    })?;
     Ok(merge_hits(pages, sort, limit))
 }
 
@@ -341,12 +340,6 @@ pub fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
     dir.join(f.path.rsplit('/').next().unwrap_or(&f.path))
 }
 
-pub fn part_of(dest: &Path) -> PathBuf {
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    PathBuf::from(part)
-}
-
 /// Fetches one file, unless it is already there, and checks it against the repository's checksum.
 pub fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
     let dest = dest_of(f, dir);
@@ -354,13 +347,13 @@ pub fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &d
         progress(f.size, f.size);
         return Ok(dest);
     }
-    http::download(&url_of(repo, f), &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
+    download::fetch(&url_of(repo, f), &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
     Ok(dest)
 }
 
 fn fetch_with_meter(repo: &str, f: &RepoFile, dir: &Path) -> Result<PathBuf> {
     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-    let meter = std::cell::RefCell::new(http::Meter::new(name));
+    let meter = std::cell::RefCell::new(download::Meter::new(name));
     fetch(repo, f, dir, &Cancel::default(), &|done, total| meter.borrow_mut().tick(done, total))
 }
 
@@ -806,7 +799,7 @@ impl Pending {
             .all()
             .map(|f| {
                 let dest = dest_of(f, &dir);
-                len(&dest).filter(|n| *n == f.size).or_else(|| len(&part_of(&dest))).unwrap_or(0).min(f.size)
+                len(&dest).filter(|n| *n == f.size).or_else(|| len(&download::part_of(&dest))).unwrap_or(0).min(f.size)
             })
             .sum()
     }
@@ -815,7 +808,7 @@ impl Pending {
     pub fn discard(&self) -> Result<()> {
         let dir = folder_of(&self.repo);
         for f in self.version.all() {
-            let part = part_of(&dest_of(f, &dir));
+            let part = download::part_of(&dest_of(f, &dir));
             if part.is_file() {
                 std::fs::remove_file(&part).with_context(|| format!("cannot delete {}", part.display()))?;
             }

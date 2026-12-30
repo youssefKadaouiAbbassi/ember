@@ -135,7 +135,7 @@ pub trait Core: Send + Sync {
     fn is_running(&self) -> bool;
     /// A card that only the engine can read tells which versions fit once there is an engine, so it
     /// is fetched before versions are shown. True when it was.
-    fn fetch_engine_to_see_gpu(&self) -> bool;
+    fn fetch_engine_to_see_gpu(&self, on: &dyn Fn(Event)) -> bool;
     /// Registers a model file and returns the model's name.
     fn add(&self, path: &Path) -> Result<String>;
     /// A choice for one model.
@@ -192,7 +192,8 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
     let measured = tune::TuneFile::load(model).filter(|_| !on_flyx);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
     let meta = gguf::read(&model.path).ok();
-    let max_ctx = meta.as_ref().and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
+    let meta = meta.as_deref();
+    let max_ctx = meta.and_then(gguf::Meta::ctx_train).and_then(|n| u32::try_from(n).ok());
     ModelInfo {
         ctx: model.ctx.map(|ctx| ctx.min(max_ctx.unwrap_or(ctx))),
         own: Chosen {
@@ -213,12 +214,12 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
-        built_in_drafter: meta.as_ref().is_some_and(gguf::Meta::has_drafter).then(|| model.drafter == Some(true)),
+        built_in_drafter: meta.is_some_and(gguf::Meta::has_drafter).then(|| model.drafter == Some(true)),
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
         taken_ram_mib: model.last_ram.filter(|(kind, _)| (*kind == Kind::Flyx) == on_flyx).map(|(_, mib)| mib),
-        experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
-        family: opencode::family(&model.name, meta.as_ref().map_or("", |m| m.arch())),
+        experts: meta.is_some_and(gguf::Meta::has_experts),
+        family: opencode::family(&model.name, meta.map_or("", |m| m.arch())),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
         drafter_bytes: found_drafter.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         missing: !model.path.is_file(),
@@ -296,11 +297,11 @@ impl Core for RealCore {
         server::running().is_some()
     }
 
-    fn fetch_engine_to_see_gpu(&self) -> bool {
+    fn fetch_engine_to_see_gpu(&self, on: &dyn Fn(Event)) -> bool {
         let Ok(mut cfg) = Config::load() else { return false };
         cfg.engine.is_none()
             && gpu::query(cfg.gpu_index).is_none()
-            && engine::active(&mut cfg, &Cancel::default(), &|_| {}).is_ok()
+            && engine::active(&mut cfg, &Cancel::default(), on).is_ok()
     }
 
     fn add(&self, path: &Path) -> Result<String> {

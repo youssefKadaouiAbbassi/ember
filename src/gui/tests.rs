@@ -675,7 +675,8 @@ impl Core for FakeCore {
     fn is_running(&self) -> bool {
         self.start.lock().unwrap().is_some()
     }
-    fn fetch_engine_to_see_gpu(&self) -> bool {
+    fn fetch_engine_to_see_gpu(&self, on: &dyn Fn(Event)) -> bool {
+        on(Event::Progress { done: 43, total: 100 });
         false
     }
     fn add(&self, path: &Path) -> Result<String> {
@@ -1692,6 +1693,18 @@ fn a_link_to_one_file_chooses_its_version() {
 }
 
 #[test]
+fn an_engine_that_has_to_come_first_shows_how_far_it_is() {
+    let (mut s, _, now) = app();
+    s.link = rune::TextEdit::new(REPO);
+    s.look_up();
+    s.show_page(Page::Add);
+    let sent = Mutex::new(Vec::new());
+    run_job(&FakeCore::default(), Job::List { repo: REPO.into() }, &|msg| sent.lock().unwrap().push(msg));
+    s.apply(sent.into_inner().unwrap().remove(0), now);
+    assert_shows(&window(s), "Fetching the engine first, to see what fits your card: 43%");
+}
+
+#[test]
 fn an_answer_about_an_earlier_question_is_ignored() {
     let (mut s, _, now) = app();
     s.link = rune::TextEdit::new("owner/second");
@@ -1928,10 +1941,10 @@ fn download_jobs_report_progress_the_result_and_a_fresh_list() {
         "{msgs:?}"
     );
     assert!(
-        matches!(&run(&core, Job::List { repo: REPO.into() })[..], [Msg::Listed { found: Ok(v), .. }] if v.len() == 3)
+        matches!(&run(&core, Job::List { repo: REPO.into() })[..], [Msg::FetchingFirst(_), Msg::Listed { found: Ok(v), .. }] if v.len() == 3)
     );
     assert!(
-        matches!(&run(&core, Job::List { repo: "a/b".into() })[..], [Msg::Listed { found: Err(e), .. }] if e == "a/b does not exist")
+        matches!(&run(&core, Job::List { repo: "a/b".into() })[..], [Msg::FetchingFirst(_), Msg::Listed { found: Err(e), .. }] if e == "a/b does not exist")
     );
     assert!(matches!(run(&core, Job::Discard(what))[..], [Msg::Snapshot(_)]));
 }

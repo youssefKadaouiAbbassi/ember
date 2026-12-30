@@ -3,7 +3,7 @@
 
 use crate::events::{Cancel, Event};
 use crate::paths::{self, Config};
-use crate::{http, install};
+use crate::{download, http, install};
 use anyhow::{Context, Result};
 use semver::Version;
 use serde_json::Value;
@@ -80,7 +80,7 @@ pub fn check() -> Result<Option<Release>> {
 /// this ember has to end right after.
 pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<()> {
     let setup = folder().join(&release.version).join(SETUP);
-    http::download(&release.url, &setup, None, Some(&release.sha256), cancel, &|done, total| {
+    download::fetch(&release.url, &setup, None, Some(&release.sha256), cancel, &|done, total| {
         on(Event::Progress { done, total });
     })?;
     // noted before, because the setup closes this ember: a version whose setup does not work is not

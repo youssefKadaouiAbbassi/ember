@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What to start. Every `None` means "what ember would pick".
@@ -252,7 +253,7 @@ pub struct Launch<'a> {
     /// llama.cpp is always there: what FLYX cannot open runs on it.
     pub llama: (String, EngineEntry),
     pub m: ModelEntry,
-    pub meta: gguf::Meta,
+    pub meta: Arc<gguf::Meta>,
     pub gpu: Option<Gpu>,
     pub room: Option<hf::Room>,
     pub fit: Option<Fit>,

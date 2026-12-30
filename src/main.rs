@@ -21,6 +21,7 @@ macro_rules! note_part {
     }};
 }
 
+mod download;
 mod drafter;
 mod engine;
 mod events;
@@ -298,7 +299,7 @@ fn update_cmd() -> Result<()> {
         out!("ember {} is out: {}/releases", newer.version, env!("CARGO_PKG_REPOSITORY"));
         return Ok(());
     }
-    let meter = RefCell::new(http::Meter::new(format!("ember {}", newer.version)));
+    let meter = RefCell::new(download::Meter::new(format!("ember {}", newer.version)));
     update::apply(&newer, &Cancel::default(), &|event| {
         if let Event::Progress { done, total } = event {
             meter.borrow_mut().tick(done, total);
@@ -394,10 +395,10 @@ const GPU_UNUSED: &str = "the engine did not put the model on the GPU. The usual
      build: update the graphics driver (on NVIDIA, `ember engine install --cuda 12.4` also helps).";
 
 /// Shows what a core operation reports, the way 0.1 printed it.
-fn print_event(meter: &RefCell<Option<http::Meter>>, event: Event) {
+fn print_event(meter: &RefCell<Option<download::Meter>>, event: Event) {
     match event {
         Event::Note(line) => note!("{line}"),
-        Event::File(name) => *meter.borrow_mut() = Some(http::Meter::new(name)),
+        Event::File(name) => *meter.borrow_mut() = Some(download::Meter::new(name)),
         Event::Progress { done, total } => {
             if let Some(m) = meter.borrow_mut().as_mut() {
                 m.tick(done, total);
