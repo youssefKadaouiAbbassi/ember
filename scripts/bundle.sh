@@ -14,18 +14,18 @@ if [[ $target == *windows* && $(uname) == Linux ]]; then cargo=(cargo xwin); fi
 
 rustup target add "$target"
 "${cargo[@]}" build --release --locked --target "$target"
-cargo install --quiet --locked --git https://github.com/anomalyco/rune --rev "$rev" --root target/tools rune-cli
 rm -rf "$out"
-mkdir -p dist "$out"
+mkdir -p dist "$out" target/tools
 bundle() {
+    cargo install --quiet --locked --git https://github.com/anomalyco/rune --rev "$rev" --root target/tools rune-cli
     target/tools/bin/rune bundle --target "$target" --out-dir "$out" --name ember --id dev.ember.app "$@"
 }
 
 case $target in
 *windows*)
-    bundle --format win-setup --bin-path "$built/ember.exe" --publisher CN=ember --icon assets/logo.ico
+    # one program: under the second name it installs a copy of itself (src/install.rs)
     cp "$built/ember.exe" dist/ember.exe
-    cp "$out"/*-setup.exe dist/ember-setup.exe
+    cp "$built/ember.exe" dist/ember-setup.exe
     ;;
 *apple*)
     # "-" signs without a certificate: an Apple chip runs nothing that is not signed at all

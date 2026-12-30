@@ -3,7 +3,9 @@
 //! top when it is uninstalled: the model is stopped, and the user decides about the downloads.
 
 use anyhow::{Context, Result};
+use std::fs::File;
 use std::path::Path;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 #[cfg(not(windows))]
 pub use elsewhere::*;
@@ -11,8 +13,33 @@ pub use elsewhere::*;
 pub use windows::*;
 
 /// What ember writes in its own folder. Model files added from elsewhere are not in it.
-const OWN: [&str; 9] =
-    ["engines", "flyx", "models", "logs", "tune", "update", "config.json", "state.json", "download.json"];
+const OWN: [&str; 13] = [
+    "engines",
+    "flyx",
+    "models",
+    "logs",
+    "tune",
+    "update",
+    "config.json",
+    "state.json",
+    "stopped.json",
+    "download.json",
+    "config.lock",
+    "engines.lock",
+    "start.lock",
+];
+
+/// Puts a program into an archive as `ember.exe`, the way Rune's installer takes it.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Windows has a setup"))]
+fn pack(program: &Path, archive: &Path) -> Result<()> {
+    // it is unpacked again at once
+    let as_it_is = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut zip = ZipWriter::new(File::create(archive)?);
+    zip.start_file("ember.exe", as_it_is)?;
+    std::io::copy(&mut File::open(program)?, &mut zip)?;
+    zip.finish()?.sync_all()?;
+    Ok(())
+}
 
 /// Why the setup failed, out of all it printed: graphics drivers print there too.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Windows has a setup"))]
@@ -184,12 +211,10 @@ mod elsewhere {
 
 #[cfg(windows)]
 mod windows {
-    use super::{delete_downloads, reason};
+    use super::{delete_downloads, pack, reason};
     use crate::{gui, paths, proc, run};
     use anyhow::{Context, Result, anyhow, bail};
-    use rune_update::win_install::{
-        ProductSpec, installed_root, read_overlay_from_path, run_if_asked_with_product, same_path,
-    };
+    use rune_update::win_install::{ProductSpec, installed_root, run_if_asked_with_product, same_path};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -203,9 +228,11 @@ mod windows {
         spec
     }
 
-    /// This exe is `ember-setup.exe`: it carries ember inside it.
+    /// This exe is `ember-setup.exe`, or `ember-setup (1).exe`: ember itself, under the name by which it
+    /// installs a copy of itself.
     pub fn is_setup() -> bool {
-        std::env::current_exe().is_ok_and(|exe| read_overlay_from_path(&exe).is_ok_and(|inside| inside.is_some()))
+        let exe = std::env::current_exe().unwrap_or_default();
+        exe.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with("ember-setup"))
     }
 
     pub fn is_installed() -> bool {
@@ -222,9 +249,14 @@ mod windows {
     /// Installs quietly in a process of its own, because Rune's installer ends the one it runs in,
     /// and opens the installed ember.
     pub fn install_from_this_setup(desktop_shortcut: bool) -> Result<()> {
-        let mut setup = proc::command(std::env::current_exe()?);
-        setup.args(["--install-windows", "--no-launch"]).args(desktop_shortcut.then_some("--desktop-shortcut"));
-        let done = setup.stdin(Stdio::null()).output()?;
+        let this = std::env::current_exe()?;
+        let archive = std::env::temp_dir().join(format!("ember-setup-{}.zip", std::process::id()));
+        pack(&this, &archive).with_context(|| format!("cannot write {}", archive.display()))?;
+        let mut setup = proc::command(&this);
+        setup.args(["--install-windows", "--no-launch", "--payload"]).arg(&archive);
+        let done = setup.args(desktop_shortcut.then_some("--desktop-shortcut")).stdin(Stdio::null()).output();
+        std::fs::remove_file(&archive).ok();
+        let done = done?;
         if !done.status.success() {
             bail!("{}", reason(&String::from_utf8_lossy(&done.stderr)));
         }
@@ -291,8 +323,24 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_downloads, reason};
+    use super::{delete_downloads, pack, reason};
     use std::fs;
+    use std::io::Read;
+
+    #[test]
+    fn the_setup_packs_a_program_as_ember_exe() {
+        let dir = std::env::temp_dir().join(format!("ember-pack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (program, archive) = (dir.join("ember-setup (1).exe"), dir.join("a.zip"));
+        fs::write(&program, "MZ the program").unwrap();
+        pack(&program, &archive).unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut inside = String::new();
+        zip.by_name("ember.exe").unwrap().read_to_string(&mut inside).unwrap();
+        assert_eq!(inside, "MZ the program");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_reason_is_the_setups_own_line() {
@@ -307,7 +355,9 @@ mod tests {
         fs::create_dir_all(home.join("models/owner--Muse")).unwrap();
         fs::create_dir_all(home.join("engines/b1")).unwrap();
         fs::write(home.join("models/owner--Muse/a.gguf"), "x").unwrap();
-        fs::write(home.join("config.json"), "{}").unwrap();
+        for own in ["config.json", "config.lock", "engines.lock", "start.lock", "stopped.json"] {
+            fs::write(home.join(own), "{}").unwrap();
+        }
         fs::write(home.join("notes.txt"), "mine").unwrap();
         delete_downloads(&home).unwrap();
         let left: Vec<_> = fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).collect();
