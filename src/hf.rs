@@ -6,7 +6,7 @@ use crate::paths::{self, Config, ModelEntry};
 use crate::{download, gguf, http};
 use anyhow::{Context, Result, anyhow, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -315,23 +315,6 @@ fn nearest<'a>(files: impl Iterator<Item = &'a RepoFile>) -> Option<&'a str> {
     files.map(|f| folder(&f.path)).min_by_key(depth)
 }
 
-/// File name without `.gguf` and without a `-00001-of-00003` part suffix.
-pub fn stem(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let name = name.get(..name.len().saturating_sub(5)).unwrap_or(name);
-    if let Some(i) = name.rfind("-of-") {
-        let (head, tail) = (&name[..i], &name[i + 4..]);
-        if let Some(j) = head.rfind('-')
-            && !tail.is_empty()
-            && tail.bytes().all(|b| b.is_ascii_digit())
-            && head[j + 1..].bytes().all(|b| b.is_ascii_digit())
-        {
-            return head[..j].to_string();
-        }
-    }
-    name.to_string()
-}
-
 /// The main model file (all parts of it when split) for a quantization name such as `Q3_K_M`,
 /// or for an exact file name.
 pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>) -> Result<Vec<&'a RepoFile>> {
@@ -339,7 +322,7 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     let listing = || {
         let mut stems: Vec<String> = Vec::new();
         for f in &mains {
-            let s = stem(&f.path);
+            let s = models::stem(&f.path);
             if !stems.contains(&s) {
                 stems.push(s);
             }
@@ -352,12 +335,12 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
         let hit = files.iter().find(|f| f.path.eq_ignore_ascii_case(name));
         within = hit.map(|f| folder(&f.path));
         let hit = hit.or_else(|| files.iter().find(named));
-        vec![stem(&hit.ok_or_else(|| anyhow!("no file named {name} in this repository"))?.path)]
+        vec![models::stem(&hit.ok_or_else(|| anyhow!("no file named {name} in this repository"))?.path)]
     } else if let Some(q) = quant {
         let q = q.to_lowercase();
         let mut stems: Vec<String> = Vec::new();
         for f in &mains {
-            let s = stem(&f.path);
+            let s = models::stem(&f.path);
             let l = s.to_lowercase();
             let boundary = l.len() > q.len() && matches!(l.as_bytes()[l.len() - q.len() - 1], b'-' | b'.' | b'_');
             if l.ends_with(&q) && (boundary || l == q) && !stems.contains(&s) {
@@ -371,7 +354,7 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
     match wanted.len() {
         0 => bail!("nothing matches \"{}\". This repository has:\n{}", quant.unwrap_or(""), listing()),
         1 => {
-            let same = || files.iter().filter(|f| stem(&f.path) == wanted[0]);
+            let same = || files.iter().filter(|f| models::stem(&f.path) == wanted[0]);
             let within = within.or_else(|| nearest(same()));
             Ok(same().filter(|f| Some(folder(&f.path)) == within).collect())
         }
@@ -394,19 +377,9 @@ pub fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
     dir.join(f.name())
 }
 
-/// Fetches one file, unless it is already there, and checks it against the repository's checksum.
-fn fetch(repo: &str, f: &RepoFile, dir: &Path, cancel: &Cancel, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
-    let dest = dest_of(f, dir);
-    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
-        progress(f.size, f.size);
-        return Ok(dest);
-    }
-    download::fetch(&url_of(repo, f), &dest, token().as_deref(), f.sha256.as_deref(), cancel, progress)?;
-    Ok(dest)
-}
-
-/// The same for one of several files that count together: `before` bytes of `total` came earlier.
-pub fn fetch_among(
+/// Fetches one file, unless it is already there, and checks it against the repository's checksum. Several
+/// files count together: `before` bytes of `total` came earlier.
+pub fn fetch(
     (before, total): (u64, u64),
     repo: &str,
     f: &RepoFile,
@@ -415,35 +388,14 @@ pub fn fetch_among(
     on: &dyn Fn(Event),
 ) -> Result<PathBuf> {
     on(Event::File(f.name().to_string()));
-    fetch(repo, f, dir, cancel, &|done, _| on(Event::Progress { done: before + done, total }))
-}
-
-/// Bytes of a model on the disk that have to be in memory while it runs.
-pub fn in_memory(model: &Path) -> u64 {
-    let table = |part: &PathBuf| {
-        let size = std::fs::metadata(part).map_or(0, |m| m.len());
-        size - gguf::read(part).map_or(0, |meta| meta.table_bytes(size))
-    };
-    parts_of(model).iter().map(table).sum()
-}
-
-/// The files on disk that make up a model: the file itself, or every part of a split one.
-pub fn parts_of(model: &Path) -> Vec<PathBuf> {
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let wanted = stem(&name(model));
-    let beside = model.parent().and_then(|dir| std::fs::read_dir(dir).ok());
-    beside.map_or_default(|entries| {
-        entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && stem(&name(p)) == wanted)
-            .collect()
-    })
-}
-
-/// Bytes of a model on disk, all its parts together.
-pub fn size_of(model: &Path) -> u64 {
-    parts_of(model).iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    let arrived = |done, _| on(Event::Progress { done: before + done, total });
+    let dest = dest_of(f, dir);
+    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
+        arrived(f.size, f.size);
+    } else {
+        download::fetch(&url_of(repo, f), &dest, token().as_deref(), f.sha256.as_deref(), cancel, &arrived)?;
+    }
+    Ok(dest)
 }
 
 pub fn folder_of(repo: &str) -> PathBuf {
@@ -472,8 +424,8 @@ pub fn pull(cfg: &mut Config, o: &PullOpts, on: &dyn Fn(Event)) -> Result<ModelE
     let by_name = |n: &Option<String>| n.as_ref().and_then(|n| all.iter().find(|f| &f.path == n));
 
     let total: u64 = main.iter().map(|f| f.size).sum();
-    note!("Downloading {} ({}) to {}", stem(&main[0].path), http::human_size(total), dir.display());
-    let bring = |f: &RepoFile| fetch_among((0, f.size), o.repo, f, &dir, &Cancel::default(), on);
+    note!("Downloading {} ({}) to {}", models::stem(&main[0].path), http::human_size(total), dir.display());
+    let bring = |f: &RepoFile| fetch((0, f.size), o.repo, f, &dir, &Cancel::default(), on);
     let mut first = None;
     for f in &main {
         let p = bring(f)?;
@@ -588,7 +540,7 @@ pub fn versions(files: &[RepoFile]) -> Vec<Version> {
         if models::classify(&f.path) != Kind::Model || lower.contains("lora") || lower.contains("imatrix") {
             continue;
         }
-        let name = stem(&f.path);
+        let name = models::stem(&f.path);
         match stems.iter_mut().find(|(s, _)| *s == name) {
             Some((_, parts)) => parts.push(f.clone()),
             None => stems.push((name, vec![f.clone()])),
@@ -659,18 +611,27 @@ fn refusal(repo: &str, status: u16) -> String {
     }
 }
 
+/// Asks about a repository. The error is a plain line.
+fn ask<T: DeserializeOwned>(repo: &str, url: &str, query: &[(&str, &str)], bearer: Option<&str>) -> Result<T> {
+    http::get_json_or_status(url, query, bearer)
+        .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
+        .map_err(|(status, _)| anyhow!(refusal(repo, status)))
+}
+
 /// The versions of a model on Hugging Face. The error is a plain line saying why there are none.
 pub fn list_versions(repo: &str) -> Result<Vec<Version>> {
     let url = format!("{HUB}/api/models/{repo}");
-    let info: Page = http::get_json_or_status(&url, &[], token().as_deref())
-        .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
-        .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
-    if matches!(info.gated, Some(Gated::AfterAsking(_) | Gated::Always(true))) && token().is_none() {
+    let bearer = token();
+    let (info, tree) = std::thread::scope(|scope| {
+        let tree = scope.spawn(|| ask(repo, &format!("{url}/tree/main"), &[("recursive", "true")], bearer.as_deref()));
+        let info = ask(repo, &url, &[], bearer.as_deref());
+        (info, tree.join().unwrap_or_else(|_| Err(anyhow!("the search for versions broke off"))))
+    });
+    let info: Page = info?;
+    if matches!(info.gated, Some(Gated::AfterAsking(_) | Gated::Always(true))) && bearer.is_none() {
         bail!("{repo} is gated: its owner only lets people download it after asking on Hugging Face.");
     }
-    let tree = http::get_json_or_status(&format!("{url}/tree/main"), &[("recursive", "true")], token().as_deref())
-        .map_err(|_| anyhow!("Hugging Face could not be reached. Check the internet connection."))?
-        .map_err(|(status, _)| anyhow!(refusal(repo, status)))?;
+    let tree = tree?;
     let mut found = versions(&models_in(tree));
     if found.is_empty() {
         bail!("{repo} has no GGUF model files. Look for a repository of the same model with GGUF in its name.");
@@ -716,10 +677,7 @@ impl Pending {
     pub fn discard(&self) -> Result<()> {
         let dir = folder_of(&self.repo);
         for f in self.version.all() {
-            let part = download::part_of(&dest_of(f, &dir));
-            if part.is_file() {
-                std::fs::remove_file(&part).with_context(|| format!("cannot delete {}", part.display()))?;
-            }
+            download::discard(&dest_of(f, &dir))?;
         }
         std::fs::remove_file(Pending::record()).ok();
         // gone only when nothing else is left in it
@@ -735,7 +693,7 @@ impl Pending {
         let mut before = 0;
         let mut got = Vec::new();
         for f in self.version.all() {
-            got.push(fetch_among((before, total), &self.repo, f, &dir, cancel, on)?);
+            got.push(fetch((before, total), &self.repo, f, &dir, cancel, on)?);
             before += f.size;
         }
         let first = got.first().context("nothing was downloaded")?;
@@ -746,9 +704,11 @@ impl Pending {
         let (images, drafter) = (images.or(before.mmproj), drafter.or(before.draft));
         let mut entry =
             models::add(&mut Config::load()?, first, None, images.clone(), drafter.clone(), Some(self.repo.clone()))?;
-        (entry.mmproj, entry.draft) = (images, drafter);
-        models::keep_off_what_is_off(&mut entry);
-        Config::edit_model(&entry.name, |m| m.clone_from(&entry))?;
+        Config::edit_model(&entry.name.clone(), |m| {
+            (m.mmproj, m.draft) = (images, drafter);
+            models::keep_off_what_is_off(m);
+            entry.clone_from(m);
+        })?;
         std::fs::remove_file(Pending::record()).ok();
         Ok(entry)
     }
@@ -900,19 +860,6 @@ pub mod tests {
     }
 
     #[test]
-    fn a_model_on_the_disk_counts_without_its_table() {
-        let dir = std::env::temp_dir().join(format!("ember-table-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("m-Q4-00001-of-00002.gguf");
-        std::fs::write(&first, gguf::tests::sample("qwen4exp", 4096)).unwrap();
-        let mut second = gguf::tests::sample_with_table(None);
-        second.resize(5000, 0);
-        std::fs::write(dir.join("m-Q4-00002-of-00002.gguf"), second).unwrap();
-        assert_eq!(size_of(&first) - in_memory(&first), 4900);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn a_file_name_that_would_leave_the_folder_is_dropped() {
         let tree = json!([{"type": "file", "path": "..\\..\\x.gguf", "size": 1}, {"type": "file", "path": "C:x.gguf", "size": 1}]);
         assert_eq!(models_in(serde_json::from_value(tree).unwrap()), []);
@@ -994,8 +941,8 @@ pub mod tests {
         let r = repo();
         assert_eq!(paths_of(select(&r, Some("Q8_0"), None).unwrap()).len(), 2);
         assert_eq!(paths_of(select(&r, None, Some("model-q8_0-00002-of-00002.gguf")).unwrap()).len(), 2);
-        assert_eq!(stem("x/Model-Q8_0-00001-of-00002.gguf"), "Model-Q8_0");
-        assert_eq!(stem("Best-of-2026-Q4_K_M.gguf"), "Best-of-2026-Q4_K_M");
+        assert_eq!(models::stem("x/Model-Q8_0-00001-of-00002.gguf"), "Model-Q8_0");
+        assert_eq!(models::stem("Best-of-2026-Q4_K_M.gguf"), "Best-of-2026-Q4_K_M");
         assert!(select(&r, None, Some("missing.gguf")).is_err());
     }
 

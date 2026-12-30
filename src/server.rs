@@ -315,8 +315,18 @@ pub fn log_text(log: &Path) -> String {
     std::fs::read(log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// The last `bytes` of a log, which grows with every answer.
+fn log_end(log: &Path, bytes: u64) -> Option<String> {
+    let mut file = std::fs::File::open(log).ok()?;
+    let from = file.metadata().ok()?.len().saturating_sub(bytes);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut end = Vec::new();
+    file.take(bytes).read_to_end(&mut end).ok()?;
+    Some(String::from_utf8_lossy(&end).into_owned())
+}
+
 pub fn log_tail(log: &Path, lines: usize) -> String {
-    let text = log_text(log);
+    let text = log_end(log, lines as u64 * 4096).unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -454,13 +464,7 @@ pub fn parse_last_speed(log_text: &str) -> Option<f64> {
 
 /// The last finished answer's speed, read from the end of the log.
 pub fn last_speed(log: &Path) -> Option<f64> {
-    const TAIL: u64 = 64 * 1024;
-    let mut file = std::fs::File::open(log).ok()?;
-    let from = file.metadata().ok()?.len().saturating_sub(TAIL);
-    file.seek(SeekFrom::Start(from)).ok()?;
-    let mut tail = Vec::new();
-    file.take(TAIL).read_to_end(&mut tail).ok()?;
-    parse_last_speed(&String::from_utf8_lossy(&tail))
+    parse_last_speed(&log_end(log, 64 * 1024)?)
 }
 
 /// "offloaded 53/53 layers to GPU" from the engine log, when it prints it. The first such line

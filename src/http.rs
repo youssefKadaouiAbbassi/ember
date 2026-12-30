@@ -80,26 +80,26 @@ pub fn get_json_or_status<T: DeserializeOwned>(
     Ok(Ok(json))
 }
 
-/// GET a short text.
-pub fn get_text(url: &str) -> Result<String> {
-    let mut resp = ask(url, None).call().with_context(|| format!("cannot reach {url}"))?;
-    let status = resp.status().as_u16();
-    if status != 200 {
-        bail!("{url} answered HTTP {status}");
-    }
-    Ok(resp.body_mut().read_to_string()?)
-}
-
-/// The first `count` bytes of a file.
-pub fn first_bytes(url: &str, count: u64, bearer: Option<&str>) -> Result<Vec<u8>> {
-    let req = ask(url, bearer).header("Range", format!("bytes=0-{}", count.saturating_sub(1)));
+/// Sends a question whose answer has to be there, whole or in part.
+fn answered(url: &str, req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<ureq::Body> {
     let resp = req.call().with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status().as_u16();
     if status != 200 && status != 206 {
         bail!("{url} answered HTTP {status}");
     }
+    Ok(resp.into_body())
+}
+
+/// GET a short text.
+pub fn get_text(url: &str) -> Result<String> {
+    Ok(answered(url, ask(url, None))?.read_to_string()?)
+}
+
+/// The first `count` bytes of a file.
+pub fn first_bytes(url: &str, count: u64, bearer: Option<&str>) -> Result<Vec<u8>> {
+    let req = ask(url, bearer).header("Range", format!("bytes=0-{}", count.saturating_sub(1)));
     let mut bytes = Vec::new();
-    resp.into_body().into_reader().take(count).read_to_end(&mut bytes)?;
+    answered(url, req)?.into_reader().take(count).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

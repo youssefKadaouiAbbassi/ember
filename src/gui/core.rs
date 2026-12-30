@@ -207,8 +207,8 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         max_ctx,
         name: model.name.clone(),
         file: model.path.display().to_string(),
-        size_bytes: hf::size_of(&model.path),
-        memory_bytes: hf::in_memory(&model.path),
+        size_bytes: models::size_of(&model.path),
+        memory_bytes: models::in_memory(&model.path),
         images: model.mmproj.as_deref().map(file_name),
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
@@ -240,7 +240,7 @@ fn is_ours(model: &ModelEntry) -> bool {
 
 /// Deletes a removed model's files, except those another model still uses.
 fn delete_files(model: &ModelEntry, others: &[ModelEntry]) -> Result<()> {
-    let parts = hf::parts_of(&model.path);
+    let parts = models::parts_of(&model.path);
     models::delete_unused(parts.iter().chain(&model.mmproj).chain(&model.draft).chain(&model.best_draft), others)
 }
 

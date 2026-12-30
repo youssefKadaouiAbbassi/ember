@@ -40,7 +40,7 @@ impl Meter {
         Meter { name: name.into(), start: Instant::now(), last: Instant::now(), first: None }
     }
 
-    /// Takes what `download` reports: bytes done and the full size (0 while unknown).
+    /// Takes what `fetch` reports: bytes done and the full size (0 while unknown).
     pub fn tick(&mut self, done: u64, total: u64) {
         let name = &self.name;
         let first = *self.first.get_or_insert(done);
@@ -68,9 +68,17 @@ impl Meter {
 
 /// Where a download is kept until it is complete.
 pub fn part_of(dest: &Path) -> PathBuf {
-    let mut part = dest.as_os_str().to_owned();
-    part.push(".part");
-    part.into()
+    dest.with_added_extension("part")
+}
+
+/// Deletes what has arrived of a download. One that another ember is busy with stays.
+pub fn discard(dest: &Path) -> Result<()> {
+    let part = part_of(dest);
+    let Ok(file) = File::open(&part) else { return Ok(()) };
+    if file.try_lock().is_err() {
+        bail!("{} is being downloaded by another ember", dest.display());
+    }
+    std::fs::remove_file(&part).with_context(|| format!("cannot delete {}", part.display()))
 }
 
 /// Hashes what is already on disk, so that the final checksum covers the whole file.
@@ -102,7 +110,7 @@ fn hex(hasher: Sha256) -> String {
 }
 
 /// Whether the file is there with this checksum.
-pub fn has_sha256(path: &Path, sha256: &str) -> bool {
+fn has_sha256(path: &Path, sha256: &str) -> bool {
     let mut hasher = Sha256::new();
     let read = std::fs::File::open(path).map(|mut file| hash_file(&mut file, &mut hasher, &Cancel::default()));
     matches!(read, Ok(Ok(()))) && sha256.eq_ignore_ascii_case(&hex(hasher))
@@ -337,6 +345,10 @@ pub fn fetch(
     if cancel.is_cancelled() {
         bail!("the download was cancelled");
     }
+    // left by a try that ended later on
+    if sha256.is_some_and(|sha256| has_sha256(dest, sha256)) {
+        return Ok(());
+    }
     let part = part_of(dest);
     // the window and a terminal may both fetch it: writing side by side would ruin the file. Its length
     // counts only once it is ours, and it is no longer there when the other one has just finished
@@ -514,14 +526,19 @@ mod tests {
 
     /// Answers every request with `reply`.
     fn answer(reply: &'static str) -> String {
+        answer_by(move |_| reply)
+    }
+
+    /// Answers every request by the lines of its head.
+    fn answer_by(reply: impl Fn(&[String]) -> &'static str + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut head = BufReader::new(stream.try_clone().unwrap()).lines();
-                while head.next().is_some_and(|line| line.is_ok_and(|l| !l.is_empty())) {}
-                let _ = stream.write_all(reply.as_bytes());
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+                let _ = stream.write_all(reply(&head).as_bytes());
             }
         });
         url
@@ -541,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn what_another_ember_is_downloading_is_not_discarded() {
+        let dest = dest("busy");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        discard(&dest).unwrap();
+        let theirs = File::create(part_of(&dest)).unwrap();
+        theirs.lock().unwrap();
+        assert!(discard(&dest).is_err() && part_of(&dest).exists());
+        drop(theirs);
+        discard(&dest).unwrap();
+        assert!(!part_of(&dest).exists());
+    }
+
+    #[test]
     fn a_file_with_the_wrong_checksum_never_gets_its_name() {
         let url = answer("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabd");
         let dest = dest("damaged");
@@ -551,19 +581,11 @@ mod tests {
 
     #[test]
     fn a_part_file_that_is_too_long_is_fetched_anew() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let head = BufReader::new(stream.try_clone().unwrap()).lines().map_while(std::io::Result::ok);
-                let from_the_start = head.take_while(|l| !l.is_empty()).any(|l| l.to_lowercase().contains("bytes=0-"));
-                let reply = if from_the_start {
-                    "HTTP/1.1 206 Part\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
-                } else {
-                    "HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                };
-                let _ = stream.write_all(reply.as_bytes());
+        let url = answer_by(|head| {
+            if head.iter().any(|l| l.to_lowercase().contains("bytes=0-")) {
+                "HTTP/1.1 206 Part\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+            } else {
+                "HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             }
         });
         let dest = dest("too-long");

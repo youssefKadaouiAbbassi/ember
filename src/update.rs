@@ -57,11 +57,9 @@ fn clear(current: &str) {
     for entry in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
         if !newer(&entry.file_name()) {
             let path = entry.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).ok()
-            } else {
-                std::fs::remove_file(path).ok()
-            };
+            if std::fs::remove_dir_all(&path).is_err() {
+                std::fs::remove_file(&path).ok();
+            }
         }
     }
 }

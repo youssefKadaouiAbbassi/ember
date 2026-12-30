@@ -174,21 +174,22 @@ pub fn merge(mut root: Value, link: &Link, format: Format) -> Result<Value> {
     Ok(root)
 }
 
-/// Removes ember's provider and agent. True when there were any.
-fn take_out(root: &mut Value) -> bool {
-    let mut found = false;
-    if let Some(obj) = root.as_object_mut() {
-        for key in ["providers", "provider", "agents", "agent"] {
-            let Some(entries) = obj.get_mut(key).and_then(Value::as_object_mut) else { continue };
-            if entries.remove("ember").is_some() {
-                found = true;
-                if entries.is_empty() {
-                    obj.remove(key);
-                }
-            }
+/// Where opencode keeps providers and agents; which names it reads depends on its version.
+const PLACES: [&str; 4] = ["providers", "provider", "agents", "agent"];
+
+fn has_ember(root: &Value) -> bool {
+    PLACES.iter().any(|place| root[place].get("ember").is_some())
+}
+
+/// Removes ember's provider and agent.
+fn take_out(root: &mut Value) {
+    let Some(obj) = root.as_object_mut() else { return };
+    for place in PLACES {
+        let Some(entries) = obj.get_mut(place).and_then(Value::as_object_mut) else { continue };
+        if entries.remove("ember").is_some() && entries.is_empty() {
+            obj.remove(place);
         }
     }
-    found
 }
 
 /// Take ember's entries out of an opencode config again.
@@ -312,9 +313,8 @@ pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
         bail!("{} has an entry twice; remove one of them first", path.display());
     }
     // a file ember wrote before is not the user's own: it must not replace their backup
-    let mut backup = path.clone().into_os_string();
-    backup.push(".before-ember");
-    if !text.is_empty() && !Path::new(&backup).exists() && !take_out(&mut before.clone()) {
+    let backup = path.with_added_extension("before-ember");
+    if !text.is_empty() && !backup.exists() && !has_ember(&before) {
         std::fs::write(&backup, &text).with_context(|| format!("cannot back up {}", path.display()))?;
     }
     paths::save_text(&path, &file.to_string())?;

@@ -7,7 +7,7 @@ use crate::fit::{self, Fit};
 use crate::gpu::{self, Gpu};
 use crate::paths::{self, Choice, Config, EngineEntry, Kind, ModelEntry, State};
 use crate::server::{self, Experts, Settings, Spec, Vision};
-use crate::{engine, gguf, hf, memory, models, opencode, tune};
+use crate::{engine, gguf, memory, models, opencode, tune};
 use anyhow::{Context, Result, bail};
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -97,7 +97,7 @@ fn vision_now(measured: Vision, m: &ModelEntry) -> Vision {
 
 /// What a model has to have in memory, all its parts together.
 fn size_mib(model: &Path) -> u64 {
-    hf::in_memory(model) >> 20
+    models::in_memory(model) >> 20
 }
 
 /// True when the model took far less GPU memory than its size: it is running on the CPU.
@@ -190,7 +190,7 @@ impl StartRequest {
 
     /// How the model fits; an error when it cannot run at all.
     fn fit(&self, m: &ModelEntry, meta: &gguf::Meta, room: &fit::Room) -> Result<Fit> {
-        let (size, experts) = (hf::in_memory(&m.path), meta.has_experts());
+        let (size, experts) = (models::in_memory(&m.path), meta.has_experts());
         let fit = fit::alone(size, experts, room);
         if fit == Fit::TooBig && !self.force {
             bail!("{} cannot run now. {}", m.name, fit::too_big(size, experts, room));
@@ -259,18 +259,23 @@ pub struct Launch<'a> {
 }
 
 /// The turn at starting or measuring a model. Two at once would both find the card free, and only one of
-/// their engines could be stopped again.
-pub fn turn_at_the_card(cancel: &Cancel) -> Result<File> {
+/// their engines could be stopped again. It ends when the file is dropped, and what is read from the card
+/// before it may be old.
+pub fn take_the_card(cancel: &Cancel) -> Result<File> {
     // one that was cancelled may still be ending
     let give_up = |waited| cancel.is_cancelled() || waited > Duration::from_secs(10);
-    paths::turn_at("start", &give_up)?
-        .context("another ember is starting or measuring a model right now; try again when it is done")
+    let turn = paths::turn_at("start", &give_up)?
+        .context("another ember is starting or measuring a model right now; try again when it is done")?;
+    if let Some(st) = server::running() {
+        bail!("{} is running; stop it first (`ember stop`)", st.model);
+    }
+    Ok(turn)
 }
 
 /// Start a model and wait until it answers. Installs the default engine first when there is none.
 /// Cancelling stops the download or the load and returns an error.
 pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
-    let _turn = turn_at_the_card(cancel)?;
+    let _turn = take_the_card(cancel)?;
     let started = Launch::prepare(req, cancel, on).and_then(|launch| launch.with_the_best_engine());
     if cancel.stopped_elsewhere() {
         bail!("it was stopped from another window or terminal while it was starting");
@@ -287,9 +292,6 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
 impl<'a> Launch<'a> {
     fn prepare(req: &'a StartRequest, cancel: &'a Cancel, on: &'a dyn Fn(Event)) -> Result<Launch<'a>> {
         let mut cfg = Config::load()?;
-        if let Some(st) = server::running() {
-            bail!("{} is running; `ember stop` first", st.model);
-        }
         let m = req.with_what_it_names(models::resolve(&mut cfg, req.model.as_deref())?);
         if !m.path.is_file() {
             bail!("model file is missing: {}", m.path.display());
@@ -413,7 +415,7 @@ impl<'a> Launch<'a> {
             built_in: self.built_in_drafter(),
             ..Attempt::first(settings.ctx, tuned.is_none() && !chosen, keep)
         }
-        .sharing(Experts::pick(&caps, meta, hf::in_memory(&m.path), room.as_ref()), meta);
+        .sharing(Experts::pick(&caps, meta, models::in_memory(&m.path), room.as_ref()), meta);
         let started = loop {
             let started = match load(&attempt) {
                 Err(why) if !self.cancel.is_cancelled() => {

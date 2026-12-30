@@ -142,13 +142,58 @@ pub fn settle_old() -> Result<()> {
     Ok(())
 }
 
+/// File name without `.gguf` and without a `-00001-of-00003` part suffix.
+pub fn stem(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = name.get(..name.len().saturating_sub(5)).unwrap_or(name);
+    if let Some(i) = name.rfind("-of-") {
+        let (head, tail) = (&name[..i], &name[i + 4..]);
+        if let Some(j) = head.rfind('-')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && head[j + 1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return head[..j].to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// Bytes of a model on the disk that have to be in memory while it runs.
+pub fn in_memory(model: &Path) -> u64 {
+    let table = |part: &PathBuf| {
+        let size = std::fs::metadata(part).map_or(0, |m| m.len());
+        size - gguf::read(part).map_or(0, |meta| meta.table_bytes(size))
+    };
+    parts_of(model).iter().map(table).sum()
+}
+
+/// The files on disk that make up a model: the file itself, or every part of a split one.
+pub fn parts_of(model: &Path) -> Vec<PathBuf> {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let wanted = stem(&name(model));
+    let beside = model.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    beside.map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && stem(&name(p)) == wanted)
+            .collect()
+    })
+}
+
+/// Bytes of a model on disk, all its parts together.
+pub fn size_of(model: &Path) -> u64 {
+    parts_of(model).iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
 /// Deletes those of `files` that ember downloaded and that none of `models` uses or could switch on.
 pub fn delete_unused<'a>(files: impl IntoIterator<Item = &'a PathBuf>, models: &[ModelEntry]) -> Result<()> {
     let kept: Vec<PathBuf> = models
         .iter()
         .flat_map(|m| {
             let (images, drafter) = companions(m);
-            crate::hf::parts_of(&m.path).into_iter().chain(images).chain(drafter).chain(m.best_draft.clone())
+            parts_of(&m.path).into_iter().chain(images).chain(drafter).chain(m.best_draft.clone())
         })
         .collect();
     for file in files.into_iter().filter(|f| f.starts_with(paths::models_dir()) && !kept.contains(f)) {
@@ -200,7 +245,7 @@ pub fn add(
     let mut made = None;
     *cfg = Config::update(|c| {
         let name = name.unwrap_or_else(|| {
-            free_name(&crate::hf::stem(&path.file_name().unwrap_or_default().to_string_lossy()), &path, &c.models)
+            free_name(&stem(&path.file_name().unwrap_or_default().to_string_lossy()), &path, &c.models)
         });
         let old = c.models.iter().find(|m| m.name.eq_ignore_ascii_case(&name) || m.path == path).cloned();
         let choice = |asked: bool, own: Option<bool>, default| if asked { switched_on(own, default) } else { own };
@@ -347,5 +392,18 @@ mod tests {
         assert_eq!(free_name("Qwen", &first, &known), "Qwen", "the same file again");
         let moved = [ModelEntry { name: "Qwen".into(), path: "/gone/Qwen.gguf".into(), ..ModelEntry::default() }];
         assert_eq!(free_name("Qwen", Path::new("/new/Qwen.gguf"), &moved), "Qwen", "its file was moved");
+    }
+
+    #[test]
+    fn a_model_on_the_disk_counts_without_its_table() {
+        let dir = std::env::temp_dir().join(format!("ember-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("m-Q4-00001-of-00002.gguf");
+        std::fs::write(&first, gguf::tests::sample("qwen4exp", 4096)).unwrap();
+        let mut second = gguf::tests::sample_with_table(None);
+        second.resize(5000, 0);
+        std::fs::write(dir.join("m-Q4-00002-of-00002.gguf"), second).unwrap();
+        assert_eq!(size_of(&first) - in_memory(&first), 4900);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

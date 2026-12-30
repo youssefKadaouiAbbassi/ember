@@ -7,7 +7,7 @@ use crate::fit;
 use crate::memory;
 use crate::paths::{self, Config, EngineEntry, ModelEntry};
 use crate::server::{self, Experts, Settings, Spec, Vision};
-use crate::{gguf, gpu, hf};
+use crate::{gguf, gpu, models};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -379,7 +379,7 @@ impl<'a> Runner<'a> {
         cancel: &'a Cancel,
     ) -> Result<Runner<'a>> {
         let meta = gguf::read(&model.path)?;
-        let experts = Experts::pick(caps, &meta, hf::in_memory(&model.path), room);
+        let experts = Experts::pick(caps, &meta, models::in_memory(&model.path), room);
         Ok(Runner {
             server: &engine.server,
             caps,
@@ -434,7 +434,7 @@ impl<'a> Runner<'a> {
                     let speed = if self.short {
                         compare(self.port, &alias)
                     } else {
-                        bench(self.port, &alias, matches!(s.spec, Spec::Draft | Spec::DraftCpu))
+                        bench(self.port, &alias, s.spec.uses_drafter_file())
                     };
                     match child.try_wait() {
                         Ok(Some(status)) => Err(anyhow!("the engine crashed ({status})")),

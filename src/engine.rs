@@ -382,10 +382,6 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         let fetch = |file: &str, to: &Path| {
             on(Event::File(file.to_string()));
             let asset = release.assets.iter().find(|a| a.name == file).context("the release lost a file")?;
-            // left by a try that ended later on
-            if asset.sha256().is_some_and(|sha256| download::has_sha256(to, sha256)) {
-                return Ok(());
-            }
             let progress = |done, total| on(Event::Progress { done, total });
             download::fetch(&asset.url, to, None, asset.sha256(), cancel, &progress)
         };

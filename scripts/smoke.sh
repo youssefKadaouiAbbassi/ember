@@ -12,7 +12,7 @@ trap '"$ember" stop >/dev/null 2>&1 || true' EXIT
 "$ember" --version
 "$ember" engine install
 "$ember" pull bartowski/SmolLM2-135M-Instruct-GGUF Q4_K_M
-"$ember" start || { "$ember" logs --lines 60; exit 1; }
+"$ember" start || { "$ember" logs -n 60; exit 1; }
 "$ember" status
 "$ember" ask --max-tokens 40 "Say hello in one short sentence."
 "$ember" stop

@@ -376,7 +376,7 @@ fn run(cmd: Cmd) -> Result<()> {
 
 fn print_model(cfg: &Config, m: &paths::ModelEntry) {
     let (m, default) = (&models::as_set(cfg, m), cfg.default_model.as_deref() == Some(&m.name));
-    let size = if m.path.is_file() { http::human_size(hf::size_of(&m.path)) } else { "missing!".into() };
+    let size = if m.path.is_file() { http::human_size(models::size_of(&m.path)) } else { "missing!".into() };
     out!("{}{}  ({size})", m.name, if default { "  [default]" } else { "" });
     out!("    file:   {}", m.path.display());
     if let Some(p) = &m.mmproj {
@@ -514,13 +514,12 @@ fn tune_cmd(
     no_draft: bool,
     quick: bool,
 ) -> Result<()> {
+    let cancel = Cancel::default();
+    let _turn = run::take_the_card(&cancel)?;
     let mut cfg = Config::load()?;
-    if let Some(st) = server::running() {
-        bail!("{} is running; `ember stop` first (tuning needs the GPU to itself)", st.model);
-    }
     let m = models::resolve(&mut cfg, model)?;
     let meter = RefCell::new(None);
-    let (engine_name, eng) = engine::active(&mut cfg, &Cancel::default(), &|e| print_event(&meter, e))?;
+    let (engine_name, eng) = engine::active(&mut cfg, &cancel, &|e| print_event(&meter, e))?;
     let caps = engine::caps(&eng)?;
     run::need_port(cfg.port)?;
     let meta = gguf::read(&m.path)?;
@@ -563,8 +562,6 @@ fn tune_cmd(
     }
     note!("  context {min_ctx} to {max_ctx}; each line below loads the model once (several minutes in total)\n");
 
-    let cancel = Cancel::default();
-    let _turn = run::turn_at_the_card(&cancel)?;
     let runner = tune::Runner::new(&cfg, &eng, &caps, &m, room.as_ref(), &cancel)?;
     let results = tune::search(&plan, |s| runner.run(s));
     if cancel.is_cancelled() {

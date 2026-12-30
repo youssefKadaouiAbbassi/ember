@@ -6,7 +6,7 @@ use crate::fit;
 use crate::hf::{self, RepoFile};
 use crate::models::{self, Kind};
 use crate::paths::{Config, ModelEntry};
-use crate::server::{self, Settings, Spec, Vision};
+use crate::server::{Settings, Spec, Vision};
 use crate::tune::{NEAR, RunResult, Runner};
 use crate::{download, engine, gguf, gpu, http, run};
 use anyhow::{Result, bail};
@@ -94,7 +94,7 @@ fn look(model: &ModelEntry, meta: &gguf::Meta, cancel: &Cancel) -> Result<Vec<Ca
     }
     repos.retain(|r| made_for(&r.bases, &names) != Some(false));
     repos.sort_by_key(|r| std::cmp::Reverse((made_for(&r.bases, &names), r.downloads)));
-    let size = hf::size_of(&model.path);
+    let size = models::size_of(&model.path);
     let in_use = model.draft.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len());
     let mut out: Vec<Candidate> = Vec::new();
     // a repository that cannot be read is one drafter less, not the end of the search
@@ -125,7 +125,7 @@ fn fetch(found: Vec<Candidate>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<V
     let mut before = 0;
     let mut here = Vec::new();
     for c in found {
-        let got = hf::fetch_among((before, total), &c.repo, &c.file, &hf::folder_of(&c.repo), cancel, on);
+        let got = hf::fetch((before, total), &c.repo, &c.file, &hf::folder_of(&c.repo), cancel, on);
         before += c.file.size;
         match got {
             Ok(_) => here.push(c),
@@ -157,11 +157,8 @@ fn speed_and_memory(new: &RunResult, old: &RunResult) -> String {
 /// Looks for drafters, measures them beside the one in use and keeps the best. Everything else it
 /// downloaded is deleted again, also when it is cancelled. Returns what came of it, in words.
 pub fn find(model: Option<&str>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
+    let _turn = run::take_the_card(cancel)?;
     let mut cfg = Config::load()?;
-    if let Some(st) = server::running() {
-        bail!("{} is running; stop it first (measuring needs the GPU to itself)", st.model);
-    }
-    let _turn = run::turn_at_the_card(cancel)?;
     let model = models::resolve(&mut cfg, model)?;
     let meta = gguf::read(&model.path)?;
     on(Event::Step(Step::FindingDrafters));
@@ -169,8 +166,12 @@ pub fn find(model: Option<&str>, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
     if found.is_empty() {
         return Ok("Hugging Face has no other drafter that fits this model.".into());
     }
-    let downloads: Vec<PathBuf> = found.iter().flat_map(|c| [download::part_of(&c.path()), c.path()]).collect();
+    let downloads: Vec<PathBuf> = found.iter().map(Candidate::path).collect();
     let done = measure(&mut cfg, &model, &meta, found, cancel, on);
+    for half in &downloads {
+        // one that another ember is downloading is not ours to delete
+        download::discard(half).ok();
+    }
     // the one that was kept is in use now, so it stays
     models::delete_unused(downloads.iter().chain(&model.draft), &Config::load()?.models)?;
     done
@@ -196,11 +197,11 @@ fn measure(
     let avail = room.as_ref().map(fit::Room::avail);
     let drafters: Vec<Option<PathBuf>> =
         std::iter::once(model.draft.clone()).chain(found.iter().map(|c| Some(c.path()))).collect();
+    let built_in = model.drafter == Some(true) && meta.has_drafter() && caps.has("draft-mtp");
     let mut runs = Vec::new();
     for (i, drafter) in drafters.iter().enumerate() {
         on(Event::Step(Step::TestingDrafter { at: i + 1, of: drafters.len() }));
         // without a drafter of its own file it runs on the one inside it, when there is one
-        let built_in = model.drafter == Some(true) && meta.has_drafter() && caps.has("draft-mtp");
         let spec = match drafter {
             Some(_) => Spec::Draft,
             None if built_in => Spec::BuiltIn,
