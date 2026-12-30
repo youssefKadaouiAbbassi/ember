@@ -74,8 +74,19 @@ Qwen4 35B-A3B, file `UD-IQ3_XXS`, on an RTX 4060 Ti 16 GB with Linux, 64K contex
 | llama.cpp | 39 and 41 |
 | FLYX | 97 and 108 |
 
-FLYX 0.4.3 cannot open Muse Glimmer 1.5 (`IQ3_S`), so that model stays on llama.cpp. FLYX took 15 to 17 GB of normal RAM for the
-Qwen4 file above. Not tried on Windows; when FLYX does not start there, ember starts llama.cpp and says so.
+How much normal RAM FLYX takes depends on what is free: 5 to 17 GB for the Qwen4 file above. The window shows what it took last time.
+
+FLYX 0.4.3 opens some files of Muse Glimmer 1.5 and not others: not AtomicChat's, whose tokenizer is named `llama4` in the file, but
+those that Unsloth made and what is built on them. At 3 bits it is no faster on a 16 GB card. All with the DFlash drafter, on the same PC:
+
+| Uncensored Muse Glimmer 1.5 30B | Engine | Context | Code, tokens per second | Text |
+| --- | --- | --- | --- | --- |
+| AtomicChat `IQ3_S` | llama.cpp | 64K | 41 | 34 |
+| Kujirachan CHiPS V2 `UD-IQ3_M` | llama.cpp | 64K | 40, then out of GPU memory | 34 |
+| Kujirachan CHiPS V2 `UD-IQ3_M` | FLYX | 32K | 43 | 32 |
+| Kujirachan CHiPS V2 `UD-IQ2_M` | FLYX | 64K | 50 | 43 |
+
+FLYX was not tried on Windows; when it does not start there, ember starts llama.cpp and says so.
 
 ## How `ember tune` decides
 

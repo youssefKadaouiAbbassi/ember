@@ -4,7 +4,7 @@
 use crate::engine::Newer;
 use crate::events::{Cancel, Event};
 use crate::gguf;
-use crate::gpu::{self, Gpu};
+use crate::gpu::{self, Gpu, Ram};
 use crate::hf::{self, Pending, Version};
 use crate::paths::{self, Choice, Config, Defaults, Kind, ModelEntry, State};
 use crate::run::{self, StartRequest, Started, Stopped};
@@ -37,6 +37,8 @@ pub struct ModelInfo {
     pub measured_tps: Option<f64>,
     /// How fast it answered last.
     pub last_tps: Option<f64>,
+    /// Normal RAM it took before, on the engine it would start on.
+    pub taken_ram_mib: Option<u64>,
     /// See `gguf::Meta::has_experts`.
     pub experts: bool,
     /// Whose model it is, as `opencode::family` names it.
@@ -105,8 +107,7 @@ pub struct Snapshot {
     pub gpu: Option<Gpu>,
     pub running: Option<State>,
     pub prefs: Prefs,
-    /// See `gpu::free_ram_mib`.
-    pub ram_mib: u64,
+    pub ram: Ram,
     /// A download that was started and never finished, with the bytes that already arrived.
     pub pending: Option<(Pending, u64)>,
 }
@@ -115,7 +116,7 @@ pub struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub gpu: Option<Gpu>,
-    pub ram_mib: u64,
+    pub ram: Ram,
     pub running: Option<State>,
     pub live: Option<Live>,
     /// Speed of the last finished answer, by the engine's own clock.
@@ -211,6 +212,7 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         built_in_drafter: meta.as_ref().is_some_and(gguf::Meta::has_drafter).then(|| model.drafter == Some(true)),
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
+        taken_ram_mib: model.last_ram.filter(|(kind, _)| (*kind == Kind::Flyx) == on_flyx).map(|(_, mib)| mib),
         experts: meta.as_ref().is_some_and(gguf::Meta::has_experts),
         family: opencode::family(&model.name, meta.as_ref().map_or("", |m| m.arch())),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),
@@ -260,7 +262,7 @@ impl Core for RealCore {
                 safety_mib: cfg.safety_mib,
                 models_dir: paths::models_dir(),
             },
-            ram_mib: gpu::free_ram_mib(),
+            ram: gpu::ram(),
             pending: Pending::load().map(|p| {
                 let arrived = p.arrived();
                 (p, arrived)
@@ -276,7 +278,7 @@ impl Core for RealCore {
         let (live, answered_tps) = running.as_ref().map_or((None, None), server::now);
         Reading {
             gpu: gpu::glance(gpu_index),
-            ram_mib: gpu::free_ram_mib(),
+            ram: gpu::ram(),
             live,
             answered_tps,
             shared_mib: running.as_ref().and_then(|st| gpu::shared_mib(st.pid)),

@@ -105,8 +105,8 @@ fn nvidia(index: u32) -> Option<Gpu> {
 
 /// The memory of a Mac, which its GPU shares. What the GPU may not have counts as in use.
 fn mac() -> Option<Gpu> {
-    let (total, available) = ram_mib()?;
-    Some(Gpu { name: chip(), ..shared_with_gpu(total, available) })
+    let ram = read_ram()?;
+    Some(Gpu { name: chip(), ..shared_with_gpu(ram.total_mib, ram.free_mib) })
 }
 
 /// The processor's name, `Apple M4 Max`: on a Mac the GPU is a part of it.
@@ -120,11 +120,18 @@ fn chip() -> String {
     NAME.get_or_init(|| read().unwrap_or_else(|| "Apple GPU".into())).clone()
 }
 
-/// All normal RAM and what programs can still have of it, in MiB.
-fn ram_mib() -> Option<(u64, u64)> {
+/// Normal RAM in MiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ram {
+    pub total_mib: u64,
+    /// What programs can still have.
+    pub free_mib: u64,
+}
+
+fn read_ram() -> Option<Ram> {
     let mut sys = sysinfo::System::new().ok()?;
     sys.refresh_memory();
-    Some((sys.total_memory() >> 20, sys.available_memory() >> 20))
+    Some(Ram { total_mib: sys.total_memory() >> 20, free_mib: sys.available_memory() >> 20 })
 }
 
 /// macOS lets the GPU have two thirds of the memory, three quarters on a Mac with more than 36 GB.
@@ -133,9 +140,9 @@ fn shared_with_gpu(total_mib: u64, available_mib: u64) -> Gpu {
     Gpu { name: String::new(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
 }
 
-/// Normal RAM (MiB) that programs can still have. 0 on a Mac, where the card takes from the same memory.
-pub fn free_ram_mib() -> u64 {
-    if cfg!(target_os = "macos") { 0 } else { ram_mib().map_or(0, |(_, available)| available) }
+/// Normal RAM beside the card's. Nothing on a Mac, where the card takes from the same memory.
+pub fn ram() -> Ram {
+    if cfg!(target_os = "macos") { Ram::default() } else { read_ram().unwrap_or_default() }
 }
 
 /// What the engine says about the card it would use: an AMD or Intel one, through Vulkan. It has

@@ -1,6 +1,7 @@
 //! The first page: one model, and the button that starts or stops it.
 
 use super::group::{button, dot, ember, figures, muted, panel, quiet};
+use super::memory::about;
 use super::{choose_file, look, open_add, picker, transfer};
 use crate::events::Step;
 use crate::gui::core::ModelInfo;
@@ -130,7 +131,8 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
     let words = s.forecast(m).map_or_else(String::new, |f| {
         if f.ram_mib > 0 {
             let hope = if m.last_tps.is_none() { ". It should still be fast" } else { "" };
-            return format!("Uses your GPU and about {} GB of normal RAM{hope}", gb(f.ram_mib));
+            let about = about(f.ram_grows);
+            return format!("Uses your GPU and {about} {} GB of normal RAM{hope}", gb(f.ram_mib));
         }
         if f.grows && free.is_none_or(|free| free >= f.mib) {
             return format!("Uses at least {} GB of GPU memory, and more for a longer context", gb(f.mib));

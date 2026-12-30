@@ -4,7 +4,7 @@
 use super::core::{Chosen, ModelInfo, Own, Prefs, Reading, Snapshot};
 use crate::engine::Newer;
 use crate::events::{Cancel, Event, Step};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Ram};
 use crate::hf::{self, Fit, Pending, Room, Version};
 use crate::http::first_line;
 pub use crate::http::gb;
@@ -111,6 +111,18 @@ pub struct Forecast {
     pub grows: bool,
     /// Normal RAM it takes beside the card, by design. 0 for a model that fits.
     pub ram_mib: u64,
+    /// It never ran here with a part in normal RAM, so that is the least: the engine adds to it.
+    pub ram_grows: bool,
+}
+
+/// The parts of normal RAM in use, in MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamStrip {
+    pub others: u64,
+    pub model: u64,
+    pub planned: u64,
+    /// `planned` is the least.
+    pub grows: bool,
 }
 
 /// What a speed is like to work with.
@@ -443,8 +455,9 @@ pub struct AppState {
     pub flyx: Engine,
     pub gpu: Option<Gpu>,
     pub prefs: Prefs,
-    /// Normal RAM that programs can still have.
-    pub ram_mib: u64,
+    pub ram: Ram,
+    /// The model last started here, when a part of it belongs in normal RAM.
+    pub shared: Option<String>,
     pub run: Run,
     pub dialog: Option<Dialog>,
     /// One line about the last thing that happened.
@@ -504,7 +517,8 @@ impl AppState {
             flyx: Engine::default(),
             gpu: None,
             prefs: Prefs::default(),
-            ram_mib: 0,
+            ram: Ram::default(),
+            shared: None,
             run: Run::Idle,
             dialog: None,
             notice: None,
@@ -707,6 +721,7 @@ impl AppState {
             built_in_drafter: None,
             measured_tps: None,
             last_tps: None,
+            taken_ram_mib: None,
             experts: false,
             family: opencode::family(name, ""),
             measured_mib: None,
@@ -733,11 +748,34 @@ impl AppState {
         Some(memory::segments(gpu.total_mib, gpu.used_mib, own, report))
     }
 
+    /// Normal RAM as the band shows it, while a model has or would have a part of it there: what other programs
+    /// hold, what the model holds, and what it would take once started.
+    pub fn ram_strip(&self) -> Option<RamStrip> {
+        let used = self.ram.total_mib.checked_sub(self.ram.free_mib).filter(|_| self.ram.total_mib > 0)?;
+        let mut grows = false;
+        let (model, planned) = match &self.run {
+            Run::Idle | Run::Failed { .. } => {
+                let forecast = self.next_forecast().filter(|f| f.ram_mib > 0)?;
+                grows = forecast.ram_grows;
+                (0, forecast.ram_mib)
+            }
+            Run::Running { state, .. } if state.shares_ram => (state.ram_mib.min(used), 0),
+            Run::Starting { model, .. } | Run::Measuring { model, .. } | Run::Stopping { model, .. }
+                if self.shared.as_ref() == Some(model) =>
+            {
+                (0, 0)
+            }
+            Run::Running { .. } | Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => return None,
+        };
+        Some(RamStrip { others: used - model, model, planned, grows })
+    }
+
     fn show_running(&mut self, state: State, overflow: Option<u64>) {
         // the first start fetches the engine
         self.engine_mut(state.kind).name = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
         self.remember_taken(&state);
+        self.shared = state.shares_ram.then(|| state.model.clone());
         self.run = Run::Running { model: state.model.clone(), state: Box::new(state), live: None, tps: None, overflow };
     }
 
@@ -866,7 +904,7 @@ impl AppState {
         (self.llama.name, self.flyx.name) = (snap.engine, snap.flyx);
         self.gpu = snap.gpu;
         self.prefs = snap.prefs;
-        self.ram_mib = snap.ram_mib;
+        self.ram = snap.ram;
         self.loaded = true;
         match (&mut self.transfer, snap.pending) {
             (None, Some((what, arrived))) => {
@@ -909,10 +947,10 @@ impl AppState {
 
     /// The memory a model can have once the running one is stopped.
     pub fn room(&self) -> Option<Room> {
-        let held = if let Run::Running { state, .. } = &self.run { state.host_mib } else { 0 };
+        let held = if let Run::Running { state, .. } = &self.run { state.ram_mib } else { 0 };
         let gpu = self.gpu.as_ref().filter(|g| g.total_mib > 0)?;
         let free = gpu.total_mib.saturating_sub(self.others_mib());
-        Some(Room::within(free, self.prefs.vram_cap_mib, self.prefs.safety_mib, self.ram_mib + held))
+        Some(Room::within(free, self.prefs.vram_cap_mib, self.prefs.safety_mib, self.ram.free_mib + held))
     }
 
     pub fn show_page(&mut self, page: Page) {
@@ -1119,20 +1157,23 @@ impl AppState {
         let drafter = m.drafter.is_some();
         let ctx = m.ctx.or(m.auto_ctx);
         let room = self.room().filter(|_| self.fit_alone_of(m) == Some(Fit::Shared));
-        let ram_mib = room.map_or(0, |room| room.ram_for(m.memory_bytes));
+        // a limit that was lowered since leaves more to normal RAM than it took before
+        let ram_mib = room.map_or(0, |room| room.ram_for(m.memory_bytes).max(m.taken_ram_mib.unwrap_or(0)));
+        let ram_grows = ram_mib > 0 && m.taken_ram_mib.is_none();
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays
             let context = t.context_mib * u64::from(ctx.unwrap_or(t.ctx)) / u64::from(t.ctx.max(1));
             let mib = t.mib.saturating_sub(t.context_mib) + context;
-            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false, ram_mib }
+            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false, ram_mib, ram_grows }
         });
         let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
-        let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false, ram_mib });
+        let tuned =
+            tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false, ram_mib, ram_grows });
         taken.or(tuned).unwrap_or_else(|| {
             if let Some(room) = room {
                 // the engine fills the card up to the margin
                 let mib = room.card.saturating_sub(room.keep);
-                return Forecast { mib, estimate: true, grows: false, ram_mib };
+                return Forecast { mib, estimate: true, grows: false, ram_mib, ram_grows };
             }
             let extra = if drafter { (m.drafter_bytes >> 20) + hf::WORK_MIB } else { 0 };
             Forecast {
@@ -1140,6 +1181,7 @@ impl AppState {
                 estimate: true,
                 grows: ctx.is_none(),
                 ram_mib,
+                ram_grows,
             }
         })
     }
@@ -1239,7 +1281,7 @@ impl AppState {
             return;
         }
         self.gpu = reading.gpu;
-        self.ram_mib = reading.ram_mib;
+        self.ram = reading.ram;
         // another engine may have taken the place of the one that is shown
         let same = |now: &State| matches!(&self.run, Run::Running { state, .. } if state.pid == now.pid);
         if reading.running.as_ref().is_some_and(same) {
@@ -1309,6 +1351,8 @@ impl AppState {
             self.notice = Some(format!("The file of {model} is missing: it was moved or deleted."));
             return;
         }
+        let forecast = self.models.iter().find(|m| m.name == model).and_then(|m| self.forecast(m));
+        self.shared = forecast.filter(|f| f.ram_mib > 0).map(|_| model.to_string());
         let cancel = Cancel::default();
         self.notice = None;
         self.run = Run::Starting {

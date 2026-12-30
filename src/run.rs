@@ -268,6 +268,14 @@ pub struct Launch<'a> {
 /// Cancelling stops the download or the load and returns an error.
 pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<Started> {
     let started = Launch::prepare(req, cancel, on)?.with_the_best_engine()?;
+    if started.state.shares_ram {
+        let State { model, kind, ram_mib, .. } = &started.state;
+        Config::update(|c| {
+            if let Some(m) = c.models.iter_mut().find(|m| m.name == *model) {
+                m.last_ram = Some((*kind, *ram_mib));
+            }
+        })?;
+    }
     on(Event::Step(Step::Ready));
     Ok(started)
 }
@@ -318,6 +326,7 @@ impl<'a> Launch<'a> {
             (self.on)(Event::Step(Step::LoadingModel));
         }
         let began = Instant::now();
+        let free_ram_mib = gpu::ram().free_mib;
         let mut child = server::spawn(&engine.server, args, env, &self.log, self.cfg.gpu_index, true)?;
         let state = State {
             pid: child.id(),
@@ -344,7 +353,7 @@ impl<'a> Launch<'a> {
         }
         server::reap(child);
         let seconds = began.elapsed().as_secs_f64();
-        settle(state, settings, measured, self.gpu.as_ref(), self.cfg.gpu_index, &self.m.path, seconds)
+        settle(state, settings, measured, (self.gpu.as_ref(), free_ram_mib), self.cfg.gpu_index, &self.m.path, seconds)
     }
 
     /// The drafter is wanted.
@@ -426,7 +435,7 @@ fn settle(
     mut state: State,
     settings: Settings,
     measured: Option<tune::RunResult>,
-    before: Option<&Gpu>,
+    (before, free_ram_mib): (Option<&Gpu>, u64),
     gpu_index: u32,
     model: &Path,
     seconds: f64,
@@ -435,6 +444,7 @@ fn settle(
     let log_text = std::fs::read(&state.log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
     state.report = memory::parse_report(&log_text);
     state.host_mib = memory::parse_host(&log_text);
+    state.ram_mib = free_ram_mib.saturating_sub(gpu::ram().free_mib);
     state.own_mib = if cfg!(target_os = "macos") {
         // the GPU shares the memory with everything else, so a difference says little
         state.report.as_ref().map(memory::MemoryReport::total)

@@ -109,7 +109,7 @@ fn score(port: u16, alias: &str, ctx: u32, tools: bool) -> Result<Score> {
         let answer = server::chat(port, &body(alias, &question, most), 300)?;
         seconds += began.elapsed().as_secs_f64();
         tokens += answer["usage"]["completion_tokens"].as_f64().unwrap_or(0.0);
-        ram_left_mib = ram_left_mib.min(gpu::free_ram_mib());
+        ram_left_mib = ram_left_mib.min(gpu::ram().free_mib);
     }
     if tokens < 1.0 {
         bail!("the model said nothing");

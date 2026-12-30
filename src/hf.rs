@@ -653,7 +653,7 @@ pub struct Room {
 
 impl Room {
     pub fn now(card: &Gpu, cfg: &Config) -> Room {
-        Room::within(card.free_mib(), cfg.vram_cap_mib, cfg.safety_mib, gpu::free_ram_mib())
+        Room::within(card.free_mib(), cfg.vram_cap_mib, cfg.safety_mib, gpu::ram().free_mib)
     }
     /// `free` on the card, of which a model may have `cap` and has to leave `safety`.
     pub fn within(free: u64, cap: Option<u64>, safety: u64, ram: u64) -> Room {

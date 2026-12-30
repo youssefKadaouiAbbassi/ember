@@ -597,6 +597,7 @@ mod tests {
             own_mib: None,
             report: None,
             host_mib: 0,
+            ram_mib: 0,
             shares_ram: false,
         };
         state(Some(1)).save().unwrap();

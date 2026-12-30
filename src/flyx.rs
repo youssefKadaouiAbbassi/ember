@@ -1,10 +1,10 @@
 //! FLYX, the second engine: its command line, its status page, and starting a model with it.
 
+use crate::hf;
 use crate::memory::MemoryReport;
 use crate::paths::{self, EngineEntry, Kind, ModelEntry};
 use crate::run::{Launch, Started};
 use crate::server::{self, AUTO_CTX_MAX, Live, SHARED_CTX, Settings, Spec, Vision};
-use crate::{gpu, hf};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -122,7 +122,6 @@ impl Launch<'_> {
     }
 
     pub fn load_flyx(&self, name: &str, engine: &EngineEntry, settings: &Settings) -> Result<Started> {
-        let ram = gpu::free_ram_mib();
         let margin = hf::Room::margin_on(self.room.as_ref(), &self.cfg);
         let args = build_args(&self.m, settings, self.port, &self.alias, margin);
         let mut started = self
@@ -139,7 +138,7 @@ impl Launch<'_> {
             });
         }
         started.state.shares_ram = self.fit == Some(hf::Fit::Shared);
-        started.state.host_mib = ram.saturating_sub(gpu::free_ram_mib());
+        started.state.host_mib = started.state.ram_mib;
         started.state.save()?;
         Ok(started)
     }

@@ -2,7 +2,7 @@
 //! version that is about to be downloaded. What a model will take before it runs is striped.
 
 use super::group::{dot, figures, muted, quiet};
-use crate::gui::state::{AppState, Forecast, Run, gb};
+use crate::gui::state::{AppState, Forecast, RamStrip, Run, gb};
 use crate::hf;
 use crate::memory::Part;
 use rune::{Color, El, Shape, TextStyle, canvas_with, col, el, row, spacer, text};
@@ -119,9 +119,8 @@ pub fn preview(others_mib: u64, needs_mib: u64, total_mib: u64, k: &Kit) -> El {
 fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64, limited: bool) -> Option<(String, bool)> {
     match &s.run {
         Run::Running { overflow: Some(1..), .. } => Some(("GPU memory overflowed".into(), true)),
-        Run::Running { state, .. } if state.shares_ram => {
-            Some((format!("{} GB more in normal RAM, as planned", gb(state.host_mib)), false))
-        }
+        // its share of normal RAM has a bar of its own
+        Run::Running { state, .. } if state.shares_ram => None,
         Run::Running { overflow, .. } => overflow.map(|_| ("Nothing spilled into system RAM".into(), false)),
         Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => None,
         Run::Idle | Run::Failed { .. } => {
@@ -135,6 +134,44 @@ fn verdict(s: &AppState, forecast: Option<Forecast>, free_mib: u64, limited: boo
             Some((format!("{name} would need {} GB more than {than}", gb(mib - free_mib)), true))
         }
     }
+}
+
+pub fn about(grows: bool) -> &'static str {
+    if grows { "at least" } else { "about" }
+}
+
+/// "12.3 GB free" and what of.
+fn headline(key: &'static str, free_mib: u64, of: String, k: &Kit) -> El {
+    let free = text(format!("{} GB free", gb(free_mib)))
+        .key(key)
+        .font(figures(TextStyle::new(17.0, 600.0).lh(22.0)))
+        .color(k.c.text_base)
+        .nowrap();
+    row().w_full().gap(6.0).items_baseline().child(free).child(muted(of, k).nowrap()).child(spacer())
+}
+
+/// Normal RAM, under the card's memory while a model has a part of it there.
+fn ram(s: &AppState, k: &Kit) -> Option<El> {
+    let RamStrip { others, model, planned, grows } = s.ram_strip()?;
+    let solid = |part, label: &str, mib| {
+        let key = if part == Part::Model { "ram:model" } else { "ram:other" };
+        Block { key, label: label.into(), mib, ink: Ink::Solid(colour(part, k)) }
+    };
+    let rest = if s.is_busy() { "In use" } else { name(Part::Other) };
+    let mut blocks = vec![solid(Part::Other, rest, others)];
+    if model > 0 {
+        blocks.push(solid(Part::Model, name(Part::Model), model));
+    }
+    let mut names: Vec<El> = blocks.iter().map(|b| legend(b, k)).collect();
+    if planned > 0 {
+        let block = Block { key: "ram:forecast", ..striped(format!("The model, {}", about(grows)), planned, k) };
+        names.push(legend(&block, k));
+        blocks.push(Block { mib: planned.min(s.ram.free_mib), ..block });
+    }
+    let of = format!("of {} GB normal RAM", gb(s.ram.total_mib));
+    let line = headline("free-ram", s.ram.free_mib, of, k).child(row().mr(-12.0).children(names));
+    let drawn = bar(&blocks, s.ram.total_mib, 20.0, 6.0, k).key("ram-strip");
+    Some(col().w_full().pt(6.0).gap(8.0).child(line).child(drawn))
 }
 
 /// The band at the bottom of the window, always there.
@@ -184,20 +221,9 @@ pub fn band(s: &AppState, k: &Kit) -> El {
         if bad { line.color(k.c.danger.fg) } else { line }
     });
     let limit = limit.map_or_default(|cap| format!(", limit {} GB", cap >> 10));
-    let of = format!("of {} GB{limit}", gb(gpu.total_mib));
-    let line = row()
-        .w_full()
-        .gap(6.0)
-        .items_baseline()
-        .child(
-            text(format!("{} GB free", gb(free)))
-                .key("free")
-                .font(figures(TextStyle::new(17.0, 600.0).lh(22.0)))
-                .color(k.c.text_base)
-                .nowrap(),
-        )
-        .child(muted(of, k).nowrap())
-        .child(spacer())
-        .children(said);
-    band.child(line).child(drawn).child(names)
+    let ram = ram(s, k);
+    let which = if ram.is_some() { " GPU memory" } else { "" };
+    let of = format!("of {} GB{which}{limit}", gb(gpu.total_mib));
+    let line = headline("free", free, of, k).children(said);
+    band.child(line).child(drawn).child(names).children(ram)
 }

@@ -4,7 +4,7 @@ use super::core::{Chosen, ModelInfo, Prefs};
 use super::state::{AppState, Dialog, Listing, Msg, Offer, Over, Page, Phase, Run, Transfer, Update};
 use crate::engine::Newer;
 use crate::events::{Cancel, Step};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Ram};
 use crate::hf::{self, Pending, RepoFile};
 use crate::memory::MemoryReport;
 use crate::paths::{Choice, Defaults, Kind, State};
@@ -69,6 +69,11 @@ fn card(used_mib: u64) -> Gpu {
     Gpu { name: "NVIDIA GeForce RTX 4080 SUPER".into(), total_mib: 16380, used_mib, driver: "591.44".into() }
 }
 
+/// A PC with 32 GB of normal RAM.
+fn ram(free_mib: u64) -> Ram {
+    Ram { total_mib: 32_600, free_mib }
+}
+
 fn gigabytes(tenths: u64) -> u64 {
     tenths * 1024 * 1024 * 1024 / 10
 }
@@ -88,6 +93,7 @@ fn models() -> Vec<ModelInfo> {
             built_in_drafter: None,
             measured_tps: Some(40.0),
             last_tps: Some(56.0),
+            taken_ram_mib: None,
             experts: false,
             family: Some("llama".into()),
             measured_mib: Some((true, ENGINE_MIB)),
@@ -114,6 +120,7 @@ fn models() -> Vec<ModelInfo> {
             built_in_drafter: None,
             measured_tps: None,
             last_tps: None,
+            taken_ram_mib: None,
             experts: false,
             family: Some("gemma".into()),
             measured_mib: None,
@@ -135,7 +142,7 @@ fn empty(s: &mut AppState) {
     s.gpu = Some(card(OTHER_MIB));
     s.prefs =
         Prefs { safety_mib: 512, models_dir: r"C:\Users\me\AppData\Local\ember\models".into(), ..Prefs::default() };
-    s.ram_mib = 20 << 10;
+    s.ram = ram(20 << 10);
     s.now_unix = STARTED_UNIX;
 }
 
@@ -202,6 +209,7 @@ fn engine() -> State {
         own_mib: Some(ENGINE_MIB),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        ram_mib: 0,
         shares_ram: false,
     }
 }
@@ -428,7 +436,7 @@ fn versions_table(s: &mut AppState) {
 fn versions_small_card(s: &mut AppState) {
     versions_table(s);
     s.gpu = Some(Gpu { name: "NVIDIA GeForce RTX 4060 Ti".into(), total_mib: 8188, ..card(OTHER_MIB) });
-    s.ram_mib = 16_000;
+    s.ram = ram(16_000);
     s.show_all_versions(true);
     let Listing::Ready(offer) = &s.listing else { return };
     let index = offer.versions.iter().position(|v| v.label == "IQ3_S").unwrap_or(0);
@@ -462,6 +470,7 @@ fn options_own(s: &mut AppState) {
 
 fn comparing(s: &mut AppState) {
     idle_experts(s);
+    s.shared = s.selected().map(String::from);
     s.run = Run::Starting {
         model: s.selected().unwrap_or_default().into(),
         step: Step::ComparingEngines { at: 2, of: 2 },
@@ -481,7 +490,7 @@ fn options_engine(s: &mut AppState) {
 fn cannot_start(s: &mut AppState) {
     idle(s);
     s.prefs.vram_cap_mib = Some(6 << 10);
-    s.ram_mib = 7_000;
+    s.ram = ram(7_000);
 }
 
 /// Puts a model of experts, bigger than the card, in the place of the second model and picks it.
@@ -497,6 +506,7 @@ fn hold_experts(s: &mut AppState) -> String {
         family: Some("qwen".into()),
         race: Some((Kind::Flyx, "FLYX (97 tok/s, llama.cpp 39)".into())),
         built_in_drafter: Some(true),
+        taken_ram_mib: Some(13_300),
         ..s.models[1].clone()
     };
     s.flyx.name = Some(FLYX.into());
@@ -512,11 +522,12 @@ fn idle_experts(s: &mut AppState) {
 fn running_experts(s: &mut AppState) {
     running(s);
     let name = hold_experts(s);
+    s.ram = ram(6_900);
     if let Run::Running { model, state, .. } = &mut s.run {
         model.clone_from(&name);
         state.model = name;
         (state.kind, state.engine) = (Kind::Flyx, FLYX.into());
-        state.host_mib = 9_100;
+        state.ram_mib = 13_300;
         state.shares_ram = true;
         state.report = None;
     }

@@ -177,6 +177,8 @@ pub struct ModelEntry {
     pub race: Option<Race>,
     /// How fast it answered last in the window, in tokens a second.
     pub last_tps: Option<f64>,
+    /// Normal RAM (MiB) it took when it was last started, and on which engine: they share a model out differently.
+    pub last_ram: Option<(Kind, u64)>,
     /// Extra llama-server arguments always added for this model.
     pub extra_args: Vec<String>,
 }
@@ -282,6 +284,9 @@ pub struct State {
     /// Working memory the engine keeps in system RAM on purpose. Windows counts it as shared too.
     #[serde(default)]
     pub host_mib: u64,
+    /// Normal RAM that went when it was loaded (MiB).
+    #[serde(default)]
+    pub ram_mib: u64,
     /// It is bigger than the card and part of it is in normal RAM by design.
     #[serde(default)]
     pub shares_ram: bool,

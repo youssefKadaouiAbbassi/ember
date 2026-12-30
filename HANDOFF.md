@@ -162,6 +162,13 @@ Leaderboard links are `rankings` and `listings` in `src/gui/view/add.rs`, chosen
 from `Gpu::on_hugging_face`, and localaimoa.com only knows 8, 12, 16, 24 GB and so on.
 Not tried: FLYX on Windows, a real 8 GB card, the links on a Mac.
 
+alpha.19 (branch `ram-bar`): a bar for normal RAM under the one for the card (`ram` in `src/gui/view/memory.rs`, `AppState::ram_strip`), only for a
+model with a part there by design (`shares_ram`). `State::ram_mib` is what free RAM lost while the model loaded, because the engine's log
+leaves parts out; `ModelEntry::last_ram` keeps it per engine for the forecast, which says "at least" until there is one. FLYX takes more when more
+is free (5.3, 8 and 13 GB for the same file here). An image projector in RAM of a model that fits has no bar. Known: the window opens on
+the running model or the first in the list, not on the CLI's default; a `ember stop` in a terminal shows as "stopped on its own" in an open window.
+FLYX and Muse: see docs/performance.md; the `llama4` tokenizer is fixed on FLYX's main (their #752), not in 0.4.3.
+
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.
 `release_gpu_when_closed` stays off (crash in the tray at the pinned Rune). Sizes are GiB written "GB".
 Remove deletes files only when asked, only under ember's `models/`, never a file another model uses.

@@ -16,10 +16,7 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **A second engine, FLYX.** On Windows and Linux with an NVIDIA card (driver 580 or newer), ember runs a model once on llama.cpp and once on FLYX and keeps the faster one. On an RTX 4060 Ti, a Qwen4 model went from about 40 to about 100 tokens per second. The comparison takes one to two minutes and can be skipped.
-- **You can choose the engine yourself.** Settings has the default for all models; the menu of each model can differ, and has "Compare again".
-- **Each engine has its own update button** in Settings, and ember tells you when a newer one is there.
-- **Leaderboards on the page where you add a model.** Links to the best models for coding, for your amount of GPU memory, and without refusals. The Hugging Face links now show models for your graphics card.
-- **Drafters inside a model are used.** Some models, such as Qwen4, carry their own drafter. Code came out about 40% faster with it on llama.cpp.
+- **A bar for normal RAM.** A model that is bigger than your graphics card keeps a part of itself in normal RAM. The window now shows that under the GPU memory: what other programs use, what the model takes, and what is free. You see it before you press Start and until the model has stopped. Models that fit on the card show no second bar.
+- **The number is measured.** ember looks at how much RAM really went when the model loaded, and shows that the next time. Before its first start it says "at least".
 
-FLYX is new and has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open Muse Glimmer 1.5 yet, so that model stays on llama.cpp.
+FLYX has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open some files of Muse Glimmer 1.5, among them AtomicChat's; those stay on llama.cpp.

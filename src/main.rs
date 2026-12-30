@@ -433,7 +433,7 @@ fn start(req: &StartRequest) -> Result<State> {
     if state.shares_ram {
         out!(
             "  RAM:      {} MiB of the model is in normal RAM: it is bigger than the GPU, and made for this",
-            state.host_mib
+            state.ram_mib
         );
     }
     if let Some((on_gpu, all)) = s.layers

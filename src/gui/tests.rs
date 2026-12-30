@@ -5,7 +5,7 @@ use super::jobs::run_job;
 use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Pace, Page, Phase, Run, Taken, Update};
 use crate::engine::Newer;
 use crate::events::{Cancel, Event, Step};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Ram};
 use crate::hf::{Fit, Pending, RepoFile, Version};
 use crate::memory::{MemoryReport, Part};
 use crate::paths::{AUTO_CTX, Choice, Defaults, Kind, State};
@@ -57,6 +57,7 @@ fn info(name: &str) -> ModelInfo {
         built_in_drafter: None,
         measured_tps: Some(40.0),
         last_tps: None,
+        taken_ram_mib: None,
         experts: false,
         family: None,
         measured_mib: None,
@@ -94,6 +95,7 @@ fn engine(model: &str) -> State {
         own_mib: Some(14089),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        ram_mib: 0,
         shares_ram: false,
     }
 }
@@ -106,7 +108,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         gpu: Some(card(if running.is_some() { 15146 } else { 1057 })),
         running: running.map(engine),
         prefs: Prefs { safety_mib: 512, ..Prefs::default() },
-        ram_mib: 20 << 10,
+        ram: Ram { total_mib: 32 << 10, free_mib: 20 << 10 },
         pending: None,
     }
 }
@@ -114,7 +116,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
 fn reading(running: Option<&str>, live: Option<Live>, shared_mib: Option<u64>) -> Reading {
     Reading {
         gpu: Some(card(15146)),
-        ram_mib: 20 << 10,
+        ram: Ram { total_mib: 32 << 10, free_mib: 20 << 10 },
         running: running.map(engine),
         live,
         answered_tps: None,
@@ -971,7 +973,10 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
     s.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(s.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0 }));
+    assert_eq!(
+        s.next_forecast(),
+        Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0, ram_grows: false })
+    );
     jobs.take();
     let mut rt = window(s);
     rt.click("options");
@@ -984,7 +989,10 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     assert!(matches!(&jobs.take()[..], [Job::Choose { own: Own::Context(Some(AUTO_CTX)), .. }]));
     // twice the context: its 929 MiB once more
     rt.state.models[0].ctx = Some(131_072);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089 + 929, estimate: true, grows: false, ram_mib: 0 }));
+    assert_eq!(
+        rt.state.next_forecast(),
+        Some(Forecast { mib: 14089 + 929, estimate: true, grows: false, ram_mib: 0, ram_grows: false })
+    );
     // never measured: Auto fills what is left, and says so until it has run
     let mut fresh = info("C");
     fresh.auto_ctx = None;
@@ -1290,7 +1298,10 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     let mut rt = window(s);
     // 12.5 and 1.5 billion bytes, and 512 MiB of working memory for each
     let mib = (12_500_000_000_u64 >> 20) + (1_500_000_000 >> 20) + 1024;
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib, estimate: true, grows: false, ram_mib: 0 }));
+    assert_eq!(
+        rt.state.next_forecast(),
+        Some(Forecast { mib, estimate: true, grows: false, ram_mib: 0, ram_grows: false })
+    );
     assert_shows(&rt, "(estimate)");
     let share = rect(&rt, "seg:forecast")[2] / rect(&rt, "strip")[2];
     assert!((share - mib as f32 / 16380.0).abs() < 0.01, "{share}");
@@ -1299,7 +1310,10 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     assert_eq!(rt.state.next_forecast(), None);
     rt.state.press_stop();
     rt.state.apply(Msg::Stopped(stopped()), now);
-    assert_eq!(rt.state.next_forecast(), Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0 }));
+    assert_eq!(
+        rt.state.next_forecast(),
+        Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0, ram_grows: false })
+    );
     // without its drafter it takes something else, which is not known yet
     rt.state.models[0].drafter = None;
     assert!(rt.state.next_forecast().is_some_and(|f| f.estimate));
@@ -1855,11 +1869,11 @@ fn the_main_screen_says_what_to_expect_of_a_model() {
     says("Last time: 4 tok/s, slow. A smaller version will be faster.", &|s| s.models[1].last_tps = Some(4.0));
     says("Close other programs or pick a smaller version.", &|s| {
         s.models[1].last_tps = None;
-        s.ram_mib = 6 << 10;
+        s.ram.free_mib = 6 << 10;
     });
     says("Normal RAM is no help: this kind of model would be very slow there.", &|s| {
         s.models[1].experts = false;
-        s.ram_mib = 20 << 10;
+        s.ram.free_mib = 20 << 10;
     });
 }
 
@@ -2302,7 +2316,7 @@ fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
     let (mut s, jobs, _) = app();
     let mut rt = window({
         // plenty of normal RAM, which an ordinary model cannot make use of
-        s.ram_mib = 64_000;
+        s.ram.free_mib = 64_000;
         s.prefs.vram_cap_mib = Some(4 << 10);
         s
     });
@@ -2366,7 +2380,7 @@ fn a_download_starts_from_the_defaults() {
 fn a_running_model_is_not_stopped_for_a_start_that_would_be_refused() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
-    s.ram_mib = 2_000;
+    s.ram.free_mib = 2_000;
     s.prefs.vram_cap_mib = Some(4 << 10);
     s.press_restart();
     assert!(jobs.is_empty() && matches!(s.run, Run::Running { .. }));
@@ -2471,4 +2485,25 @@ fn a_comparison_can_be_skipped_and_the_start_goes_on() {
     rt.click("skip-comparison");
     assert!(cancel.take_skip() && !cancel.is_cancelled());
     assert!(matches!(rt.state.run, Run::Starting { .. }));
+}
+
+#[test]
+fn normal_ram_has_a_bar_while_a_model_has_a_part_of_it_there() {
+    let shows = |rt: &Runtime<AppState>, key: &str| rt.find(key).is_some();
+    let show = |name| window(scene(name).0);
+    let mut rt = show("idle-experts");
+    assert!(shows(&rt, "ram:forecast"));
+    assert_shows(&rt, "The model, about");
+    let experts = rt.state.selected().unwrap().to_string();
+    assert_eq!(rt.state.next_forecast().map(|f| f.ram_mib), Some(13_300), "what it took on FLYX before");
+    rt.state.models[1].taken_ram_mib = None;
+    let first = rt.state.next_forecast().unwrap();
+    assert!(first.ram_grows && first.ram_mib < 13_300, "only the least is known before it ran");
+    rt.click(&format!("start:{experts}"));
+    assert!(shows(&rt, "ram-strip") && !shows(&rt, "ram:forecast"), "it stays while the model is loaded");
+
+    let rt = show("running-experts");
+    let share = rect(&rt, "ram:model")[2] / rect(&rt, "ram-strip")[2];
+    assert!((share - 13_300.0 / 32_600.0).abs() < 0.01, "{share}");
+    assert!(!shows(&show("running"), "ram-strip") && !shows(&show("idle"), "ram-strip"), "the card holds it whole");
 }
