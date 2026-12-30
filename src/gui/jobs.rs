@@ -52,6 +52,7 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::Add(path) => send(Msg::Added(core.add(&path).map_err(|e| format!("{e:#}")))),
         Job::Choose { model, own } => changed(core.choose(&model, own)),
         Job::SetPrefs(prefs) => changed(core.set_prefs(&prefs)),
+        Job::LookForEngine => send(Msg::EngineLooked(core.newer_engine().map_err(|e| format!("{e:#}")))),
         Job::UpdateEngine => {
             let forward = paced(|event| send(Msg::FetchingEngine(event)));
             send(Msg::EngineUpdated(core.update_engine(&forward).map_err(|e| format!("{e:#}"))));

@@ -1,6 +1,7 @@
 //! The seam between the window and ember's core. The window only ever talks to `Core`, so its
 //! logic can be tested against a fake one, with no GPU and no network.
 
+use crate::engine::Newer;
 use crate::events::{Cancel, Event};
 use crate::gguf;
 use crate::gpu::{self, Gpu};
@@ -125,6 +126,8 @@ pub trait Core: Send + Sync {
     fn choose(&self, model: &str, own: Own) -> Result<()>;
     /// What counts for all models.
     fn set_prefs(&self, prefs: &Prefs) -> Result<()>;
+    /// An engine newer than the one in use.
+    fn newer_engine(&self) -> Result<Option<Newer>>;
     /// Fetches the newest engine and returns its name.
     fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String>;
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()>;
@@ -272,6 +275,10 @@ impl Core for RealCore {
             (c.vram_cap_mib, c.safety_mib) = (prefs.vram_cap_mib, prefs.safety_mib);
         })?;
         Ok(())
+    }
+
+    fn newer_engine(&self) -> Result<Option<Newer>> {
+        engine::newer(&Config::load()?)
     }
 
     fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {

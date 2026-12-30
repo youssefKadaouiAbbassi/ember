@@ -47,7 +47,7 @@ The smaller `IQ3_S` file of the same model, same card and engine:
 
 Some models are a *mixture of experts* (MoE): they use only a few of their parts for each word. ember reads this from the
 model's file. When such a model does not fit, the parts that are not busy wait in normal RAM and it stays fast. Any other
-model would be slow that way, and ember says so before you download it.
+model would be many times slower that way, so ember says that it is too big and does not start it (`ember start --force` does).
 
 Qwen3.8 35B-A3B on an RTX 4060 Ti 16 GB with Linux and engine b13805, 64K context, started by ember:
 

@@ -16,9 +16,7 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **A settings page**, behind the gear at the top. It holds the defaults for all models (context, drafter, images), and every model can still have its own choice in its menu.
-- **A GPU memory limit.** Set the most a model may take. What ember recommends, and how much of a big model goes to normal RAM, follow it. It starts at Max.
-- **A clearer menu for each model.** It says what follows the defaults and what is this model's own, and takes you back to the default in one click.
-- **No more starts that cannot work.** When there is not enough memory, or the context you chose does not fit, ember says what is missing and what helps.
-- **Small cards.** On a card of 8 GB, ember offers the largest version that runs well together with normal RAM.
-- The settings page also shows your version of ember, updates the engine, and opens the folder with your models.
+- **No start without room.** A model that does not fit on your GPU, and that normal RAM cannot help, is no longer started. The same goes for a context that is too large for the memory that is free. ember says how much is missing and what helps.
+- **ember tells you about updates.** While it is open it looks every six hours for a newer ember and a newer engine. A newer ember is offered at the top. A newer engine is offered there once yours is a week old, and in Settings right away.
+- **The engine's button says what is true.** It offers an update only when there is a newer engine. Right after an update it says that you have the newest.
+- **A new settings icon** that matches the button beside it.

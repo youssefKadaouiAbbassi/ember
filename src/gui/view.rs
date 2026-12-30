@@ -110,13 +110,23 @@ static GEAR: Icon = Icon {
     body: r#"<path d="M6.89 3.02L7.19 1.15L8.81 1.15L9.11 3.02L10.73 3.69L12.27 2.58L13.42 3.73L12.31 5.27L12.98 6.89L14.85 7.19L14.85 8.81L12.98 9.11L12.31 10.73L13.42 12.27L12.27 13.42L10.73 12.31L9.11 12.98L8.81 14.85L7.19 14.85L6.89 12.98L5.27 12.31L3.73 13.42L2.58 12.27L3.69 10.73L3.02 9.11L1.15 8.81L1.15 7.19L3.02 6.89L3.69 5.27L2.58 3.73L3.73 2.58L5.27 3.69Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><circle cx="8" cy="8" r="2.1" stroke="currentColor"/>"#,
 };
 
-/// A newer ember: a button, then how far its download is.
+/// A newer ember, or else a newer engine: a button, then how far its download is.
 fn update(s: &AppState, k: &Kit) -> Option<El> {
-    match &s.update {
-        Update::None | Update::Looking => None,
-        Update::Ready(newer) => Some(update_button(s, newer).build(k).key("update")),
-        Update::Fetching { percent, .. } => Some(pill(format!("Updating, {percent}%"), k).key("updating")),
+    match (&s.update, &s.engine_update) {
+        (Update::Ready(newer), _) => Some(update_button(s, newer).build(k).key("update")),
+        (Update::Fetching { percent, .. }, _) => Some(pill(format!("Updating, {percent}%"), k).key("updating")),
+        (_, Update::Ready(newer)) if newer.due => {
+            Some(update_engine_button("Update engine").build(k).key("update-engine"))
+        }
+        (_, Update::Fetching { percent, .. }) => {
+            Some(pill(format!("Updating engine, {percent}%"), k).key("updating-engine"))
+        }
+        _ => None,
     }
+}
+
+fn update_engine_button(words: &str) -> Button {
+    button(words, ButtonVariant::Submit).on_press(AppState::update_engine)
 }
 
 fn update_button(s: &AppState, newer: &Release) -> Button {

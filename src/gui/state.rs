@@ -2,6 +2,7 @@
 //! functions; they never call the core. Work goes out as `Job`s and comes back as `Msg`s.
 
 use super::core::{Chosen, ModelInfo, Own, Prefs, Reading, Snapshot};
+use crate::engine::Newer;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Fit, Pending, Room, Version};
@@ -9,7 +10,7 @@ pub use crate::http::gb;
 use crate::memory::{self, Part, Segment};
 use crate::opencode;
 use crate::paths::State;
-use crate::run::{Started, Stopped};
+use crate::run::{self, Started, Stopped};
 use crate::server::{Live, SpeedMeter};
 use crate::update::Release;
 use rune::TextEdit;
@@ -138,13 +139,13 @@ impl Pace {
 }
 
 /// What a model took of the card the last time it ran, with or without its drafter.
-struct Taken {
-    model: String,
-    drafter: bool,
-    mib: u64,
-    ctx: u32,
+pub struct Taken {
+    pub model: String,
+    pub drafter: bool,
+    pub mib: u64,
+    pub ctx: u32,
     /// The part that grows with the context.
-    context_mib: u64,
+    pub context_mib: u64,
 }
 
 /// What the Add page knows of the model asked for.
@@ -266,6 +267,7 @@ pub enum Job {
         own: Own,
     },
     SetPrefs(Prefs),
+    LookForEngine,
     UpdateEngine,
     Remove {
         model: String,
@@ -302,6 +304,8 @@ pub enum Msg {
     Say(String),
     /// The newer ember there is, if any, or why that is not known.
     Looked(Result<Option<Release>, String>),
+    /// The same for the engine.
+    EngineLooked(Result<Option<Newer>, String>),
     FetchingEngine(Event),
     /// The name of the newest engine, or why it could not be had.
     EngineUpdated(Result<String, String>),
@@ -332,17 +336,54 @@ pub enum Msg {
     Failed(String),
 }
 
-/// A newer version of ember itself.
+/// What is known of a newer version, of ember itself or of the engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Update {
-    None,
+pub enum Update<T> {
+    Unknown,
     /// "Check for updates" was pressed and the answer is on its way.
     Looking,
-    Ready(Release),
+    /// There was nothing newer when ember last looked.
+    Newest,
+    Ready(T),
     Fetching {
-        to: Release,
+        to: T,
         percent: u64,
     },
+}
+
+impl<T> Update<T> {
+    /// Takes in what a look found. What to say when the look was asked for and found nothing to offer.
+    fn looked(&mut self, found: Result<Option<T>, String>, what: &str) -> Option<String> {
+        // ember also looks by itself; then only a newer version is worth a word
+        let asked = matches!(self, Update::Looking);
+        let words = match &found {
+            _ if matches!(self, Update::Fetching { .. }) => return None,
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("{what} is up to date.")),
+            Err(why) => Some(format!("Could not look for updates: {}", first_line(why))),
+        };
+        match found {
+            Ok(Some(newer)) => *self = Update::Ready(newer),
+            Ok(None) => *self = Update::Newest,
+            Err(_) if asked => *self = Update::Unknown,
+            Err(_) => {}
+        }
+        words.filter(|_| asked)
+    }
+    fn progress(&mut self, event: &Event) {
+        if let (Update::Fetching { percent, .. }, Event::Progress { done, total }) = (self, event) {
+            *percent = percent_of(*done, *total);
+        }
+    }
+}
+
+impl<T: Clone> Update<T> {
+    /// The download failed: it can be tried again.
+    fn failed(&mut self) {
+        if let Update::Fetching { to, .. } = self {
+            *self = Update::Ready(to.clone());
+        }
+    }
 }
 
 /// What the app must do after a message or a choice.
@@ -358,6 +399,8 @@ pub enum Next {
 pub struct Ticks {
     /// When the last one was asked for.
     pub asked: Option<Instant>,
+    /// When ember last looked for updates.
+    pub looked: Option<Instant>,
     /// It has not come back yet.
     pending: bool,
     /// It was asked for before the engine was stopped, so what it says of the engine is old.
@@ -400,13 +443,12 @@ pub struct AppState {
     /// The wall clock when the last message arrived, for "up 12 min".
     pub now_unix: u64,
     pub ticks: Ticks,
-    pub update: Update,
-    /// The newest engine is being fetched: percent of the current file.
-    pub engine_update: Option<u64>,
+    pub update: Update<Release>,
+    pub engine_update: Update<Newer>,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
-    taken: Vec<Taken>,
+    pub taken: Vec<Taken>,
 }
 
 /// How much of the engine spilled into system RAM, when that can be read.
@@ -453,8 +495,8 @@ impl AppState {
             loaded: false,
             now_unix: 0,
             ticks: Ticks::default(),
-            update: Update::None,
-            engine_update: None,
+            update: Update::Unknown,
+            engine_update: Update::Unknown,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -529,8 +571,13 @@ impl AppState {
         self.request_download(Pending { repo, version }, there);
     }
 
-    pub fn look_for_update(&self) {
-        self.send(Job::LookForUpdate);
+    /// Looks for a newer ember and a newer engine, without a word when there is none.
+    pub fn look_for_updates(&self) {
+        // a look clears what is left of an update, so never beside one
+        if !matches!(self.update, Update::Fetching { .. }) {
+            self.send(Job::LookForUpdate);
+        }
+        self.send(Job::LookForEngine);
     }
 
     /// The setup closes ember, so nothing may be under way that this would cut off. A running
@@ -679,24 +726,21 @@ impl AppState {
                     None => words,
                 });
             }
-            Msg::Looked(found) => self.looked(found),
-            Msg::FetchingEngine(event) => {
-                if let Event::Progress { done, total } = event {
-                    self.engine_update = Some(percent_of(done, total));
-                }
+            Msg::Looked(found) => {
+                let words = self.update.looked(found, "ember");
+                self.notice = words.or(self.notice.take());
             }
+            Msg::EngineLooked(found) => {
+                let words = self.engine_update.looked(found, "The engine");
+                self.notice = words.or(self.notice.take());
+            }
+            Msg::FetchingEngine(event) => self.engine_update.progress(&event),
             Msg::EngineUpdated(done) => self.engine_updated(done),
-            Msg::Updating(event) => {
-                if let (Update::Fetching { percent, .. }, Event::Progress { done, total }) = (&mut self.update, event) {
-                    *percent = percent_of(done, total);
-                }
-            }
+            Msg::Updating(event) => self.update.progress(&event),
             Msg::UpdateStarted(Ok(())) => return Next::Quit,
             Msg::UpdateStarted(Err(why)) => {
                 self.notice = Some(first_line(&why));
-                if let Update::Fetching { to, .. } = &self.update {
-                    self.update = Update::Ready(to.clone());
-                }
+                self.update.failed();
             }
             Msg::Log(text) => {
                 if let Run::Failed { log, .. } = &mut self.run {
@@ -918,7 +962,7 @@ impl AppState {
     }
 
     /// The order the versions are shown in: the best fit, the others that fit, those that run well with
-    /// help from normal RAM, the slow ones and those that are too big, each from large to small.
+    /// help from normal RAM and those that are too big, each from large to small.
     pub fn version_order(&self, versions: &[Version]) -> Vec<usize> {
         let best = self.best_of(versions);
         let mut order: Vec<usize> = (0..versions.len()).collect();
@@ -927,8 +971,7 @@ impl AppState {
             _ if best == Some(i) => 0,
             Some(Fit::WithDrafter | Fit::Fits | Fit::Tight) | None => 1,
             Some(Fit::Shared) => 2,
-            Some(Fit::Slow) => 3,
-            Some(Fit::TooBig) => 4,
+            Some(Fit::TooBig) => 3,
         });
         order
     }
@@ -1004,6 +1047,17 @@ impl AppState {
         if m.missing || m.file.is_empty() {
             return None;
         }
+        let forecast = self.forecast_as_set(m);
+        // Auto takes a smaller context, or leaves the drafter out, until the model fits
+        let auto = m.ctx.is_none() && self.fit_alone_of(m).is_some_and(Fit::on_card);
+        match self.room().filter(|room| auto && forecast.mib > room.card) {
+            Some(room) => Some(Forecast { mib: room.avail(), estimate: true, grows: false, ..forecast }),
+            None => Some(forecast),
+        }
+    }
+
+    /// The same if nothing has to give way.
+    fn forecast_as_set(&self, m: &ModelInfo) -> Forecast {
         let drafter = m.drafter.is_some();
         let ctx = m.ctx.or(m.auto_ctx);
         let room = self.room().filter(|_| self.fit_alone_of(m) == Some(Fit::Shared));
@@ -1016,7 +1070,7 @@ impl AppState {
         });
         let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
         let tuned = tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false, ram_mib });
-        Some(taken.or(tuned).unwrap_or_else(|| {
+        taken.or(tuned).unwrap_or_else(|| {
             if let Some(room) = room {
                 // the engine fills the card up to the margin
                 let mib = room.card.saturating_sub(room.keep);
@@ -1029,7 +1083,7 @@ impl AppState {
                 grows: ctx.is_none(),
                 ram_mib,
             }
-        }))
+        })
     }
 
     pub fn is_downloading(&self) -> bool {
@@ -1437,16 +1491,18 @@ impl AppState {
     }
 
     pub fn update_engine(&mut self) {
-        if self.engine_update.is_none() {
-            self.engine_update = Some(0);
+        if let Update::Ready(to) = &self.engine_update {
+            self.engine_update = Update::Fetching { to: to.clone(), percent: 0 };
             self.send(Job::UpdateEngine);
         }
     }
 
     fn engine_updated(&mut self, done: Result<String, String>) {
-        self.engine_update = None;
+        match done {
+            Ok(_) => self.engine_update = Update::Newest,
+            Err(_) => self.engine_update.failed(),
+        }
         self.notice = Some(match done {
-            Ok(name) if self.engine.as_ref() == Some(&name) => "The engine is the newest there is.".into(),
             Ok(name) if matches!(self.run, Run::Running { .. }) => {
                 format!("The engine is now {}. It counts from the next start.", engine_words(&name))
             }
@@ -1457,30 +1513,30 @@ impl AppState {
 
     /// "Check for updates".
     pub fn press_look_for_update(&mut self) {
-        if self.update == Update::None {
+        if matches!(self.update, Update::Unknown | Update::Newest) {
             self.update = Update::Looking;
-            self.look_for_update();
+            self.send(Job::LookForUpdate);
         }
     }
 
-    fn looked(&mut self, found: Result<Option<Release>, String>) {
-        // ember also asks by itself when it opens; then only a newer version is worth a word
-        let asked = self.update == Update::Looking;
-        if asked {
-            self.update = Update::None;
-        }
-        match found {
-            Ok(Some(newer)) => self.update = Update::Ready(newer),
-            Ok(None) if asked => self.notice = Some("ember is up to date.".into()),
-            Err(why) if asked => self.notice = Some(format!("Could not look for updates: {}", first_line(&why))),
-            Ok(None) | Err(_) => {}
+    /// The same for the engine.
+    pub fn press_look_for_engine(&mut self) {
+        if matches!(self.engine_update, Update::Unknown | Update::Newest) {
+            self.engine_update = Update::Looking;
+            self.send(Job::LookForEngine);
         }
     }
 
     /// Why this model cannot be started now, if it cannot.
     pub fn cannot_start(&self, m: &ModelInfo) -> Option<String> {
         let room = self.room()?;
-        (self.fit_alone_of(m) == Some(Fit::TooBig)).then(|| hf::too_big(m.memory_bytes, m.experts, &room))
+        if self.fit_alone_of(m) == Some(Fit::TooBig) {
+            return Some(hf::too_big(m.memory_bytes, m.experts, &room));
+        }
+        // the model has room, but not with the context and the drafter that were chosen
+        let ctx = m.ctx.filter(|_| self.fit_alone_of(m).is_some_and(Fit::on_card))?;
+        let lacks = self.forecast(m)?.mib.checked_sub(room.card).filter(|mib| *mib > 0)?;
+        Some(run::too_much_beside(ctx, m.drafter.is_some(), &format!("{} GB are missing", gb(lacks))))
     }
 
     /// The contexts offered for a model: doublings up to what it was made for, and that itself.

@@ -59,7 +59,7 @@ ember pull AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_S --vision --draf
 
 `-u` searches for the words authors use for models with refusals removed (uncensored, abliterated, heretic).
 `files` says for each file whether it fits the GPU, is bigger but still good (a mixture of experts, with help from normal
-RAM), would be slow, or is too big for the PC. Downloads resume if interrupted and are checked
+RAM), or is too big for the PC. Downloads resume if interrupted and are checked
 against the repository's SHA-256. Set `HF_TOKEN` for gated repositories.
 
 ## Updating the engine

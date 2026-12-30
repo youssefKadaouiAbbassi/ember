@@ -731,7 +731,6 @@ fn files(repo: &str) -> Result<()> {
                 Some(hf::Fit::WithDrafter | hf::Fit::Fits) => "fits the GPU right now",
                 Some(hf::Fit::Tight) => "tight: leaves almost no GPU memory free",
                 Some(hf::Fit::Shared) => "good: bigger than the GPU, uses normal RAM too",
-                Some(hf::Fit::Slow) => "slow: part of it would run on the CPU",
                 Some(hf::Fit::TooBig) => "too big for the memory that is free right now",
             },
             models::Kind::Projector => "image projector (--vision)",

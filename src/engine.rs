@@ -3,6 +3,7 @@
 
 use crate::events::{Cancel, Event, Step};
 use crate::paths::{self, Config, EngineEntry};
+use crate::run::now_unix;
 use crate::{gpu, http};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
@@ -252,19 +253,67 @@ impl Default for InstallOpts {
     }
 }
 
+impl InstallOpts {
+    fn api(&self) -> String {
+        format!("https://api.github.com/repos/{}", self.repo)
+    }
+    fn backend(&self) -> String {
+        self.backend.clone().unwrap_or_else(|| gpu::backend().to_string())
+    }
+    /// The files of `release` for this system, and all it has.
+    fn pick(&self, release: &serde_json::Value) -> Option<(Picked, Vec<Asset>)> {
+        let assets = asset_list(release);
+        let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+        pick_assets(&names, Os::current(), &self.backend(), self.cuda.as_deref()).map(|p| (p, assets))
+    }
+    /// The newest release that has a build for this system.
+    fn newest(&self) -> Result<serde_json::Value> {
+        github_json(&format!("{}/releases?per_page=20", self.api()))?
+            .as_array()
+            .and_then(|list| list.iter().find(|r| self.pick(r).is_some()).cloned())
+            .ok_or_else(|| anyhow!("no recent release of {} has a {} build for this system", self.repo, self.backend()))
+    }
+}
+
+/// A build that is newer than the one in use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Newer {
+    pub tag: String,
+    /// The one in use is old enough to say so outside the settings. llama.cpp publishes dozens of builds
+    /// a day, so there is nearly always a newer one.
+    pub due: bool,
+}
+
+/// After this long a newer engine is proposed.
+const DUE_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// `b13805` is build 13805.
+fn build_number(tag: &str) -> Option<u32> {
+    tag.strip_prefix('b')?.parse().ok()
+}
+
+fn newer_than(engine: &EngineEntry, newest: &str, now: u64) -> Option<Newer> {
+    (build_number(newest)? > build_number(&engine.tag)?)
+        .then(|| Newer { tag: newest.to_string(), due: now.saturating_sub(engine.fetched_unix) >= DUE_SECONDS })
+}
+
+/// Asks GitHub for a build newer than the engine in use.
+pub fn newer(cfg: &Config) -> Result<Option<Newer>> {
+    let Some(engine) = cfg.engine.as_ref().and_then(|name| cfg.engines.get(name)) else { return Ok(None) };
+    if engine.source != DEFAULT_REPO {
+        bail!("this engine did not come from {DEFAULT_REPO}, so ember does not know what is newer");
+    }
+    let newest = InstallOpts::default().newest()?;
+    Ok(newer_than(engine, newest["tag_name"].as_str().unwrap_or_default(), now_unix()))
+}
+
 /// Download a build, unpack it, check that it runs and make it the active engine.
 pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<String> {
     // a start that was cancelled can still be unpacking when the next one gets here
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let api = format!("https://api.github.com/repos/{}", opts.repo);
-    let os = Os::current();
-    let backend = opts.backend.clone().unwrap_or_else(|| gpu::backend().to_string());
-    let pick = |rel: &serde_json::Value| {
-        let assets = asset_list(rel);
-        let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
-        pick_assets(&names, os, &backend, opts.cuda.as_deref()).map(|p| (p, assets))
-    };
+    let api = opts.api();
+    let backend = opts.backend();
 
     let mut tag = opts.tag.clone();
     if tag.is_none() && opts.stable {
@@ -280,13 +329,10 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
     }
     let release = match &tag {
         Some(t) => github_json(&format!("{api}/releases/tags/{t}"))?,
-        None => github_json(&format!("{api}/releases?per_page=20"))?
-            .as_array()
-            .and_then(|list| list.iter().find(|r| pick(r).is_some()).cloned())
-            .ok_or_else(|| anyhow!("no recent release of {} has a {backend} build for this system", opts.repo))?,
+        None => opts.newest()?,
     };
     let tag = release["tag_name"].as_str().unwrap_or("unknown").to_string();
-    let (picked, assets) = pick(&release).ok_or_else(|| {
+    let (picked, assets) = opts.pick(&release).ok_or_else(|| {
         anyhow!("release {tag} of {} has no {backend} build for this system (see `--backend`, `--cuda`)", opts.repo)
     })?;
     let owner = opts.repo.split('/').next().unwrap_or("");
@@ -328,7 +374,7 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
     }
     let server = find_file(&dir, server_file_name()).context("engine has no server binary")?;
     probe(&server)?;
-    let entry = EngineEntry { server, tag, source: opts.repo.clone() };
+    let entry = EngineEntry { server, tag, source: opts.repo.clone(), fetched_unix: now_unix() };
     *cfg = Config::update(|c| {
         c.engines.insert(name.clone(), entry);
         c.engine = Some(name.clone());
@@ -350,7 +396,8 @@ pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String
         paths::slug(&server.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy())
     });
     *cfg = Config::update(|c| {
-        c.engines.insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into() });
+        c.engines
+            .insert(name.clone(), EngineEntry { server, tag: "local".into(), source: "local".into(), fetched_unix: 0 });
         c.engine = Some(name.clone());
     })?;
     Ok(name)
@@ -394,10 +441,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_newer_build_is_found_and_proposed_once_the_one_in_use_is_a_week_old() {
+        let engine = EngineEntry {
+            server: PathBuf::new(),
+            tag: "b9999".into(),
+            source: DEFAULT_REPO.into(),
+            fetched_unix: 1_000_000,
+        };
+        let found = |tag: &str, days: u64| newer_than(&engine, tag, 1_000_000 + days * 86_400).map(|n| n.due);
+        assert_eq!(found("b9999", 30), None, "it was just updated");
+        assert_eq!(found("b9998", 30), None);
+        assert_eq!(found("b10000", 1), Some(false));
+        assert_eq!(found("b10000", 7), Some(true));
+        assert_eq!(found("v2.0.0", 30), None);
+    }
+
+    #[test]
     fn removing_an_engine_deletes_only_its_own_folder() {
         let home = std::env::temp_dir().join(format!("ember-remove-engine-{}", std::process::id()));
         paths::test_home::set(Some(home.clone()));
-        let entry = |server| EngineEntry { server, tag: "t".into(), source: "s".into() };
+        let entry = |server| EngineEntry { server, tag: "t".into(), source: "s".into(), fetched_unix: 0 };
         let own = paths::engines_dir().join("b1-cuda");
         std::fs::create_dir_all(&own).unwrap();
         let mut cfg = Config::update(|c| {

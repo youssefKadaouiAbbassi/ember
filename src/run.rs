@@ -46,18 +46,26 @@ pub struct Started {
 }
 
 impl Started {
-    /// That the chosen context and drafter pushed part of the model off the card.
-    fn left_out(&self) -> Option<String> {
+    /// That part of the model did not fit on the card, and what helps. `chosen`: somebody chose the context.
+    fn left_out(&self, chosen: bool) -> Option<String> {
         let (on_gpu, all) = self.layers.filter(|(on_gpu, all)| on_gpu < all)?;
         let drafts = self.settings.spec == Spec::Draft;
-        let (what, off) = if drafts { ("and the drafter do", ", switch the drafter off,") } else { ("does", "") };
-        Some(format!(
-            "A context of {}K {what} not fit on your GPU beside the model: {} of {all} layers were left out. \
-             Choose a smaller context{off} or take Auto.",
-            self.settings.ctx / 1024,
-            all - on_gpu
-        ))
+        let lacks = format!("{} of {all} layers were left out", all - on_gpu);
+        if chosen {
+            return Some(too_much_beside(self.settings.ctx, drafts, &lacks));
+        }
+        let off = if drafts { ", switch the drafter off" } else { "" };
+        Some(format!("Your GPU has no room for it now: {lacks}. Close other programs{off} or pick a smaller version."))
     }
+}
+
+/// That a chosen context, with the drafter when it `drafts`, has no room beside a model that has.
+pub fn too_much_beside(ctx: u32, drafts: bool, lacks: &str) -> String {
+    let (what, off) = if drafts { ("and the drafter do", ", switch the drafter off,") } else { ("does", "") };
+    format!(
+        "A context of {}K {what} not fit on your GPU beside the model: {lacks}. Choose a smaller context{off} or take Auto.",
+        ctx / 1024
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -330,9 +338,11 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         stop()?;
         attempt = next;
     };
-    // the model alone has room, so what was chosen beside it is too much
-    let chosen = req.ctx.or(m.ctx).is_some() && fit.is_some_and(Fit::on_card) && !req.force;
-    if let Some(why) = started.left_out().filter(|_| chosen) {
+    // a model that belongs on the card whole is many times slower otherwise; one of experts only when
+    // the context somebody chose is what pushed it off
+    let chosen = req.ctx.or(m.ctx).is_some();
+    let whole = (chosen || !meta.has_experts()) && fit.is_some_and(Fit::on_card);
+    if let Some(why) = started.left_out(chosen).filter(|_| whole && !req.force && req.extra.is_empty()) {
         stop()?;
         bail!(why);
     }

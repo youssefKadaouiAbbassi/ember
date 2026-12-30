@@ -97,6 +97,9 @@ pub struct EngineEntry {
     pub server: PathBuf,
     pub tag: String,
     pub source: String,
+    /// When it was downloaded. For one from before this was noted it counts from now.
+    #[serde(default = "crate::run::now_unix")]
+    pub fetched_unix: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

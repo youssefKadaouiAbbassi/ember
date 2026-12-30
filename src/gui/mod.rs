@@ -26,6 +26,8 @@ const SIZE: (f32, f32) = (900.0, 620.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 /// How often the card and the engine are read while the window shows them.
 const TICK: Duration = Duration::from_secs(2);
+/// How often ember looks for a newer ember and a newer engine while it is open.
+const LOOK: Duration = Duration::from_hours(6);
 
 /// The running app, for what happens outside a view: job results and the tray icon.
 static APP: OnceLock<AppHandle<AppState>> = OnceLock::new();
@@ -39,6 +41,11 @@ fn headless(args: &[String]) -> bool {
 /// A fresh reading is due `TICK` after the last one was asked for.
 pub fn tick_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|at| now.duration_since(at) >= TICK)
+}
+
+/// The same for updates.
+pub fn look_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= LOOK)
 }
 
 /// Carries out what the state decided.
@@ -113,11 +120,14 @@ fn poll(s: &mut AppState, _: f64, tx: &mut Tx) -> bool {
         s.ticks.asked = Some(now);
         s.now_unix = crate::run::now_unix();
         s.refresh();
-        s.look_for_update();
     } else if (tx.window_visible() || s.in_tray) && tick_due(s.ticks.asked, now) {
         s.ticks.asked = Some(now);
         // while only the tray icon shows, all that matters is whether the engine is still there
         if s.in_tray { s.watch() } else { s.tick() }
+    }
+    if look_due(s.ticks.looked, now) {
+        s.ticks.looked = Some(now);
+        s.look_for_updates();
     }
     tx.wake_after(TICK);
     // what a job finds arrives through `deliver`, which redraws by itself

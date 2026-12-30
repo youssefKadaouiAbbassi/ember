@@ -616,16 +616,15 @@ pub enum Fit {
     Tight,
     /// Bigger than the card, but made of experts: part of it waits in normal RAM and it stays fast.
     Shared,
-    /// Bigger than the card: part of it would be computed in normal RAM, which is slow.
-    Slow,
-    /// Bigger than the card and the free RAM together.
+    /// Bigger than the card, and normal RAM is no help: too little of it is free, or the model would be
+    /// many times slower there. It is not started.
     TooBig,
 }
 
 impl Fit {
     /// Worth offering: it answers at a good speed.
     pub fn runs_well(self) -> bool {
-        !matches!(self, Fit::Slow | Fit::TooBig)
+        self != Fit::TooBig
     }
     pub fn on_card(self) -> bool {
         matches!(self, Fit::WithDrafter | Fit::Fits | Fit::Tight)
@@ -717,17 +716,14 @@ pub fn fit(version: &Version, room: &Room) -> Fit {
 /// The same for the model without its drafter, from what it has in memory.
 pub fn fit_alone(size: u64, experts: bool, room: &Room) -> Fit {
     let alone = (size >> 20) + WORK_MIB;
-    let ram = if experts { room.ram_for(size) } else { room.over(size) };
     if room.over(size) == 0 {
         Fit::Fits
     } else if alone <= room.card {
         Fit::Tight
-    } else if ram > room.ram() {
-        Fit::TooBig
-    } else if experts {
+    } else if experts && room.ram_for(size) <= room.ram() {
         Fit::Shared
     } else {
-        Fit::Slow
+        Fit::TooBig
     }
 }
 
@@ -741,15 +737,7 @@ pub fn too_big(size: u64, experts: bool, room: &Room) -> String {
             "It needs about {needs} of free normal RAM, and you have {has}. Close other programs{limit} or pick a smaller version."
         );
     }
-    let ram = if room.ram > 0 {
-        format!(
-            " The rest would need {} of free normal RAM, and you have {}.",
-            gb(room.over(size) + RAM_KEPT_MIB),
-            gb(room.ram)
-        )
-    } else {
-        String::new()
-    };
+    let ram = if experts { "" } else { " Normal RAM is no help: this kind of model would be very slow there." };
     format!(
         "It needs about {}, and your GPU has {} for it.{ram} Close other programs{limit} or pick a smaller version.",
         gb((size >> 20) + WORK_MIB),
@@ -1040,7 +1028,7 @@ mod tests {
         let size = 21_713_462_944; // Qwen3.8-35B-A3B Q4_K_M
         let pc = |ram_gb: u64| Room { ram: ram_gb << 10, ..room(15_458) };
         assert_eq!(fit_alone(size, true, &pc(24)), Fit::Shared);
-        assert_eq!(fit_alone(size, false, &pc(24)), Fit::Slow);
+        assert_eq!(fit_alone(size, false, &pc(24)), Fit::TooBig, "it would crawl in normal RAM");
         assert_eq!(fit_alone(size, true, &pc(12)), Fit::Shared);
         assert_eq!(fit_alone(size, true, &pc(11)), Fit::TooBig, "it would take 7.6 GB and leave less than 4");
         assert_eq!(fit_alone(size, true, &pc(0)), Fit::TooBig, "a Mac, or not known");
@@ -1108,7 +1096,7 @@ mod tests {
         let free = 16380 - 922;
         assert_eq!(
             all.iter().map(|v| fit(v, &room(free))).collect::<Vec<_>>(),
-            [Fit::Slow, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
+            [Fit::TooBig, Fit::Tight, Fit::Fits, Fit::WithDrafter, Fit::WithDrafter, Fit::WithDrafter]
         );
         let best = |free| best_fit(&all, &room(free)).map(|i| all[i].label.as_str());
         assert_eq!(best(free), Some("IQ3_S"));

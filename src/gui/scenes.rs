@@ -1,7 +1,8 @@
 //! Fixed states of the window: what the screenshots show and what the view tests draw.
 
 use super::core::{Chosen, ModelInfo, Prefs};
-use super::state::{AppState, Dialog, Listing, Msg, Offer, Over, Page, Phase, Run, Transfer};
+use super::state::{AppState, Dialog, Listing, Msg, Offer, Over, Page, Phase, Run, Transfer, Update};
+use crate::engine::Newer;
 use crate::events::{Cancel, Step};
 use crate::gpu::Gpu;
 use crate::hf::{self, Pending, RepoFile};
@@ -435,7 +436,8 @@ fn settings_limit(s: &mut AppState) {
     s.prefs.vram_cap_mib = Some(8 << 10);
     s.prefs.safety_mib = 1024;
     s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true };
-    s.engine_update = Some(42);
+    s.update = Update::Newest;
+    s.engine_update = Update::Fetching { to: Newer { tag: "b13810".into(), due: true }, percent: 42 };
 }
 
 /// A model with a context and a drafter setting of its own.

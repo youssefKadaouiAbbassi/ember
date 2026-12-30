@@ -142,7 +142,15 @@ chosen context that pushed layers off the card although the model alone has room
 4060 Ti: limit 8 GB, Muse IQ3_S took 7.7 GB (32 of 53 layers, 3.5 tok/s) and Qwen4 IQ3_XXS 7.9 GB (16.8 tok/s); limit
 2 GB, Qwen4 refused; default context 128K, Muse with its drafter refused.
 
-Next is alpha.17: FLYX beside llama.cpp, `docs/superpowers/plans/2026-12-29-flyx-engine.md` (approved), with an engine row
+alpha.17 (branch `settings-icon`): `Fit::Slow` is gone. An ordinary model that is bigger than the free part of the card is
+`TooBig` and refused; after a load, `run::start` also stops one that left layers off the card (Auto too), unless `--force`
+or engine arguments were given. The window refuses a chosen context beforehand when `forecast` says it needs more than is
+free. Updates: `gui::LOOK` (6 h) sends `LookForUpdate` and `LookForEngine`; both live in `state::Update<T>`.
+`engine::newer` compares build numbers; `EngineEntry::fetched_unix` decides when the title bar proposes one (7 days,
+because llama.cpp publishes dozens of builds a day). Old engines stay on the disk (870 MB each with CUDA).
+The gear is `GEAR` in `src/gui/view.rs`: Rune has no gear with teeth.
+
+Next is alpha.18: FLYX beside llama.cpp, `docs/superpowers/plans/2026-12-29-flyx-engine.md` (approved), with an engine row
 on the settings page and in the menu of a model.
 
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.

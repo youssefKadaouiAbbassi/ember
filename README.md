@@ -49,7 +49,7 @@ Start.
 
 ## Features
 
-- **Knows what fits.** ember reads your GPU memory, hides the versions of a model that would be slow and marks the best one.
+- **Knows what fits.** ember reads your GPU memory, hides the versions of a model that do not fit and marks the best one.
 - **Runs some models bigger than your GPU.** Models made of "experts" (MoE) can keep part of themselves in normal RAM and
   stay fast. ember sees which ones can, tells you before you download, and sets it up by itself.
 - **Fast without setup.** It guesses text that is already in the chat, and uses a small helper model (a drafter) where

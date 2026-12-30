@@ -171,7 +171,6 @@ fn leaves(s: &AppState, version: &Version, drafter: bool, k: &Kit) -> Option<(St
     let (fit, free) = (s.fit_of(version)?, s.card_free_mib()?);
     Some(match (fit, free.checked_sub(AppState::version_mib(version, drafter))) {
         (Fit::Shared, _) => ("good, uses RAM".into(), k.c.text_base),
-        (Fit::Slow, _) => ("slow".into(), k.c.text_muted),
         (Fit::TooBig, _) => ("too big".into(), k.c.text_muted),
         // only the chosen one, with its drafter switched on by hand
         (Fit::WithDrafter | Fit::Fits | Fit::Tight, None) => ("too much".into(), k.c.danger.fg),
@@ -257,10 +256,6 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
             line("Bigger than your GPU, but made for this: it should still be fast.".into()),
             line(format!("Uses your GPU and about {} GB of normal RAM.", gb(room.ram_for(version.in_memory()))))
                 .color(k.c.text_muted),
-        ],
-        (Some(Fit::Slow), _) => vec![
-            line("Slow: part of it would run in normal RAM.".into()).color(k.c.danger.fg),
-            line("Pick a smaller version.".into()).color(k.c.text_muted),
         ],
         (Some(Fit::TooBig), Some(room)) => vec![
             line("Too big for the memory that is free right now.".into()).color(k.c.danger.fg),

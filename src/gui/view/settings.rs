@@ -1,11 +1,11 @@
 //! The settings page: what counts for all models, the graphics card, and ember itself.
 
 use super::group::{button, contexts, figures, heading, panel, quiet, rows, segments, setting};
-use super::update_button;
+use super::{update_button, update_engine_button};
 use crate::gui::state::{AppState, Update, engine_words, gb};
 use crate::paths::Defaults;
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{ButtonVariant, Kit, SegmentedControl, Slider, Switch};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Slider, Switch};
 
 /// The contexts offered as the default for all models. A model made for less gets what it can.
 const CONTEXTS: [u32; 4] = [16_384, 32_768, 65_536, 131_072];
@@ -98,23 +98,39 @@ fn kept(s: &AppState, k: &Kit) -> El {
 }
 
 fn version(s: &AppState, k: &Kit) -> El {
-    let control = match &s.update {
+    let control = update_control(&s.update, |newer| update_button(s, newer), AppState::press_look_for_update);
+    let now = known(env!("CARGO_PKG_VERSION"), &s.update);
+    setting("Version", Some(&now), control.build(k).key("check-update"), k)
+}
+
+/// The button for a newer version: to look for one, and to take it once there is one.
+fn update_control<T>(update: &Update<T>, take: impl Fn(&T) -> Button, look: fn(&mut AppState)) -> Button {
+    match update {
+        Update::Unknown | Update::Newest => button("Check for updates", ButtonVariant::Neutral).on_press(look),
         Update::Looking => button("Checking", ButtonVariant::Neutral).disabled(true),
-        Update::None => button("Check for updates", ButtonVariant::Neutral).on_press(AppState::press_look_for_update),
-        Update::Ready(newer) => update_button(s, newer),
+        Update::Ready(newer) => take(newer),
         Update::Fetching { percent, .. } => {
             button(&format!("Updating, {percent}%"), ButtonVariant::Neutral).disabled(true)
         }
-    };
-    setting("Version", Some(env!("CARGO_PKG_VERSION")), control.build(k).key("check-update"), k)
+    }
+}
+
+/// The version in use, and that it is the newest when that is known.
+fn known<T>(version: &str, update: &Update<T>) -> String {
+    let newest = if matches!(update, Update::Newest) { ", the newest" } else { "" };
+    format!("{version}{newest}")
 }
 
 fn engine(s: &AppState, k: &Kit) -> El {
-    let now = s.engine.as_deref().map_or_else(|| "Fetched with the first start".to_string(), engine_words);
-    let control = match s.engine_update {
-        Some(percent) => button(&format!("Updating, {percent}%"), ButtonVariant::Neutral).disabled(true),
-        None => button("Update", ButtonVariant::Neutral).on_press(AppState::update_engine),
+    let Some(engine) = s.engine.as_deref() else {
+        return setting("Engine", Some("Fetched with the first start"), el(), k);
     };
+    let control = update_control(
+        &s.engine_update,
+        |newer| update_engine_button(&format!("Update to {}", newer.tag)),
+        AppState::press_look_for_engine,
+    );
+    let now = known(&engine_words(engine), &s.engine_update);
     setting("Engine", Some(&now), control.build(k).key("update-engine"), k)
 }
 

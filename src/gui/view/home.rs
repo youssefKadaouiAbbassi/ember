@@ -5,7 +5,7 @@ use super::{choose_file, look, open_add, picker, transfer};
 use crate::events::Step;
 use crate::gui::core::ModelInfo;
 use crate::gui::state::{AppState, Pace, Run, gb};
-use crate::hf::{self, Fit};
+use crate::hf;
 use rune::{Align, El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Progress};
 use rune_theme_opencode::icons;
@@ -140,12 +140,7 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
             if let Some(left) = free.checked_sub(f.mib) {
                 return format!(", leaves {} GB free", gb(left));
             }
-            let then = match s.fit_alone_of(m) {
-                Some(Fit::Slow) => ": it would be slow",
-                Some(fit) if fit.on_card() && m.ctx.is_some() => ". Choose a smaller context, or Auto",
-                _ => "",
-            };
-            format!(", {} GB more than is free{then}", gb(f.mib - free))
+            format!(", {} GB more than is free", gb(f.mib - free))
         });
         format!("Uses about {} GB of GPU memory{guess}{after}", gb(f.mib))
     });

@@ -2,7 +2,8 @@
 
 use super::core::{Chosen, Core, ModelInfo, Own, Prefs, Reading, RealCore, Snapshot};
 use super::jobs::run_job;
-use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Pace, Page, Phase, Run, Update};
+use super::state::{AppState, Dialog, Forecast, Job, Listing, Msg, Next, Over, Pace, Page, Phase, Run, Taken, Update};
+use crate::engine::Newer;
 use crate::events::{Cancel, Event, Step};
 use crate::gpu::Gpu;
 use crate::hf::{Fit, Pending, RepoFile, Version};
@@ -659,6 +660,9 @@ impl Core for FakeCore {
     fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
         self.call(format!("prefs {:?}", prefs.vram_cap_mib));
         Ok(())
+    }
+    fn newer_engine(&self) -> Result<Option<Newer>> {
+        Ok(Some(Newer { tag: "b2".into(), due: true }))
     }
     fn update_engine(&self, on: &dyn Fn(Event)) -> Result<String> {
         on(Event::Progress { done: 1, total: 2 });
@@ -1507,7 +1511,7 @@ fn a_pasted_model_lists_its_versions_with_the_best_fit_chosen() {
     let (s, _, _) = listed(REPO);
     assert_eq!(chosen(&s), "IQ3_S");
     let fits: Vec<_> = offered().iter().map(|v| s.fit_of(v).unwrap()).collect();
-    assert_eq!(fits, [Fit::Slow, Fit::Fits, Fit::WithDrafter]);
+    assert_eq!(fits, [Fit::TooBig, Fit::Fits, Fit::WithDrafter]);
 }
 
 #[test]
@@ -1790,7 +1794,7 @@ fn the_download_page_lists_marks_ticks_and_downloads() {
     assert!(rt.find("version:Q8_0").is_none(), "too big, so only under All");
     rt.click("show:all");
     rt.frame(0.5 / 60.0);
-    assert_shows(&rt, "slow");
+    assert_shows(&rt, "too big");
     assert!(rect(&rt, "version:IQ3_S")[1] < rect(&rt, "version:Q8_0")[1], "the best fit comes first");
     rt.click("with:images");
     rt.frame(1.0 / 60.0);
@@ -1814,7 +1818,7 @@ fn a_model_of_experts_bigger_than_the_card_is_offered_and_explained() {
     offer.all = true;
     rt.invalidate();
     rt.frame(2.0 / 60.0);
-    assert_shows(&rt, "Slow: part of it would run in normal RAM.");
+    assert_shows(&rt, "Too big for the memory that is free right now.");
 }
 
 #[test]
@@ -1832,7 +1836,7 @@ fn the_main_screen_says_what_to_expect_of_a_model() {
         s.models[1].last_tps = None;
         s.ram_mib = 6 << 10;
     });
-    says("GB more than is free: it would be slow", &|s| {
+    says("Normal RAM is no help: this kind of model would be very slow there.", &|s| {
         s.models[1].experts = false;
         s.ram_mib = 20 << 10;
     });
@@ -2205,7 +2209,57 @@ fn the_settings_page_changes_what_counts_for_all_models() {
     assert_eq!(rt.take_path_requests().len(), 1);
     rt.click("update-engine");
     rt.click("check-update");
-    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine, Job::LookForUpdate]));
+    assert!(matches!(&jobs.take()[..], [Job::LookForEngine, Job::LookForUpdate]));
+}
+
+/// The owner on 2026-12-30: "The engine part still shows update even tho it was just updated".
+#[test]
+fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
+    let (mut s, jobs, now) = app();
+    s.engine = Some("b1-cuda".into());
+    let mut rt = window(s);
+    let show = |rt: &mut Runtime<AppState>, page, msg| {
+        rt.state.show_page(page);
+        rt.state.apply(msg, now);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    };
+    let newer = |due| Msg::EngineLooked(Ok(Some(Newer { tag: "b2".into(), due })));
+    // most days there is a newer build: only the settings say so, until the one in use is old
+    show(&mut rt, Page::Home, newer(false));
+    assert!(rt.find("update-engine").is_none());
+    show(&mut rt, Page::Settings, newer(false));
+    assert_shows(&rt, "Update to b2");
+    show(&mut rt, Page::Home, newer(true));
+    rt.click("update-engine");
+    rt.state.update_engine();
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine]));
+    show(&mut rt, Page::Home, Msg::FetchingEngine(Event::Progress { done: 1, total: 2 }));
+    assert_shows(&rt, "Updating engine, 50%");
+    // a look that ends meanwhile changes nothing
+    show(&mut rt, Page::Settings, newer(true));
+    assert_shows(&rt, "Updating, 50%");
+    show(&mut rt, Page::Settings, Msg::EngineUpdated(Err("offline".into())));
+    assert_shows(&rt, "Update to b2");
+    rt.state.engine = Some("b2-cuda".into());
+    show(&mut rt, Page::Settings, Msg::EngineUpdated(Ok("b2-cuda".into())));
+    assert_shows(&rt, "llama.cpp b2, the newest");
+    assert_shows(&rt, "Check for updates");
+}
+
+#[test]
+fn ember_looks_for_updates_every_few_hours_but_not_while_it_updates_itself() {
+    let (mut s, jobs, now) = app();
+    let hours = |n| Some(now + Duration::from_hours(n));
+    assert!(super::look_due(None, now) && !super::look_due(Some(now), hours(5).unwrap()));
+    assert!(super::look_due(Some(now), hours(6).unwrap()));
+    s.look_for_updates();
+    assert!(matches!(&jobs.take()[..], [Job::LookForUpdate, Job::LookForEngine]));
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    s.press_update();
+    jobs.take();
+    s.look_for_updates();
+    assert!(matches!(&jobs.take()[..], [Job::LookForEngine]));
 }
 
 #[test]
@@ -2223,7 +2277,8 @@ fn only_a_look_that_was_asked_for_says_that_there_is_nothing_newer() {
 fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
     let (mut s, jobs, _) = app();
     let mut rt = window({
-        s.ram_mib = 2_000;
+        // plenty of normal RAM, which an ordinary model cannot make use of
+        s.ram_mib = 64_000;
         s.prefs.vram_cap_mib = Some(4 << 10);
         s
     });
@@ -2237,6 +2292,23 @@ fn a_model_with_no_room_cannot_be_started_and_the_window_says_why() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert!(!is_disabled(&rt, "start:A"));
+}
+
+/// The owner on 2026-12-30: "I can still start even when I don't have enough vram".
+#[test]
+fn a_chosen_context_that_needs_more_than_is_free_cannot_be_started() {
+    let (mut s, _, _) = app();
+    let m = |ctx| ModelInfo { ctx, measured_mib: None, auto_ctx: None, ..info("A") };
+    s.taken = vec![Taken { model: "A".into(), drafter: true, ctx: 65_536, mib: 14_800, context_mib: 1_000 }];
+    assert_eq!(s.cannot_start(&m(Some(32_768))), None);
+    let why = s.cannot_start(&m(Some(262_144))).unwrap();
+    assert!(why.contains("256K and the drafter do not fit") && why.contains("GB are missing"), "{why}");
+    // Auto gives way by itself, so nothing is said to be missing
+    s.gpu = Some(card(2_500));
+    s.taken[0].mib = 15_000;
+    assert_eq!(s.cannot_start(&m(None)), None);
+    let free = s.card_free_mib().unwrap();
+    assert!(s.forecast(&m(None)).unwrap().mib < free);
 }
 
 #[test]
@@ -2263,7 +2335,7 @@ fn a_running_model_is_not_stopped_for_a_start_that_would_be_refused() {
     s.press_restart();
     assert!(jobs.is_empty() && matches!(s.run, Run::Running { .. }));
     let why = s.notice.unwrap();
-    assert!(why.contains("keeps running") && why.contains("of free normal RAM, and you have 2.0 GB"), "{why}");
+    assert!(why.contains("keeps running") && why.contains("and your GPU has 4.0 GB for it"), "{why}");
 }
 
 #[test]

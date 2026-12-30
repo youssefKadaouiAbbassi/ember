@@ -21,9 +21,12 @@ hardware and checks it: CUDA for NVIDIA (about 660 MB), Vulkan for AMD and Intel
 
 ## Updates
 
-When ember opens it asks GitHub whether there is a newer version and shows an "Update to ..." button if so. It installs
-only when you press it (or run `ember update`), checks the download first, and keeps models and settings. A model that is
-running goes on running. Nothing looks for updates while ember is closed.
+When ember opens, and every six hours while it is open, it asks GitHub whether there is a newer version and shows an
+"Update to ..." button if so. It installs only when you press it (or run `ember update`), checks the download first, and
+keeps models and settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
+
+It looks for a newer engine too. Settings offers it at once; the top of the window does when your engine is a week old,
+because llama.cpp publishes new builds many times a day.
 
 ## Remove it
 
