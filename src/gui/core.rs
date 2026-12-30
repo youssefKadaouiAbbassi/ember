@@ -388,15 +388,13 @@ impl Core for RealCore {
     }
 
     fn link_opencode(&self, running: &State) -> Result<Option<String>> {
-        let Some(done) = opencode::link(running)?.filter(|done| done.changed) else { return Ok(None) };
-        let mut words = format!(
+        if !opencode::link(running)?.is_some_and(|done| done.changed) {
+            return Ok(None);
+        }
+        Ok(Some(format!(
             "{} is in opencode now. Use it with the \"ember\" agent, which asks before it runs or edits anything.",
             running.model
-        );
-        if done.lost_comments {
-            words += " Comments in opencode's config are only in the copy next to it now.";
-        }
-        Ok(Some(words))
+        )))
     }
 
     fn log_tail(&self, lines: usize) -> String {

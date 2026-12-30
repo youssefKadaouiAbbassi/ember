@@ -6,9 +6,9 @@ use crate::models::{self, Kind};
 use crate::paths::{self, Config, ModelEntry};
 use crate::{gguf, http};
 use anyhow::{Context, Result, anyhow, bail};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const HUB: &str = "https://huggingface.co";
@@ -330,21 +330,11 @@ pub fn select<'a>(files: &'a [RepoFile], quant: Option<&str>, file: Option<&str>
 }
 
 /// A path inside a repository as it goes into a URL.
-fn url_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            // writing to a String cannot fail
-            write!(out, "%{byte:02X}").ok();
-        }
-    }
-    out
-}
+/// What stays as it is in the path of an address.
+const IN_A_PATH: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'/');
 
 fn url_of(repo: &str, f: &RepoFile) -> String {
-    format!("{HUB}/{repo}/resolve/main/{}?download=true", url_path(&f.path))
+    format!("{HUB}/{repo}/resolve/main/{}?download=true", utf8_percent_encode(&f.path, IN_A_PATH))
 }
 
 pub fn dest_of(f: &RepoFile, dir: &Path) -> PathBuf {
@@ -463,23 +453,6 @@ pub struct Link {
     pub file: Option<String>,
 }
 
-fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
-        if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Reads a Hugging Face link (to a model, its file list or one file) or a plain `owner/name`.
 /// The error says what is wrong in words for the person who pasted it.
 pub fn parse_link(text: &str) -> Result<Link, String> {
@@ -509,7 +482,9 @@ pub fn parse_link(text: &str) -> Result<Link, String> {
         return Err(WANTED.into());
     }
     let file = match rest {
-        ["blob" | "resolve" | "raw", _, file @ ..] if !file.is_empty() => Some(percent_decoded(&file.join("/"))),
+        ["blob" | "resolve" | "raw", _, file @ ..] if !file.is_empty() => {
+            Some(percent_decode_str(&file.join("/")).decode_utf8_lossy().into_owned())
+        }
         _ => None,
     };
     Ok(Link { repo: format!("{owner}/{name}"), file: file.filter(|f| f.to_lowercase().ends_with(".gguf")) })
@@ -1127,7 +1102,7 @@ mod tests {
     fn a_file_name_that_would_leave_the_folder_is_dropped() {
         let tree = json!([{"type": "file", "path": "..\\..\\x.gguf", "size": 1}, {"type": "file", "path": "C:x.gguf", "size": 1}]);
         assert_eq!(parse_tree(&tree), []);
-        assert_eq!(url_path("a b/ü#1.gguf"), "a%20b/%C3%BC%231.gguf");
+        assert_eq!(utf8_percent_encode("a b/ü#1.gguf", IN_A_PATH).to_string(), "a%20b/%C3%BC%231.gguf");
     }
 
     #[test]

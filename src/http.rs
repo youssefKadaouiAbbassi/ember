@@ -9,16 +9,14 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig};
 
 fn builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent("ember")
         .timeout_connect(Some(Duration::from_secs(20)))
-        .tls_config(
-            TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build(),
-        )
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
 }
 
 /// For API calls: the whole exchange must finish within `secs`.

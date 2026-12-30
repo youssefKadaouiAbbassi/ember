@@ -12,7 +12,7 @@ ember opencode --default  also make "ember" the agent opencode opens with
 ember opencode --remove   take ember's entries out again
 ```
 
-It adds two things to opencode's global config and leaves everything else in it alone (the previous file is
+It adds two things to opencode's global config and leaves everything else in it alone, comments too (the previous file is
 kept next to it as `*.before-ember`): a provider `ember` pointing at the local server, and an agent `ember` that
 uses the running model and **asks before running a command, editing a file, fetching a URL or leaving the
 project folder**. Other agents keep their own rules, so use the `ember` agent with this model.

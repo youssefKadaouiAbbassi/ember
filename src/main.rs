@@ -692,9 +692,6 @@ fn opencode_cmd(
     let link = opencode::Link::to(&st);
     let done = opencode::write(&opencode::Change::Link { link: &link, format, default }, config_dir)?;
     out!("opencode is set up: {}", done.path.display());
-    if done.lost_comments {
-        out!("  (comments in that file were dropped; the original is next to it as *.before-ember)");
-    }
     out!("  agent \"ember\" uses model ember/{} and asks before running commands or editing files.", st.alias);
     // opencode 1.x can be told which agent to open; 2.x opens its default agent
     let agent_flag = format == opencode::Format::V1;

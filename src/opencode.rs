@@ -3,61 +3,10 @@
 
 use crate::paths::{self, State};
 use anyhow::{Context, Result, bail};
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-
-/// Remove `//` and `/* */` comments and trailing commas, leaving strings untouched.
-pub fn strip_jsonc(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    let (mut in_str, mut escaped) = (false, false);
-    while let Some(c) = chars.next() {
-        if in_str {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_str = true;
-                out.push(c);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut prev = ' ';
-                for n in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-            }
-            '}' | ']' => {
-                let trimmed = out.trim_end().len();
-                if out[..trimmed].ends_with(',') {
-                    out.replace_range(trimmed - 1..trimmed, "");
-                }
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
 
 pub struct Link<'a> {
     pub alias: &'a str,
@@ -320,8 +269,6 @@ pub enum Change<'a> {
 
 pub struct Written {
     pub path: PathBuf,
-    /// The file had comments, which are only in the backup next to it now.
-    pub lost_comments: bool,
     /// False: everything was in place already and nothing was written.
     pub changed: bool,
 }
@@ -335,47 +282,90 @@ pub fn link(running: &State) -> Result<Option<Written>> {
 /// Apply a change to the global opencode config.
 pub fn write(change: &Change, dir: Option<PathBuf>) -> Result<Written> {
     let path = config_path(&dir.unwrap_or_else(config_dir));
-    let (root, lost_comments, text) = match std::fs::read_to_string(&path) {
-        Ok(text) if !text.trim().is_empty() => {
-            let (value, lost) = if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                (v, false)
-            } else {
-                let v = serde_json::from_str(&strip_jsonc(&text))
-                    .with_context(|| format!("{} is not valid JSON; fix it or move it away first", path.display()))?;
-                (v, text.contains("//") || text.contains("/*"))
-            };
-            (value, lost, Some(text))
-        }
-        Ok(_) => (json!({}), false, None),
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => (json!({}), false, None),
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(why) => {
             return Err(why).with_context(|| format!("cannot read {}; it was left as it is", path.display()));
         }
     };
-    let before = root.clone();
+    let file = CstRootNode::parse(&text, &JSONC)
+        .with_context(|| format!("{} is not valid JSON; fix it or move it away first", path.display()))?;
+    let before = file.to_serde_value().unwrap_or_else(|| json!({}));
     let updated = match change {
         Change::Link { link, format, default } => {
-            let mut v = merge(root, link, *format)?;
+            let mut v = merge(before.clone(), link, *format)?;
             if *default {
                 v["default_agent"] = json!("ember");
             }
             v
         }
-        Change::Remove => unmerge(root),
+        Change::Remove => unmerge(before.clone()),
     };
     if updated == before {
-        return Ok(Written { path, lost_comments: false, changed: false });
+        return Ok(Written { path, changed: false });
+    }
+    if let (Some(old), Some(new)) = (before.as_object(), updated.as_object()) {
+        rewrite(&file.object_value_or_set(), old, new);
+    }
+    if file.to_serde_value().as_ref() != Some(&updated) {
+        bail!("{} has an entry twice; remove one of them first", path.display());
     }
     // a file ember wrote before is not the user's own: it must not replace their backup
     let mut backup = path.clone().into_os_string();
     backup.push(".before-ember");
-    if let Some(text) = text
-        && (lost_comments || (!Path::new(&backup).exists() && !take_out(&mut before.clone())))
-    {
+    if !text.is_empty() && !Path::new(&backup).exists() && !take_out(&mut before.clone()) {
         std::fs::write(&backup, &text).with_context(|| format!("cannot back up {}", path.display()))?;
     }
-    paths::save_json(&path, &updated)?;
-    Ok(Written { path, lost_comments, changed: true })
+    paths::save_text(&path, &file.to_string())?;
+    Ok(Written { path, changed: true })
+}
+
+/// JSON as opencode reads it: with comments and trailing commas.
+const JSONC: ParseOptions = ParseOptions {
+    allow_comments: true,
+    allow_trailing_commas: true,
+    allow_loose_object_property_names: false,
+    allow_missing_commas: false,
+    allow_single_quoted_strings: false,
+    allow_hexadecimal_numbers: false,
+    allow_unary_plus_numbers: false,
+    allow_bare_decimal_point_numbers: false,
+    allow_non_finite_numbers: false,
+    allow_extended_string_escapes: false,
+};
+
+/// Changes only what differs between `old`, which is what the file holds, and `new`: the comments and the
+/// layout around everything else stay.
+fn rewrite(file: &CstObject, old: &Map<String, Value>, new: &Map<String, Value>) {
+    for key in old.keys().filter(|key| !new.contains_key(*key)) {
+        if let Some(entry) = file.get(key) {
+            entry.remove();
+        }
+    }
+    for (key, value) in new {
+        match (file.get(key), old.get(key)) {
+            (Some(_), Some(was)) if was == value => {}
+            (Some(entry), was) => match (entry.object_value(), was.and_then(Value::as_object), value.as_object()) {
+                (Some(inner), Some(old), Some(new)) => rewrite(&inner, old, new),
+                _ => entry.set_value(as_input(value)),
+            },
+            (None, _) => {
+                file.append(key, as_input(value));
+            }
+        }
+    }
+}
+
+fn as_input(value: &Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(yes) => CstInputValue::Bool(*yes),
+        Value::Number(number) => CstInputValue::Number(number.to_string()),
+        Value::String(text) => CstInputValue::String(text.clone()),
+        Value::Array(all) => CstInputValue::Array(all.iter().map(as_input).collect()),
+        Value::Object(all) => CstInputValue::Object(all.iter().map(|(k, v)| (k.clone(), as_input(v))).collect()),
+    }
 }
 
 #[cfg(test)]
@@ -424,19 +414,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// As the owner of a commented file sees it: only ember's own entries come and go.
     #[test]
-    fn strips_comments_and_trailing_commas_but_not_string_content() {
-        let src = r#"{
+    fn comments_and_layout_stay_when_ember_comes_and_goes() {
+        let dir = std::env::temp_dir().join(format!("ember-opencode-comments-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opencode.jsonc");
+        let own = r#"{
+  "$schema": "https://opencode.ai/config.json",
   // default model
   "model": "anthropic/claude", /* inline */
   "url": "http://x/y", "glob": "a/*b*/c", "q": "say \"hi\" // not a comment",
+  "provider": {
+    // from work
+    "acme": { "name": "Acme" },
+  },
   "list": [1, 2, ],
-}"#;
-        let v: Value = serde_json::from_str(&strip_jsonc(src)).unwrap();
-        assert_eq!(v["url"], "http://x/y");
-        assert_eq!(v["glob"], "a/*b*/c");
-        assert_eq!(v["q"], "say \"hi\" // not a comment");
-        assert_eq!(v["list"], json!([1, 2]));
+}
+"#;
+        std::fs::write(&file, own).unwrap();
+        let link = |alias| {
+            let link = Link { alias, ..LINK };
+            write(&Change::Link { link: &link, format: Format::V1, default: true }, Some(dir.clone())).unwrap()
+        };
+        assert!(link("one").changed && !link("one").changed && link("two").changed);
+        let linked = std::fs::read_to_string(&file).unwrap();
+        for kept in ["// default model", "/* inline */", "// from work", "\"list\": [1, 2, ]", "// not a comment"] {
+            assert!(linked.contains(kept), "{kept} is gone:\n{linked}");
+        }
+        assert!(linked.contains("\"model\": \"ember/two\"") && !linked.contains("ember/one"), "{linked}");
+        write(&Change::Remove, Some(dir.clone())).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+        assert_eq!(std::fs::read_to_string(dir.join("opencode.jsonc.before-ember")).unwrap(), own);
+
+        // two entries of one name: which one counts is not ember's to say
+        let twice = r#"{ "provider": { "a": {} }, "provider": { "b": {} } }"#;
+        std::fs::write(&file, twice).unwrap();
+        let add = Change::Link { link: &LINK, format: Format::V1, default: false };
+        assert!(write(&add, Some(dir.clone())).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), twice);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -531,7 +548,7 @@ mod tests {
             write(&Change::Link { link: &link, format: Format::V1, default: false }, Some(dir.clone())).unwrap()
         };
         let first = link("one");
-        assert!(first.changed && first.lost_comments);
+        assert!(first.changed);
         assert!(!link("one").changed);
         assert!(link("two").changed);
         let backup = std::fs::read_to_string(dir.join("opencode.json.before-ember")).unwrap();

@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub fn user_home() -> PathBuf {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    PathBuf::from(std::env::var_os(var).unwrap_or_else(|| ".".into()))
+    std::env::home_dir().unwrap_or_else(|| ".".into())
 }
 
 /// Lets a test point ember at a folder of its own without touching the process environment,
@@ -313,15 +312,18 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    save_text(path, &serde_json::to_string_pretty(value)?)
+}
+
 /// Write through a temporary file so a crash never leaves a half-written file. A link stays a
 /// link, and who may read the file stays as it was.
-pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub fn save_text(path: &Path, text: &str) -> Result<()> {
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(value)?;
     // on the disk before it gets its name: a power cut must not leave an empty file
     File::create(&tmp)
         .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all()))

@@ -11,13 +11,17 @@ description = "Start, stop, tune and download local LLMs on your own GPU (drives
 anyhow = "1.0.105"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
-flate2 = "1.1.11"
+flate2 = "1.2.0"
+# opencode's config may hold comments, which stay where they are
+jsonc-parser = { version = "0.35.0", features = ["cst", "serde_json"] }
+nvml-wrapper = "0.13.0"
+percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tar = "0.4.47"
-ureq = { version = "3.6.0", default-features = false, features = ["json", "native-tls"] }
+ureq = { version = "3.6.1", default-features = false, features = ["json", "platform-verifier", "rustls"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 # The window. Rune is pre-release and has no crates.io version: both crates are pinned to one git revision
 # (checked on 2026-12-24); bumping it is a deliberate change with the screenshots as the check.
@@ -30,10 +34,6 @@ semver = "1.0.28"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"
-
-# Linux distributions ship different OpenSSL versions: the program brings its own.
-[target.'cfg(target_os = "linux")'.dependencies]
-native-tls = { version = "0.2.18", features = ["vendored"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = [

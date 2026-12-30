@@ -1,8 +1,9 @@
-//! GPU memory readings. An NVIDIA card is read with nvidia-smi, which ships with its driver; a Mac
+//! GPU memory readings. An NVIDIA card is read through its driver; a Mac
 //! shares its memory with the GPU; any other card is read by asking the engine. On Windows also
 //! the "shared" memory a process spilled into when the card ran out.
 
 use crate::paths::Config;
+use nvml_wrapper::{Nvml, error::NvmlError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -43,21 +44,6 @@ impl Gpu {
     }
 }
 
-/// Parses one line of `nvidia-smi --query-gpu=name,memory.total,memory.used,driver_version
-/// --format=csv,noheader,nounits`.
-pub fn parse_smi(line: &str) -> Option<Gpu> {
-    let f: Vec<&str> = line.trim().split(',').map(str::trim).collect();
-    if f.len() < 4 {
-        return None;
-    }
-    Some(Gpu {
-        name: f[0].to_string(),
-        total_mib: f[1].parse().ok()?,
-        used_mib: f[2].parse().ok()?,
-        driver: f[3].to_string(),
-    })
-}
-
 /// The GPU models run on. `index` counts NVIDIA cards. None when nothing can tell.
 pub fn query(index: u32) -> Option<Gpu> {
     query_since(index, Duration::ZERO)
@@ -90,17 +76,30 @@ pub fn backend() -> &'static str {
     }
 }
 
-/// None when there is no NVIDIA card or nvidia-smi cannot be run.
+/// None when there is no NVIDIA card or its driver does not answer.
 fn nvidia(index: u32) -> Option<Gpu> {
-    let out = crate::proc::command("nvidia-smi")
-        .args(["--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits"])
-        .arg(format!("--id={index}"))
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    static DRIVER: Mutex<Option<Nvml>> = Mutex::new(None);
+    let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+    if driver.is_none() {
+        *driver = Nvml::init().ok();
     }
-    parse_smi(String::from_utf8_lossy(&out.stdout).lines().next()?)
+    let gpu = read_nvidia(driver.as_ref()?, index).ok();
+    if gpu.is_none() {
+        // the driver may have been updated meanwhile: the next reading opens it anew
+        *driver = None;
+    }
+    gpu
+}
+
+fn read_nvidia(driver: &Nvml, index: u32) -> Result<Gpu, NvmlError> {
+    let card = driver.device_by_index(index)?;
+    let memory = card.memory_info()?;
+    Ok(Gpu {
+        name: card.name()?,
+        total_mib: memory.total >> 20,
+        used_mib: memory.used >> 20,
+        driver: driver.sys_driver_version()?,
+    })
 }
 
 /// The memory of a Mac, which its GPU shares. What the GPU may not have counts as in use.
@@ -323,14 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_nvidia_smi_csv() {
-        let g = parse_smi("NVIDIA GeForce RTX 4080 SUPER, 16376, 1432, 620.85\r\n").unwrap();
-        assert_eq!((g.total_mib, g.used_mib), (16376, 1432));
-        assert_eq!(g.name, "NVIDIA GeForce RTX 4080 SUPER");
-        assert_eq!(g.driver, "620.85");
-    }
-
-    #[test]
     fn reads_the_card_from_the_engines_device_list() {
         let list = "Available devices:\n  Vulkan0: AMD Radeon RX 7800 XT (RADV NAVI32) (16368 MiB, 15006 MiB free)\n";
         let g = parse_devices(list).unwrap();
@@ -366,11 +357,5 @@ mod tests {
         assert_eq!(free(24576, 20000), 16384);
         assert_eq!(free(24576, 9000), 9000);
         assert_eq!(free(65536, 60000), 49152);
-    }
-
-    #[test]
-    fn rejects_error_text() {
-        assert_eq!(parse_smi("NVIDIA-SMI has failed because it couldn't communicate with the driver"), None);
-        assert_eq!(parse_smi("GPU, [N/A], [N/A], 1.0"), None);
     }
 }
