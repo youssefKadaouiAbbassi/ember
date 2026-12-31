@@ -21,17 +21,18 @@ pub fn page(s: &AppState, k: &Kit) -> El {
     let choice = s.has_flyx().then(|| engine_choice(s, k));
     let defaults = [context(s, k), drafter(s, k), images(s, k)].into_iter().chain(choice);
     let flyx = s.has_flyx().then(|| engine(s, Kind::Flyx, k));
-    let ember = [version(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx);
-    let ember = ember.chain([auto_update(s, k), folder(s, k)]);
+    let updates = [ember(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx);
+    let unasked = "Automatic installs a newer version by itself, while no model is in use.";
     let groups = col()
         .w_full()
         .max_w(560.0)
         .gap(24.0)
         .pb(24.0)
         // first, because the dot on the gear leads to an update
-        .child(group("ember", None, ember, k))
+        .child(group("Updates", Some(unasked), updates, k))
         .child(group("Defaults for all models", Some(about), defaults, k))
-        .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k));
+        .child(group("Graphics card", Some(card), [limit(s, k), kept(s, k)], k))
+        .child(group("Downloads", None, [folder(s, k)], k));
     col()
         .key("settings")
         .w_full()
@@ -110,20 +111,21 @@ fn kept(s: &AppState, k: &Kit) -> El {
     setting("Keep free", Some("For your desktop, a browser or a game"), pick.build(&segments(k)), k)
 }
 
-fn version(s: &AppState, k: &Kit) -> El {
+/// The button for an update now, and the switch for updates without a press.
+fn updating(key: &str, name: &str, on: bool, set: impl Fn(&mut Prefs, bool) + 'static, now: El, k: &Kit) -> El {
+    let switch = Switch::new(on).key(key).label(format!("Update {name} automatically")).hide_label();
+    let switch = switch.on_toggle(move |s: &mut AppState| s.change_prefs(|p| set(p, !on), true));
+    let switch = row().gap(8.0).center_y().child(quiet("Automatic", k).nowrap()).child(switch.build(k));
+    row().gap(16.0).center_y().child(now).child(switch)
+}
+
+fn ember(s: &AppState, k: &Kit) -> El {
     let control =
         update_control(&s.update, |newer| update_button(s, newer), |s: &mut AppState| s.press_look_for_update());
     let now = known(env!("CARGO_PKG_VERSION"), &s.update);
-    setting("Version", Some(&now), control.build(k).key("check-update"), k)
-}
-
-fn auto_update(s: &AppState, k: &Kit) -> El {
-    let about = if s.has_flyx() {
-        "Fetches a newer llama.cpp or FLYX when no model is in use"
-    } else {
-        "Fetches a newer llama.cpp when no model is in use"
-    };
-    switch("auto-update", "Update engines automatically", about, s.prefs.auto_update, |p, on| p.auto_update = on, k)
+    let control = control.build(k).key("check-update");
+    let control = updating("auto:ember", "ember", s.prefs.auto_update, |p, on| p.auto_update = on, control, k);
+    setting("ember", Some(&now), control, k)
 }
 
 /// The button for a newer version: to look for one, and to take it once there is one.
@@ -164,7 +166,17 @@ fn engine(s: &AppState, kind: Kind, k: &Kit) -> El {
     );
     let version = engine_version(kind, name);
     let key = format!("update-engine:{}", kind.program());
-    setting(kind.name(), Some(&known(version, &engine.update)), control.build(k).key(key), k)
+    let set = move |p: &mut Prefs, on| {
+        if on {
+            p.auto_engines.insert(kind)
+        } else {
+            p.auto_engines.remove(&kind)
+        };
+    };
+    let on = s.prefs.auto_engines.contains(&kind);
+    let auto = format!("auto:{}", kind.program());
+    let control = updating(&auto, kind.name(), on, set, control.build(k).key(key), k);
+    setting(kind.name(), Some(&known(version, &engine.update)), control, k)
 }
 
 fn folder(s: &AppState, k: &Kit) -> El {

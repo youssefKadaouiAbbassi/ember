@@ -225,6 +225,9 @@ pub struct AppState {
     pub now_unix: u64,
     pub ticks: Ticks,
     pub update: Update<Release>,
+    /// The version that was installed last or could not be. Were it installed again without being
+    /// asked, a setup that does not work would close and open ember for ever.
+    tried: Option<String>,
     jobs: JobSink,
     meter: SpeedMeter,
     /// What each model took of the card in this session, with and without its drafter.
@@ -264,6 +267,7 @@ impl AppState {
             now_unix: 0,
             ticks: Ticks::default(),
             update: Update::Unknown,
+            tried: None,
             jobs,
             meter: SpeedMeter::default(),
             taken: Vec::new(),
@@ -310,7 +314,7 @@ impl AppState {
     /// Takes in a result from the core. `now` is when it arrived.
     pub fn apply(&mut self, msg: Msg, now: Instant) -> Next {
         let next = self.take_in(msg, now);
-        self.update_engines_unasked();
+        self.update_unasked();
         next
     }
 
@@ -375,6 +379,9 @@ impl AppState {
             Msg::UpdateStarted(Err(why)) => {
                 self.notice = Some(first_line(&why));
                 self.update.failed();
+                if let Update::Ready(to) = &self.update {
+                    self.tried = Some(to.version.clone());
+                }
             }
             Msg::Log(text) => {
                 if let Run::Failed { log, .. } = &mut self.run {
@@ -424,6 +431,7 @@ impl AppState {
         self.gpu = snap.gpu;
         self.prefs = snap.prefs;
         self.ram = snap.ram;
+        self.tried = self.tried.take().or(snap.installed);
         self.loaded = true;
         match (&mut self.transfer, snap.pending) {
             (None, Some((what, arrived))) => {

@@ -12,6 +12,7 @@ use crate::server::{self, Live, Spec};
 use crate::update::{self, Release};
 use crate::{drafter, engine, install, models, opencode, race, tune};
 use anyhow::{Result, bail};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// One registered model, as a row shows it.
@@ -75,8 +76,10 @@ pub struct Prefs {
     pub vram_cap_mib: Option<u64>,
     /// What stays free on the card for other programs.
     pub safety_mib: u64,
-    /// Newer engines are fetched without being asked.
+    /// A newer ember is installed without being asked.
     pub auto_update: bool,
+    /// The engines that are updated without being asked.
+    pub auto_engines: BTreeSet<Kind>,
     /// Where downloads go. Only shown.
     pub models_dir: PathBuf,
 }
@@ -114,6 +117,8 @@ pub struct Snapshot {
     pub ram: Ram,
     /// A download that was started and never finished, with the bytes that already arrived.
     pub pending: Option<(Pending, u64)>,
+    /// The version of ember that was last installed over an older one.
+    pub installed: Option<String>,
 }
 
 /// What is read every few seconds.
@@ -257,6 +262,7 @@ impl Core for RealCore {
                 vram_cap_mib: cfg.vram_cap_mib,
                 safety_mib: cfg.safety_mib,
                 auto_update: cfg.auto_update,
+                auto_engines: cfg.auto_engines,
                 models_dir: paths::models_dir(),
             },
             ram: gpu::ram(),
@@ -266,6 +272,7 @@ impl Core for RealCore {
             }),
             engine: cfg.engine,
             flyx: cfg.flyx,
+            installed: cfg.installed,
         })
     }
 
@@ -317,6 +324,7 @@ impl Core for RealCore {
             c.defaults = prefs.defaults.clone();
             (c.vram_cap_mib, c.safety_mib) = (prefs.vram_cap_mib, prefs.safety_mib);
             c.auto_update = prefs.auto_update;
+            c.auto_engines.clone_from(&prefs.auto_engines);
         })?;
         Ok(())
     }

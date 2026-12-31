@@ -13,10 +13,17 @@ fn a_model_follows_the_defaults_until_it_has_a_choice_of_its_own() {
     assert!(shown().drafter.is_some() && started().draft.is_some());
 
     let defaults = Defaults { ctx: Some(4096), images: true, drafter: false, engine: Choice::Llama };
-    let prefs = Prefs { defaults, vram_cap_mib: Some(8192), safety_mib: 1024, auto_update: true, ..Prefs::default() };
+    let prefs = Prefs {
+        defaults,
+        vram_cap_mib: Some(8192),
+        safety_mib: 1024,
+        auto_engines: [Kind::Flyx].into(),
+        ..Prefs::default()
+    };
     RealCore.set_prefs(&prefs).unwrap();
     let prefs = RealCore.snapshot().unwrap().prefs;
-    assert_eq!((prefs.vram_cap_mib, prefs.safety_mib, prefs.auto_update), (Some(8192), 1024, true));
+    assert_eq!((prefs.vram_cap_mib, prefs.safety_mib, prefs.auto_update), (Some(8192), 1024, false));
+    assert_eq!(prefs.auto_engines, [Kind::Flyx].into());
     assert_eq!((shown().ctx, shown().own.ctx, shown().drafter, shown().own.drafter), (Some(4096), false, None, false));
     assert_eq!((started().ctx, started().draft), (Some(4096), None));
 
@@ -100,8 +107,13 @@ fn the_settings_page_changes_what_counts_for_all_models() {
     assert_shows(&rt, env!("CARGO_PKG_VERSION"));
     rt.click("default-drafter");
     assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if !p.defaults.drafter && p.defaults.images));
-    rt.click("auto-update");
-    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.auto_update));
+    rt.click("auto:ember");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.auto_update && p.auto_engines.is_empty()));
+    rt.click("auto:llama-server");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.auto_engines == [Kind::Llama].into()));
+    rt.frame(1.0 / 60.0);
+    rt.click("auto:llama-server");
+    assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.auto_update && p.auto_engines.is_empty()));
     rt.click("default-ctx:2");
     assert!(matches!(&jobs.take()[..], [Job::SetPrefs(p)] if p.defaults.ctx == Some(32_768)));
     rt.click("default-ctx:0");
@@ -354,6 +366,24 @@ mod second_engine {
         s.models[0].engine = Choice::Llama;
         assert_eq!(s.shown_engine(), Some((Kind::Llama, "b13681")));
     }
+}
+
+#[test]
+fn a_model_is_not_called_too_big_while_another_one_loads() {
+    let (mut s, _, _) = app();
+    s.press_start("B", false);
+    s.select("A");
+    // what B has taken so far looks like another program's
+    if let Some(gpu) = &mut s.gpu {
+        gpu.used_mib = gpu.total_mib - 500;
+    }
+    let mut rt = window(s);
+    assert!(!texts(&rt).iter().any(|t| t.contains("Cannot start")));
+    assert_shows(&rt, "Only one model runs at a time");
+    rt.state.run = Run::Idle;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Cannot start");
 }
 
 #[test]

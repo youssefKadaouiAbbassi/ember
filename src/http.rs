@@ -50,9 +50,11 @@ pub fn authorized<B>(req: ureq::RequestBuilder<B>, bearer: Option<&str>) -> ureq
 
 /// GET a JSON document. `query` is encoded for the URL, `bearer` is sent as an Authorization header.
 pub fn get_json<T: DeserializeOwned>(url: &str, query: &[(&str, &str)], bearer: Option<&str>) -> Result<T> {
-    get_json_or_status(url, query, bearer)?.map_err(|(status, body)| {
-        anyhow!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>())
-    })
+    get_json_or_status(url, query, bearer)?.map_err(|(status, body)| refused(url, status, &body))
+}
+
+pub fn refused(url: &str, status: u16, body: &str) -> anyhow::Error {
+    anyhow!("{url} answered HTTP {status}: {}", body.chars().take(300).collect::<String>())
 }
 
 /// Like `get_json`; an answer other than 200 comes back as its status and text, for callers

@@ -4,7 +4,7 @@ use crate::memory::MemoryReport;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,7 +98,7 @@ pub fn slug(s: &str) -> String {
 }
 
 /// The programs that can run a model.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// llama.cpp: opens every model, on every GPU
@@ -246,8 +246,12 @@ pub struct Config {
     /// The most GPU memory (MiB) a model may take. None: all that is free.
     pub vram_cap_mib: Option<u64>,
     pub defaults: Defaults,
-    /// The window fetches newer engines without being asked. Never a newer ember.
+    /// The window installs a newer ember without being asked.
     pub auto_update: bool,
+    /// The engines it fetches a newer build of without being asked.
+    pub auto_engines: BTreeSet<Kind>,
+    /// The version of ember that was last installed over an older one.
+    pub installed: Option<String>,
     /// The last engine that was downloaded and did not run here.
     pub broken_engine: Option<String>,
     /// False in a config from before models had defaults to follow: see `models::settle_old`.
@@ -271,6 +275,8 @@ impl Default for Config {
             vram_cap_mib: None,
             defaults: Defaults::default(),
             auto_update: false,
+            auto_engines: BTreeSet::new(),
+            installed: None,
             broken_engine: None,
             settled: true,
             min_ctx: 16384,

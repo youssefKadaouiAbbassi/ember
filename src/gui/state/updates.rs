@@ -1,6 +1,6 @@
 //! Newer versions of ember and of the engines: looking for them, offering and installing them.
 
-use super::{AppState, Job, Listing, Run, percent_of};
+use super::{AppState, Job, Listing, Over, Page, Run, percent_of};
 use crate::engine::Newer;
 use crate::events::Event;
 use crate::http::first_line;
@@ -119,17 +119,26 @@ impl AppState {
         matches!(self.update, Update::Ready(_)) || waits(Kind::Llama) || waits(Kind::Flyx)
     }
 
-    /// With automatic updates on, fetches newer engines, one after the other, while no model is in use.
-    pub(super) fn update_engines_unasked(&mut self) {
-        let quiet = matches!(self.run, Run::Idle | Run::Failed { .. })
-            && !matches!(self.update, Update::Fetching { .. })
-            && self.can_update();
-        if !self.prefs.auto_update || !quiet {
+    /// Installs what may update by itself, one thing after the other, while no model is in use. ember
+    /// comes first, but it opens again: not while something is being chosen or typed.
+    pub(super) fn update_unasked(&mut self) {
+        if !matches!(self.run, Run::Idle | Run::Failed { .. }) || !self.can_update() {
+            return;
+        }
+        let untried = matches!(&self.update, Update::Ready(to) if self.tried.as_ref() != Some(&to.version));
+        let undisturbed =
+            self.page != Page::Add && self.over == Over::Nothing && self.dialog.is_none() && !self.picker.is_open();
+        if self.prefs.auto_update && untried && undisturbed {
+            self.press_update();
+        }
+        if matches!(self.update, Update::Fetching { .. }) {
             return;
         }
         let waits = |kind: &Kind| {
             let engine = self.engine(*kind);
-            !engine.failed && matches!(&engine.update, Update::Ready(newer) if newer.unasked)
+            self.prefs.auto_engines.contains(kind)
+                && !engine.failed
+                && matches!(&engine.update, Update::Ready(newer) if newer.unasked)
         };
         if let Some(kind) = [Kind::Llama, Kind::Flyx].into_iter().find(waits) {
             self.fetch_engine(kind, true);

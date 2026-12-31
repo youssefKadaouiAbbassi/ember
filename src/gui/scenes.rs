@@ -459,6 +459,7 @@ fn settings_limit(s: &mut AppState) {
     s.prefs.vram_cap_mib = Some(8 << 10);
     s.prefs.safety_mib = 1024;
     s.prefs.auto_update = true;
+    s.prefs.auto_engines = [Kind::Llama].into();
     s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true, engine: Choice::Auto };
     s.update = Update::Newest;
     s.flyx.name = Some(FLYX.into());

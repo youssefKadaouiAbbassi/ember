@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What to start. Every `None` means "what ember would pick".
@@ -263,18 +264,44 @@ pub struct Launch<'a> {
     pub on: &'a dyn Fn(Event),
 }
 
+/// How many jobs of this ember have the turn or wait for it.
+static HERE: AtomicUsize = AtomicUsize::new(0);
+
+struct Here;
+
+impl Here {
+    fn new() -> Here {
+        HERE.fetch_add(1, Ordering::Relaxed);
+        Here
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        HERE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct Turn {
+    // dropped first: whoever waits sees that it is free before it sees that nobody has it
+    _file: File,
+    _here: Here,
+}
+
 /// The turn at starting or measuring a model. Two at once would both find the card free, and only one of
 /// their engines could be stopped again. It ends when the file is dropped, and what is read from the card
 /// before it may be old.
-pub fn take_the_card(cancel: &Cancel) -> Result<File> {
-    // one that was cancelled may still be ending
-    let give_up = |waited| cancel.is_cancelled() || waited > Duration::from_secs(10);
+pub fn take_the_card(cancel: &Cancel) -> Result<Turn> {
+    const PATIENCE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
+    let here = Here::new();
+    // a start of this ember that was cancelled is still ending: it may be unpacking an engine
+    let give_up = |waited| cancel.is_cancelled() || (waited > PATIENCE && HERE.load(Ordering::Relaxed) < 2);
     let turn = paths::turn_at("start", &give_up)?
         .context("another ember is starting or measuring a model right now; try again when it is done")?;
     if let Some(st) = server::running() {
         bail!("{} is running; stop it first (`ember stop`)", st.model);
     }
-    Ok(turn)
+    Ok(Turn { _file: turn, _here: here })
 }
 
 /// Start a model and wait until it answers. Installs the default engine first when there is none.
@@ -596,6 +623,24 @@ pub fn stop() -> Result<Stopped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_waits_for_a_cancelled_one_of_the_same_ember_but_not_long_for_another() {
+        let home = std::env::temp_dir().join(format!("ember-turn-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        let ending = take_the_card(&Cancel::default()).unwrap();
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(ending);
+        });
+        drop(take_the_card(&Cancel::default()).unwrap());
+        end.join().unwrap();
+        let theirs = paths::turn_at("start", &|_| true).unwrap();
+        assert!(take_the_card(&Cancel::default()).is_err());
+        drop(theirs);
+        paths::test_home::set(None);
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     #[test]
     fn arguments_of_its_own_let_a_model_start_that_seems_too_big() {

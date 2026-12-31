@@ -78,9 +78,67 @@ fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
     assert_eq!(rt.state.apply(Msg::UpdateStarted(Ok(())), now), Next::Quit);
 }
 
-/// The owner on 2026-12-31: "auto updates should only exist for llama cpp and FLYX".
+/// The owner on 2026-12-30: "there should be an auto update button".
 #[test]
-fn automatic_updates_are_for_engines_and_never_for_ember() {
+fn with_automatic_updates_a_newer_ember_installs_itself_when_nobody_is_disturbed() {
+    let found = |version: &str| Msg::Looked(Ok(Some(Release::sample(version))));
+    let (mut s, jobs, now) = app();
+    running(&mut s, "A", now);
+    s.prefs.auto_update = true;
+    s.apply(found("9.0.0"), now);
+    assert!(jobs.is_empty(), "a model is in use");
+    s.run = Run::Idle;
+    s.show_page(Page::Add);
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(jobs.is_empty(), "a model is being chosen");
+    s.show_page(Page::Home);
+    s.picker.open();
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(jobs.is_empty(), "the list of models is open");
+    s.picker.close();
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.0"));
+    // one that fails is left to the button, a newer one is not
+    s.apply(Msg::UpdateStarted(Err("the disk is full".into())), now);
+    s.apply(found("9.0.0"), now);
+    assert!(jobs.is_empty() && s.can_update());
+    s.apply(found("9.0.1"), now);
+    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.1"));
+}
+
+#[test]
+fn a_version_that_was_installed_and_is_still_offered_is_not_installed_again_unasked() {
+    let (mut s, jobs, now) = app();
+    let prefs = Prefs { auto_update: true, ..Prefs::default() };
+    s.apply(Msg::Snapshot(Box::new(Snapshot { prefs, installed: Some("9.0.0".into()), ..snapshot(None) })), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    assert!(!jobs.take().iter().any(|job| matches!(job, Job::Update(_))));
+}
+
+/// The owner on 2026-12-31: "auto updates needs to handle even ember i was asking for one for each".
+#[test]
+fn each_of_the_three_updates_itself_only_when_its_own_switch_is_on() {
+    let (mut s, jobs, now) = app();
+    let newer = |kind| Msg::EngineLooked(kind, Ok(Some(Newer { tag: "b2".into(), due: true, unasked: true })));
+    s.apply(newer(Kind::Llama), now);
+    s.apply(newer(Kind::Flyx), now);
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    assert!(jobs.is_empty(), "all are off");
+    s.prefs.auto_engines = [Kind::Flyx].into();
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine { kind: Kind::Flyx, unasked: true }]));
+    s.prefs.auto_update = true;
+    s.apply(Msg::Looked(Err("offline".into())), now);
+    assert!(jobs.is_empty(), "the setup would cut the engine off");
+    s.prefs.auto_engines = [Kind::Llama].into();
+    s.apply(Msg::EngineUpdated(Kind::Flyx, Ok("flyx-2".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::Update(_)]), "ember before the next engine");
+    s.apply(Msg::UpdateStarted(Err("the disk is full".into())), now);
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine { kind: Kind::Llama, unasked: true }]));
+}
+
+#[test]
+fn automatic_updates_of_engines_go_one_after_the_other_and_leave_what_was_chosen_by_hand() {
     let (mut s, jobs, now) = app();
     let found = |kind, unasked| Msg::EngineLooked(kind, Ok(Some(Newer { tag: "b2".into(), due: true, unasked })));
     let fetched = |jobs: &Jobs| match &jobs.take()[..] {
@@ -90,7 +148,7 @@ fn automatic_updates_are_for_engines_and_never_for_ember() {
     };
     s.apply(found(Kind::Llama, true), now);
     assert_eq!(fetched(&jobs), None, "it is switched off");
-    s.prefs.auto_update = true;
+    s.prefs.auto_engines = [Kind::Llama, Kind::Flyx].into();
     s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     assert_eq!(fetched(&jobs), Some(Kind::Llama));
     s.apply(found(Kind::Flyx, true), now);
@@ -100,7 +158,7 @@ fn automatic_updates_are_for_engines_and_never_for_ember() {
     s.apply(Msg::EngineUpdated(Kind::Flyx, Ok("flyx-2".into())), now);
     assert_eq!(fetched(&jobs), None);
     running(&mut s, "A", now);
-    s.prefs.auto_update = true;
+    s.prefs.auto_engines = [Kind::Llama, Kind::Flyx].into();
     s.apply(found(Kind::Llama, true), now);
     assert_eq!(fetched(&jobs), None, "a model is in use");
     s.run = Run::Idle;

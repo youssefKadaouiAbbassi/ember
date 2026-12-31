@@ -123,6 +123,7 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         prefs: Prefs { safety_mib: 512, ..Prefs::default() },
         ram: Ram { total_mib: 32 << 10, free_mib: 20 << 10 },
         pending: None,
+        installed: None,
     }
 }
 

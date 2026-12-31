@@ -181,10 +181,15 @@ is ember itself under another name; `scripts/smoke-setup.sh` updates the publish
 drafter" on Windows with an NVIDIA card (black console windows), AMD and Intel cards, a Mac by hand, the drafter search on a model with a
 drafter inside. With two NVIDIA cards "it fits" can be wrong (`docs/install.md`, `gpu_index`).
 
-After alpha.21, on branch `engine-updates` (the owner on 2026-12-31: "auto updates should only exist for llama cpp and FLYX"): the switch is
-now for the engines only (`AppState::update_engines_unasked`, `engine::update`); `Newer::unasked` says when one may be taken
-(`engine::goes_on`: not when the user chose a build by hand, or the new one did not run here before). ember itself only updates on a
-press. The bar for normal RAM now also shows for a model of experts that has too little of it free (`forecast_as_set`).
+After alpha.21, on branch `engine-updates` (the owner on 2026-12-31: "auto updates needs to handle even ember i was asking for one for each"):
+ember, llama.cpp and FLYX each have their own "Automatic" switch in Settings (`Config::auto_update` is ember's, as in alpha.20, and
+`Config::auto_engines`; all off by default; `AppState::update_unasked`, `engine::update`). `Newer::unasked` says when an engine may be taken
+(`engine::goes_on`: not when the user chose a build by hand, or the new one did not run here before). The bar for normal RAM now also shows for a model of experts that has too little of it free (`forecast_as_set`).
+A fresh reader compared alpha.20 with alpha.21; what it had lost is back: the Windows setup installs without Rune's own window (`--quiet`; Rune then
+gives no reason when it fails), a start waits for a cancelled one of the same ember (`run::Turn`), no "Cannot start" while another model loads,
+small blocks on a slow line (`download::State::block`), an expired GitHub token is left out, `setup.exe` is a setup. Left as it is: a model with a drafter
+that was running during the update from alpha.20 does not offer "Start without the drafter" if it then crashes. Not known: NVIDIA drivers older than 510.
+FLYX writes several GB to the system's temporary folder; when that is full it does not start and ember notes llama.cpp as the engine of that model.
 
 Signing is parked, the owner's word of 2026-12-31 ("No signing for now but keep the code and all"): updates signed with minisign are finished on
 the branch `signed-updates`, which compiles once the owner has made `minisign.pub`; its `HANDOFF.signed-updates.md` says how to go on. Windows

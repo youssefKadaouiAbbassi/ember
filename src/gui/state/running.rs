@@ -373,6 +373,10 @@ impl AppState {
 
     /// Why this model cannot be started now, if it cannot.
     pub fn cannot_start(&self, m: &ModelInfo) -> Option<String> {
+        if self.is_busy() {
+            // what the model on its way up or down holds cannot be told from other programs now
+            return None;
+        }
         let room = self.room().filter(|_| m.extra_args.is_empty())?;
         if self.fit_alone_of(m) == Some(Fit::TooBig) {
             return Some(fit::too_big(m.memory_bytes, m.experts, &room));

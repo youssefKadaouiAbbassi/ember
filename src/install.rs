@@ -41,11 +41,10 @@ fn pack(program: &Path, archive: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Why the setup failed, out of all it printed: graphics drivers print there too.
+/// A setup is ember itself under the name of one: `ember-setup.exe`, `ember-setup (1).exe` or `setup.exe`.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Windows has a setup"))]
-fn reason(printed: &str) -> &str {
-    let said = printed.lines().rev().find_map(|line| line.trim().strip_prefix("error: "));
-    said.unwrap_or("the setup ended without saying why")
+fn names_a_setup(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().contains("setup"))
 }
 
 /// Deletes what ember downloaded and noted in `home`, and `home` itself when nothing else is in it.
@@ -211,7 +210,7 @@ mod elsewhere {
 
 #[cfg(windows)]
 mod windows {
-    use super::{delete_downloads, pack, reason};
+    use super::{delete_downloads, names_a_setup, pack};
     use crate::{gui, paths, proc, run};
     use anyhow::{Context, Result, anyhow, bail};
     use rune_update::win_install::{ProductSpec, installed_root, run_if_asked_with_product, same_path};
@@ -228,11 +227,8 @@ mod windows {
         spec
     }
 
-    /// This exe is `ember-setup.exe`, or `ember-setup (1).exe`: ember itself, under the name by which it
-    /// installs a copy of itself.
     pub fn is_setup() -> bool {
-        let exe = std::env::current_exe().unwrap_or_default();
-        exe.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with("ember-setup"))
+        names_a_setup(&std::env::current_exe().unwrap_or_default())
     }
 
     pub fn is_installed() -> bool {
@@ -253,12 +249,14 @@ mod windows {
         let archive = std::env::temp_dir().join(format!("ember-setup-{}.zip", std::process::id()));
         pack(&this, &archive).with_context(|| format!("cannot write {}", archive.display()))?;
         let mut setup = proc::command(&this);
-        setup.args(["--install-windows", "--no-launch", "--payload"]).arg(&archive);
-        let done = setup.args(desktop_shortcut.then_some("--desktop-shortcut")).stdin(Stdio::null()).output();
+        // quiet, or Rune opens a window of its own beside ember's, and a box that waits for a click when it fails
+        setup.args(["--install-windows", "--quiet", "--no-launch", "--payload"]).arg(&archive);
+        let done = setup.args(desktop_shortcut.then_some("--desktop-shortcut")).stdin(Stdio::null()).status();
         std::fs::remove_file(&archive).ok();
-        let done = done?;
-        if !done.status.success() {
-            bail!("{}", reason(&String::from_utf8_lossy(&done.stderr)));
+        if !done?.success() {
+            bail!(
+                "Windows did not let it. Close every ember that is open, make sure the disk has room, and try again."
+            );
         }
         let root = installed_root(&product()).ok_or_else(|| anyhow!("Windows does not list it as installed"))?;
         quiet(&root.join("ember.exe")).spawn().context("it is installed, but did not open")?;
@@ -323,9 +321,10 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use super::{delete_downloads, pack, reason};
+    use super::{delete_downloads, names_a_setup, pack};
     use std::fs;
     use std::io::Read;
+    use std::path::Path;
 
     #[test]
     fn the_setup_packs_a_program_as_ember_exe() {
@@ -343,10 +342,11 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_is_the_setups_own_line() {
-        let printed = "driver: warning\r\nerror: Access denied. (os error 5)\r\ndriver: bye\r\n";
-        assert_eq!(reason(printed), "Access denied. (os error 5)");
-        assert_eq!(reason("driver: warning\n"), "the setup ended without saying why");
+    fn a_setup_is_known_by_its_name() {
+        for name in ["ember-setup.exe", "Ember-Setup (1).exe", "setup.exe"] {
+            assert!(names_a_setup(Path::new("Downloads").join(name).as_path()), "{name}");
+        }
+        assert!(!names_a_setup(Path::new("setup/ember.exe")));
     }
 
     #[test]

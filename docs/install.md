@@ -29,7 +29,7 @@ yourself; Settings has the choice for all models.
 ## Updates
 
 When ember opens, and every six hours while it is open, it asks GitHub whether there is a newer version and shows an
-"Update to ..." button if so. It installs only when you press it (or run `ember update`), checks the download first, and
+"Update to ..." button if so. It installs when you press it (or run `ember update`), checks the download first, and
 keeps models and settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
 
 A dot on the gear means that something newer waits in Settings, ember or an engine.
@@ -37,8 +37,9 @@ A dot on the gear means that something newer waits in Settings, ember or an engi
 It looks for newer engines too, and Settings has an update button for each. The top of the window offers a newer FLYX at once
 and a newer llama.cpp when yours is a week old, because llama.cpp publishes new builds many times a day.
 
-With "Update engines automatically" switched on in Settings, ember fetches those by itself, once no model is in use and nothing is
-downloading. ember itself is never updated that way. The next start of a model then compares the engines again. The engine
+ember, llama.cpp and FLYX each have an "Automatic" switch beside their button in Settings, off until you switch it on. What is
+switched on updates by itself, once no model is in use and nothing is downloading. ember then closes and opens again; a version of it
+that could not be installed is left to the button. After a new engine the next start of a model compares the engines again. The engine
 from before stays on the disk, older ones that came automatically are deleted. An engine you chose yourself is left alone: one you
 added, an older build you went back to, or one for another backend or CUDA version.
 
