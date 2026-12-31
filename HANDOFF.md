@@ -181,7 +181,7 @@ is ember itself under another name; `scripts/smoke-setup.sh` updates the publish
 drafter" on Windows with an NVIDIA card (black console windows), AMD and Intel cards, a Mac by hand, the drafter search on a model with a
 drafter inside. With two NVIDIA cards "it fits" can be wrong (`docs/install.md`, `gpu_index`).
 
-After alpha.21, on branch `engine-updates` (the owner on 2026-12-31: "auto updates needs to handle even ember i was asking for one for each"):
+alpha.22 (branch `engine-updates`; the owner on 2026-12-31: "auto updates needs to handle even ember i was asking for one for each"):
 ember, llama.cpp and FLYX each have their own "Automatic" switch in Settings (`Config::auto_update` is ember's, as in alpha.20, and
 `Config::auto_engines`; all off by default; `AppState::update_unasked`, `engine::update`). `Newer::unasked` says when an engine may be taken
 (`engine::goes_on`: not when the user chose a build by hand, or the new one did not run here before). The bar for normal RAM now also shows for a model of experts that has too little of it free (`forecast_as_set`).

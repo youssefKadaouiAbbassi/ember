@@ -16,20 +16,16 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **Faster downloads.** ember loads with eight connections instead of one. A 5 GB model came at 88 MB/s on our PC, where it was 61.
-- **A smoother window.** It draws about twice as fast.
-- **No graphics memory in the tray.** Close the window while a model runs, and ember gives back the bit of graphics memory its own window took.
-- **Your comments stay in opencode's settings** when ember adds a model there.
-- **Better drafter search.** "Best drafter" also compares with a drafter that is built into the model.
+- **Automatic updates, one switch for each.** In Settings, ember, llama.cpp and FLYX each have an "Automatic" switch. What is switched on updates by itself while no model is in use. All are off until you switch them on; if ember already updated itself, it goes on doing so. An engine version you chose yourself is left alone.
 
-Fixed, among others:
+Fixed:
 
-- A companion file with an accent in its name could crash ember each time it opened.
-- `ember stop` in a terminal while a model was loading made ember start another engine.
-- The window and a terminal could damage each other's downloads or lose each other's settings.
-- The window could stay on "Stopping" after a drafter search was stopped.
-- Start could be grey with no reason next to it.
-- An update of ember could cut off another task, or give up on a version after an interruption.
-- `ember files` and `ember models` now show the same sizes as the window.
+- The bar for normal RAM was missing for a model that needs more of it than is free. It now shows how much the model needs.
+- Windows: installing or updating opened a second setup window next to ember's own.
+- "Cannot start" could show for a model while another one was loading or stopping.
+- Stop and then Start again soon after could fail with "another ember is starting".
+- A cancelled download on a slow line lost up to 128 MB of what had arrived.
+- An expired GitHub token on your computer kept ember from finding updates.
+- Windows: a setup renamed to `setup.exe` opened ember instead of installing it.
 
 FLYX has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open some files of Muse Glimmer 1.5, among them AtomicChat's; those stay on llama.cpp.
