@@ -142,11 +142,13 @@ impl Source {
         let req = req.config().timeout_per_read(Some(STALLED / 2)).build();
         let resp = http::authorized(req, bearer).call().with_context(|| format!("cannot reach {}", self.url))?;
         if known.is_some() && matches!(resp.status().as_u16(), 400..=410) {
-            // the signature is too old
-            *lock(&self.direct) = None;
+            // the signature is too old, unless another connection has a new one by now
+            lock(&self.direct).take_if(|now| Some(&*now) == known.as_ref());
             return self.ask(from, to);
         }
-        *lock(&self.direct) = Some(resp.get_uri().to_string());
+        if known.is_none() {
+            *lock(&self.direct) = Some(resp.get_uri().to_string());
+        }
         Ok(resp)
     }
 }
@@ -702,7 +704,10 @@ mod tests {
         assert!(told.is_sorted() && told.last() == Some(&(2_000_000, 2_000_000)), "{told:?}");
         let asked = asked.lock().unwrap();
         assert!(asked.iter().any(|a| a.starts_with("/signed/2")), "a new address when the old one expired: {asked:?}");
-        assert!(asked.iter().filter(|a| a.starts_with("/file.bin")).count() < 20, "not for every part: {asked:?}");
+        let addresses = asked.iter().filter_map(|a| a.strip_prefix("/signed/")?.split(' ').next());
+        let addresses = addresses.collect::<std::collections::BTreeSet<_>>().len();
+        let looked_up = asked.iter().filter(|a| a.starts_with("/file.bin")).count();
+        assert!(looked_up <= addresses * CONNECTIONS, "once for each connection and address: {asked:?}");
     }
 
     #[test]
