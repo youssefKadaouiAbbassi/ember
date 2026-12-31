@@ -63,7 +63,7 @@ Start.
 - **As much context as you have room for.** Auto picks the largest context that fits at that moment, from 16K to 128K.
   Models that also use normal RAM get 64K, which keeps them fast.
 - **Memory you can see.** A bar shows what the model, its context and your other programs use, and warns when a model
-  spills into slow system RAM. A model that keeps a part in normal RAM on purpose gets a second bar for that.
+  spills into slow system RAM. Normal RAM has the same bar below, with what the model takes of it.
 - **Your limits.** Set the most GPU memory a model may take. What ember recommends, and how much of a big model goes to
   normal RAM, follow it. A model that cannot run is not started; ember says what is missing.
 - **One default, own choices.** Context, drafter, images and engine are set once for all models, and each model can differ.

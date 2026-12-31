@@ -313,10 +313,10 @@ pub fn start(req: &StartRequest, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<
         bail!("it was stopped from another window or terminal while it was starting");
     }
     let started = started?;
-    if started.state.shares_ram {
-        let State { model, kind, ram_mib, .. } = &started.state;
-        Config::edit_model(model, |m| m.last_ram = Some((*kind, *ram_mib)))?;
-    }
+    let State { model, kind, ram_mib, shares_ram, .. } = &started.state;
+    Config::edit_model(model, |m| {
+        *(if *shares_ram { &mut m.last_ram } else { &mut m.last_ram_beside }) = Some((*kind, *ram_mib));
+    })?;
     on(Event::Step(Step::Ready));
     Ok(started)
 }

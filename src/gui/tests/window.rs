@@ -517,7 +517,7 @@ fn the_memory_band_names_every_part_of_a_running_model() {
     for label in ["Other programs", "Model", "9.2 GB", "Context", "Drafter", "Working memory", "1.3 GB free"] {
         assert_shows(&rt, label);
     }
-    assert_shows(&rt, "Nothing spilled into system RAM");
+    assert_shows(&rt, "Nothing overflowed");
     assert!(rt.find("seg:forecast").is_none(), "what runs is measured, not foretold");
 }
 

@@ -18,7 +18,7 @@ pub const HERO_BUTTON: f32 = 44.0;
 pub const NOTICE_MARGIN: f32 = 24.0;
 
 /// From the bottom of the window to a notice that must not cover the memory band.
-pub const ABOVE_MEMORY: f32 = 140.0;
+pub const ABOVE_MEMORY: f32 = 203.0;
 
 /// The colours, as `0xRRGGBB`. All of them are opaque, so blending does not change them.
 struct Colours {

@@ -87,6 +87,7 @@ fn models() -> Vec<ModelInfo> {
             size_bytes: gigabytes(125),
             memory_bytes: gigabytes(125),
             images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
+            images_bytes: 3671 << 20,
             drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
             found_images: Some("mmproj-Muse-Glimmer-1.5-30B-f16.gguf".into()),
             found_drafter: Some("Muse-Glimmer-1.5-DFlash2-Q8_0.gguf".into()),
@@ -94,6 +95,7 @@ fn models() -> Vec<ModelInfo> {
             measured_tps: Some(40.0),
             last_tps: Some(56.0),
             taken_ram_mib: None,
+            ram_beside_mib: None,
             experts: false,
             family: Some("llama".into()),
             measured_mib: Some((true, ENGINE_MIB)),
@@ -115,6 +117,7 @@ fn models() -> Vec<ModelInfo> {
             size_bytes: gigabytes(25),
             memory_bytes: gigabytes(25),
             images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
+            images_bytes: 812 << 20,
             drafter: None,
             found_images: Some("mmproj-gemma-3-4b-it-f16.gguf".into()),
             found_drafter: None,
@@ -122,6 +125,7 @@ fn models() -> Vec<ModelInfo> {
             measured_tps: None,
             last_tps: None,
             taken_ram_mib: None,
+            ram_beside_mib: None,
             experts: false,
             family: Some("gemma".into()),
             measured_mib: None,
@@ -477,7 +481,6 @@ fn options_own(s: &mut AppState) {
 
 fn comparing(s: &mut AppState) {
     idle_experts(s);
-    s.shared = s.selected().map(String::from);
     s.run = Run::Starting {
         model: s.selected().unwrap_or_default().into(),
         step: Step::ComparingEngines { at: 2, of: 2 },
@@ -508,12 +511,14 @@ fn hold_experts(s: &mut AppState) -> String {
         size_bytes: 21_713_462_944,
         memory_bytes: 21_713_462_944,
         images: None,
+        images_bytes: 0,
         found_images: None,
         experts: true,
         family: Some("qwen".into()),
         race: Some((Kind::Flyx, "FLYX (97 tok/s, llama.cpp 39)".into())),
         built_in_drafter: Some(true),
         taken_ram_mib: Some(13_300),
+        ram_beside_mib: None,
         ..s.models[1].clone()
     };
     s.flyx.name = Some(FLYX.into());

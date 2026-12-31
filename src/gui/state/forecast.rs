@@ -78,24 +78,16 @@ impl AppState {
         Some(memory::segments(gpu.total_mib, gpu.used_mib, own, report))
     }
 
-    /// Normal RAM as the band shows it, while a model has or would have a part of it there: what other programs
-    /// hold, what the model holds, and what it would take once started.
+    /// Normal RAM as the band shows it: what other programs hold, what the model holds, and what the selected
+    /// one would take once started. Nothing where the card takes from the same memory.
     pub fn ram_strip(&self) -> Option<RamStrip> {
         let used = self.ram.total_mib.checked_sub(self.ram.free_mib).filter(|_| self.ram.total_mib > 0)?;
-        let mut grows = false;
-        let (model, planned) = match &self.run {
-            Run::Idle | Run::Failed { .. } => {
-                let forecast = self.next_forecast().filter(|f| f.ram_mib > 0)?;
-                grows = forecast.ram_grows;
-                (0, forecast.ram_mib)
-            }
-            Run::Running { state, .. } if state.shares_ram => (state.ram_mib.min(used), 0),
-            Run::Starting { model, .. } | Run::Measuring { model, .. } | Run::Stopping { model, .. }
-                if self.shared.as_ref() == Some(model) =>
-            {
-                (0, 0)
-            }
-            Run::Running { .. } | Run::Starting { .. } | Run::Measuring { .. } | Run::Stopping { .. } => return None,
+        let model = if let Run::Running { state, .. } = &self.run { state.ram_mib.min(used) } else { 0 };
+        let (planned, grows) = match self.next_forecast().zip(self.picked()) {
+            Some((forecast, _)) if forecast.ram_mib > 0 => (forecast.ram_mib, forecast.ram_grows),
+            // the card holds it whole: what the engine took beside that, else what is known to go there
+            Some((_, m)) => (m.ram_beside_mib.unwrap_or(m.images_bytes >> 20), m.ram_beside_mib.is_none()),
+            None => (0, false),
         };
         Some(RamStrip { others: used - model, model, planned, grows })
     }
@@ -181,7 +173,8 @@ impl AppState {
         let off_card = |room: &Room| m.experts && room.ram > 0 && !fit::alone(m.memory_bytes, true, room).on_card();
         let room = self.room().filter(off_card);
         // a limit that was lowered since leaves more to normal RAM than it took before
-        let ram_mib = room.map_or(0, |room| room.ram_for(m.memory_bytes).max(m.taken_ram_mib.unwrap_or(0)));
+        let least = |room: Room| room.ram_for(m.memory_bytes) + (m.images_bytes >> 20);
+        let ram_mib = room.map_or(0, |room| least(room).max(m.taken_ram_mib.unwrap_or(0)));
         let ram_grows = ram_mib > 0 && m.taken_ram_mib.is_none();
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays

@@ -320,6 +320,8 @@ fn a_model_of_experts_bigger_than_the_card_is_offered_and_explained() {
     rt.frame(1.0 / 60.0);
     assert_shows(&rt, "Bigger than your GPU, but made for this: it should still be fast.");
     assert_shows(&rt, "of normal RAM.");
+    let bars = ["version-bar", "version-ram-bar"].map(|key| rect(&rt, key));
+    assert_eq!((bars[0][0], bars[0][2], bars[0][3]), (bars[1][0], bars[1][2], bars[1][3]), "one look for both");
     // the same sizes of a model that is not made of experts
     let Listing::Ready(offer) = &mut rt.state.listing else { panic!("versions are listed") };
     offer.versions.iter_mut().for_each(|v| v.experts = false);

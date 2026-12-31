@@ -118,7 +118,6 @@ impl AppState {
         self.engine_mut(state.kind).name = Some(state.engine.clone());
         self.meter = SpeedMeter::default();
         self.remember_taken(&state);
-        self.shared = state.shares_ram.then(|| state.model.clone());
         self.run = Run::Running { model: state.model.clone(), state: Box::new(state), live: None, tps: None, overflow };
     }
 
@@ -230,8 +229,6 @@ impl AppState {
             self.notice = Some(format!("The file of {model} is missing: it was moved or deleted."));
             return;
         }
-        let forecast = self.models.iter().find(|m| m.name == model).and_then(|m| self.forecast(m));
-        self.shared = forecast.filter(|f| f.ram_mib > 0).map(|_| model.to_string());
         let cancel = Cancel::default();
         self.notice = None;
         self.run = Run::Starting {

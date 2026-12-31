@@ -27,6 +27,8 @@ pub struct ModelInfo {
     pub memory_bytes: u64,
     /// File name of the image projector in use.
     pub images: Option<String>,
+    /// Its size. It is kept in normal RAM.
+    pub images_bytes: u64,
     /// File name of the draft model in use.
     pub drafter: Option<String>,
     /// The projector that turning images on would use: the one in use, else the one in the model's folder.
@@ -40,6 +42,8 @@ pub struct ModelInfo {
     pub last_tps: Option<f64>,
     /// Normal RAM it took before, on the engine it would start on.
     pub taken_ram_mib: Option<u64>,
+    /// The same while the card held it whole.
+    pub ram_beside_mib: Option<u64>,
     /// See `gguf::Meta::has_experts`.
     pub experts: bool,
     /// Whose model it is, as `opencode::family` names it.
@@ -192,6 +196,7 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         Some((Kind::Llama, format!("{}, because it has arguments of its own", Kind::Llama.name())))
     };
     let on_flyx = engine.kind(race.as_ref().map(|(winner, _)| *winner)) == Kind::Flyx;
+    let on_its_engine = |(kind, mib): (Kind, u64)| ((kind == Kind::Flyx) == on_flyx).then_some(mib);
     // measured with llama.cpp
     let measured = tune::TuneFile::load(model).filter(|_| !on_flyx);
     let best = measured.as_ref().and_then(|t| tune::choose(&t.results, None, cfg.min_ctx).map(|i| &t.results[i]));
@@ -215,13 +220,15 @@ fn info(cfg: &Config, own: &ModelEntry) -> ModelInfo {
         size_bytes: models::size_of(&model.path),
         memory_bytes: models::in_memory(&model.path),
         images: model.mmproj.as_deref().map(file_name),
+        images_bytes: model.mmproj.as_deref().and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len()),
         drafter: model.draft.as_deref().map(file_name),
         found_images: found_images.as_deref().map(file_name),
         found_drafter: found_drafter.as_deref().map(file_name),
         built_in_drafter: meta.is_some_and(gguf::Meta::has_drafter).then(|| model.drafter == Some(true)),
         measured_tps: best.map(|r| r.gen_tps),
         last_tps: model.last_tps,
-        taken_ram_mib: model.last_ram.filter(|(kind, _)| (*kind == Kind::Flyx) == on_flyx).map(|(_, mib)| mib),
+        taken_ram_mib: model.last_ram.and_then(on_its_engine),
+        ram_beside_mib: model.last_ram_beside.and_then(on_its_engine),
         experts: meta.is_some_and(gguf::Meta::has_experts),
         family: opencode::family(&model.name, meta.map_or("", |m| m.arch())),
         measured_mib: best.and_then(|r| r.own_vram_mib.map(|mib| (r.settings.spec == Spec::Draft, mib))),

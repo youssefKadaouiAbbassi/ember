@@ -284,18 +284,21 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
     let line = |words: String| text(words).font(figures(k.ty.ui.lh(18.0))).color(k.c.text_base).wrap();
     let fit = s.fit_of(version);
     let off_card = fit.is_some_and(|fit| !fit.on_card());
+    // a model of experts fills the card and goes on in normal RAM; the image projector is always there
+    let shared = s.room().filter(|_| off_card && version.experts);
+    let (on_card, beside) = shared.map_or((needs, 0), |room| (room.avail(), room.ram_for(version.in_memory())));
+    let in_ram = beside + version.images.as_ref().filter(|_| offer.images).map_or(0, |file| file.size >> 20);
     let said = match (fit, s.room()) {
-        (Some(Fit::Shared), Some(room)) => vec![
+        (Some(Fit::Shared), _) => vec![
             line("Bigger than your GPU, but made for this: it should still be fast.".into()),
-            line(format!("Uses your GPU and about {} GB of normal RAM.", gb(room.ram_for(version.in_memory()))))
-                .color(k.c.text_muted),
+            line(format!("Uses your GPU and about {} GB of normal RAM.", gb(in_ram))).color(k.c.text_muted),
         ],
         (Some(Fit::TooBig), Some(room)) => vec![
             line("Too big for the memory that is free right now.".into()).color(k.c.danger.fg),
             line(fit::too_big(version.in_memory(), version.experts, &room)).color(k.c.text_muted),
         ],
         (Some(_), _) if s.card_free_mib().is_some_and(|free| needs <= free) => {
-            vec![line(format!("Runs fully on your GPU, at full speed. Uses about {} GB of it.", gb(needs)))]
+            vec![line("Runs fully on your GPU, at full speed.".into())]
         }
         _ => vec![line(format!("Uses about {} GB of GPU memory.", gb(needs)))],
     };
@@ -312,8 +315,8 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         .children(said)
         .children(table);
     let on_gpu = s.gpu.as_ref().zip(s.card_free_mib());
-    if let Some((gpu, free)) = on_gpu {
-        card = card.child(memory::preview(s.others_mib(), if off_card { free } else { needs }, gpu.total_mib, k));
+    if on_gpu.is_some() {
+        card = card.child(memory::preview(s, on_card, in_ram, k));
     }
     if let Some((gpu, free)) = on_gpu.filter(|_| !off_card) {
         // `free` is what the limit leaves of the card, when there is one

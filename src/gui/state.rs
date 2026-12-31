@@ -211,8 +211,6 @@ pub struct AppState {
     pub gpu: Option<Gpu>,
     pub prefs: Prefs,
     pub ram: Ram,
-    /// The model last started here, when a part of it belongs in normal RAM.
-    pub shared: Option<String>,
     pub run: Run,
     pub dialog: Option<Dialog>,
     /// One line about the last thing that happened.
@@ -258,7 +256,6 @@ impl AppState {
             gpu: None,
             prefs: Prefs::default(),
             ram: Ram::default(),
-            shared: None,
             run: Run::Idle,
             dialog: None,
             notice: None,

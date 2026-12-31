@@ -118,7 +118,10 @@ fn ready(s: &AppState, m: &ModelInfo, k: &Kit) -> El {
         return state_line(title("Cannot start", k), why, k);
     }
     if let Some(other) = s.active_model() {
-        let words = format!("{} is on the card. Only one model runs at a time.", hf::split_quant(other).0);
+        let ram = s.forecast(m).filter(|f| f.ram_mib > 0 && !s.is_busy());
+        let ram = ram
+            .map_or_default(|f| format!(" This one uses {} {} GB of normal RAM.", about(f.ram_grows), gb(f.ram_mib)));
+        let words = format!("{} is on the card. Only one model runs at a time.{ram}", hf::split_quant(other).0);
         return state_line(title("Ready to start", k), words, k);
     }
     let free = s.card_free_mib();

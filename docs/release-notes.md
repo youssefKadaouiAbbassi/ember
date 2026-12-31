@@ -16,16 +16,13 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **Automatic updates, one switch for each.** In Settings, ember, llama.cpp and FLYX each have an "Automatic" switch. What is switched on updates by itself while no model is in use. All are off until you switch them on; if ember already updated itself, it goes on doing so. An engine version you chose yourself is left alone.
+- **Normal RAM is always on screen, for every model.** It has the same bar as your GPU memory, right below it: what is free, what other programs use, and what the model you chose would take or takes. Before, ember only showed it when it expected a model to need normal RAM.
+- **The same two bars when you add a model.** You see what a version would take of both before you download it.
+- When you choose a model while another one runs, ember says how much normal RAM it would use.
 
-Fixed:
+New in alpha.22:
 
-- The bar for normal RAM was missing for a model that needs more of it than is free. It now shows how much the model needs.
-- Windows: installing or updating opened a second setup window next to ember's own.
-- "Cannot start" could show for a model while another one was loading or stopping.
-- Stop and then Start again soon after could fail with "another ember is starting".
-- A cancelled download on a slow line lost up to 128 MB of what had arrived.
-- An expired GitHub token on your computer kept ember from finding updates.
-- Windows: a setup renamed to `setup.exe` opened ember instead of installing it.
+- **Automatic updates, one switch for each.** In Settings, ember, llama.cpp and FLYX each have an "Automatic" switch, off until you switch it on.
+- Windows: installing or updating no longer opens a second setup window. "Cannot start" no longer shows while another model loads, and Stop and then Start works at once.
 
 FLYX has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open some files of Muse Glimmer 1.5, among them AtomicChat's; those stay on llama.cpp.

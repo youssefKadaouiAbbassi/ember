@@ -267,6 +267,7 @@ pub fn add(
             race: old.as_ref().and_then(|m| m.race.clone()),
             last_tps: old.as_ref().and_then(|m| m.last_tps),
             last_ram: old.as_ref().and_then(|m| m.last_ram),
+            last_ram_beside: old.as_ref().and_then(|m| m.last_ram_beside),
             extra_args: old.map_or_default(|m| m.extra_args),
         };
         c.models.retain(|m| !m.name.eq_ignore_ascii_case(&name) && m.path != path);

@@ -405,12 +405,12 @@ fn a_comparison_can_be_skipped_and_the_start_goes_on() {
 }
 
 #[test]
-fn normal_ram_has_a_bar_while_a_model_has_a_part_of_it_there() {
+fn normal_ram_has_the_same_bar_as_the_card_for_every_model() {
     let shows = |rt: &Runtime<AppState>, key: &str| rt.find(key).is_some();
     let show = |name| window(scene(name).0);
     let mut rt = show("idle-experts");
     assert!(shows(&rt, "ram:forecast"));
-    assert_shows(&rt, "The model, about");
+    assert_shows(&rt, "Qwen3.8-35B-A3B would leave");
     let experts = rt.state.selected().unwrap().to_string();
     assert_eq!(rt.state.next_forecast().map(|f| f.ram_mib), Some(13_300), "what it took on FLYX before");
     rt.state.models[1].taken_ram_mib = None;
@@ -429,5 +429,34 @@ fn normal_ram_has_a_bar_while_a_model_has_a_part_of_it_there() {
     let rt = show("running-experts");
     let share = rect(&rt, "ram:model")[2] / rect(&rt, "ram-strip")[2];
     assert!((share - 13_300.0 / 32_600.0).abs() < 0.01, "{share}");
-    assert!(!shows(&show("running"), "ram-strip") && !shows(&show("idle"), "ram-strip"), "the card holds it whole");
+
+    // the owner on 2026-12-31: "still don't see ram usage when i choose the ram model", "we need to have harmonized stuff"
+    let mut rt = show("idle");
+    let (card, ram) = (rect(&rt, "strip"), rect(&rt, "ram-strip"));
+    assert_eq!((card[0], card[2], card[3]), (ram[0], ram[2], ram[3]), "one look for both");
+    let planned = |rt: &Runtime<AppState>| rt.state.ram_strip().map(|ram| (ram.planned, ram.grows));
+    let chosen = rt.state.models.iter().position(|m| Some(m.name.as_str()) == rt.state.selected()).unwrap();
+    assert_eq!(planned(&rt), Some((3671, true)), "the image projector is kept in normal RAM");
+    assert!(shows(&rt, "ram:forecast"));
+    rt.state.models[chosen].ram_beside_mib = Some(900);
+    assert_eq!(planned(&rt), Some((900, false)), "what the engine really took counts");
+    rt.state.models[chosen].ram_beside_mib = Some(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!shows(&rt, "ram:forecast"));
+    assert_shows(&rt, "fits on the GPU");
+    let mut rt = show("running");
+    assert!(shows(&rt, "ram-strip"));
+    let Run::Running { state, .. } = &rt.state.run else { panic!("it runs") };
+    let running = state.model.clone();
+    rt.state.models = scene("idle-experts").0.models;
+    rt.state.select(&experts);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_ne!(running, experts);
+    assert_shows(&rt, "This one uses about 13.0 GB of normal RAM.");
+    rt.state.ram = Ram::default();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!shows(&rt, "ram-strip"), "a Mac has one memory for both");
 }

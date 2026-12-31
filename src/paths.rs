@@ -198,7 +198,10 @@ pub struct ModelEntry {
     /// How fast it answered last in the window, in tokens a second.
     pub last_tps: Option<f64>,
     /// Normal RAM (MiB) it took when it was last started, and on which engine: they share a model out differently.
+    /// While a part of it was there by design.
     pub last_ram: Option<(Kind, u64)>,
+    /// The same while the card held it whole: what the engine keeps beside that.
+    pub last_ram_beside: Option<(Kind, u64)>,
     /// Extra llama-server arguments always added for this model.
     pub extra_args: Vec<String>,
 }

@@ -192,6 +192,13 @@ small blocks on a slow line (`download::State::block`), an expired GitHub token 
 that was running during the update from alpha.20 does not offer "Start without the drafter" if it then crashes. Not known: NVIDIA drivers older than 510.
 FLYX writes several GB to the system's temporary folder; when that is full it does not start and ember notes llama.cpp as the engine of that model.
 
+alpha.23 (branch `ram-always`; the owner: "still don't see ram usage when i choose the ram model", "we need to have harmonized stuff"): the
+bar for normal RAM no longer depends on a guess. `meter` in `src/gui/view/memory.rs` draws both memories alike, always (a Mac has one), and
+`preview` does so for a version on "Add a model". What an engine takes of RAM beside a model that the card holds is kept in
+`ModelEntry::last_ram_beside`. Before the first start the image projector counts as RAM (`ModelInfo::images_bytes`). Why the owner's bar was missing was never seen: alpha.20 and alpha.22 showed the same here with stand-ins of
+their Qwen4-35B-A3B-Uncensored files (IQ2_XS fits the card, so it had none; IQ3_S and Q4_K_M had one). Trying a start in the window links the model
+into the real `~/.config/opencode`: put it back afterwards.
+
 Signing is parked, the owner's word of 2026-12-31 ("No signing for now but keep the code and all"): updates signed with minisign are finished on
 the branch `signed-updates`, which compiles once the owner has made `minisign.pub`; its `HANDOFF.signed-updates.md` says how to go on. Windows
 through SignPath: `docs/superpowers/plans/2026-12-30-signing.md`.
