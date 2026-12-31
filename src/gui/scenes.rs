@@ -40,6 +40,7 @@ pub const ALL: &[Scene] = &[
     ("versions-drafter", versions_drafter),
     ("versions-experts", versions_experts),
     ("versions-table", versions_table),
+    ("idle-table", idle_table),
     ("versions-small-card", versions_small_card),
     ("idle-experts", idle_experts),
     ("running-experts", running_experts),
@@ -146,8 +147,12 @@ fn models() -> Vec<ModelInfo> {
 fn empty(s: &mut AppState) {
     s.loaded = true;
     s.gpu = Some(card(OTHER_MIB));
-    s.prefs =
-        Prefs { safety_mib: 512, models_dir: r"C:\Users\me\AppData\Local\ember\models".into(), ..Prefs::default() };
+    s.prefs = Prefs {
+        safety_mib: 512,
+        models_dir: r"C:\Users\me\AppData\Local\ember\models".into(),
+        auto_engines: [Kind::Llama, Kind::Flyx].into(),
+        ..Prefs::default()
+    };
     s.ram = ram(20 << 10);
     s.now_unix = STARTED_UNIX;
 }
@@ -218,6 +223,7 @@ fn engine() -> State {
         own_mib: Some(ENGINE_MIB),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        chat_host_mib: 0,
         ram_mib: 0,
         shares_ram: false,
     }
@@ -230,7 +236,7 @@ fn running(s: &mut AppState) {
     s.run = Run::Running {
         model: MUSE.into(),
         state: Box::new(engine()),
-        live: Some(Live { ctx: 65536, used: 3120, decoded: 0, busy: false }),
+        live: Some(Live { ctx: 65536, used: 3120, decoded: 0, busy: false, host_mib: 0 }),
         tps: Some(40.3),
         overflow: Some(0),
     };
@@ -524,6 +530,23 @@ fn hold_experts(s: &mut AppState) -> String {
     s.flyx.name = Some(FLYX.into());
     s.select(&name);
     name
+}
+
+/// A Qwen4 model that the card holds, but for its word table: `AD-IQ2_XXS` on a PC with 64 GB, which runs it on FLYX.
+fn idle_table(s: &mut AppState) {
+    idle(s);
+    hold_experts(s);
+    let name = "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS";
+    let model = &mut s.models[1];
+    model.name = name.into();
+    (model.size_bytes, model.memory_bytes) = ((22_067 << 20), (11_080 << 20));
+    model.images = Some("mmproj-Qwen4-35B-A3B-F16.gguf".into());
+    model.images_bytes = 861 << 20;
+    model.race = Some((Kind::Flyx, "FLYX (151 tok/s, llama.cpp 58)".into()));
+    model.last_tps = Some(151.0);
+    model.taken_ram_mib = None;
+    s.ram = Ram { total_mib: 65_229, free_mib: 57_139 };
+    s.select(name);
 }
 
 fn idle_experts(s: &mut AppState) {

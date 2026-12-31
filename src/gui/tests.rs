@@ -110,6 +110,7 @@ fn engine(model: &str) -> State {
         own_mib: Some(14089),
         report: Some(MemoryReport { model: 9465, context: 929, compute: 209, draft: Some(1990) }),
         host_mib: 0,
+        chat_host_mib: 0,
         ram_mib: 0,
         shares_ram: false,
     }

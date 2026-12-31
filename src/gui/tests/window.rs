@@ -28,7 +28,14 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     s.apply(Msg::Stopped(stopped()), now);
     assert_eq!(
         s.next_forecast(),
-        Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0, ram_grows: false })
+        Some(Forecast {
+            mib: 14089,
+            estimate: false,
+            grows: false,
+            ram_mib: 0,
+            ram_estimate: false,
+            shares_ram: false
+        })
     );
     jobs.take();
     let mut rt = window(s);
@@ -44,7 +51,14 @@ fn the_context_is_set_in_the_options_and_moves_the_forecast() {
     rt.state.models[0].ctx = Some(131_072);
     assert_eq!(
         rt.state.next_forecast(),
-        Some(Forecast { mib: 14089 + 929, estimate: true, grows: false, ram_mib: 0, ram_grows: false })
+        Some(Forecast {
+            mib: 14089 + 929,
+            estimate: true,
+            grows: false,
+            ram_mib: 0,
+            ram_estimate: false,
+            shares_ram: false
+        })
     );
     // never measured: Auto fills what is left, and says so until it has run
     let mut fresh = info("C");
@@ -529,7 +543,7 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     let mib = (12_500_000_000_u64 >> 20) + (1_500_000_000 >> 20) + 1024;
     assert_eq!(
         rt.state.next_forecast(),
-        Some(Forecast { mib, estimate: true, grows: false, ram_mib: 0, ram_grows: false })
+        Some(Forecast { mib, estimate: true, grows: false, ram_mib: 0, ram_estimate: false, shares_ram: false })
     );
     assert_shows(&rt, "(estimate)");
     let share = rect(&rt, "seg:forecast")[2] / rect(&rt, "strip")[2];
@@ -541,7 +555,14 @@ fn a_model_that_never_ran_shows_an_estimate_and_then_what_it_took() {
     rt.state.apply(Msg::Stopped(stopped()), now);
     assert_eq!(
         rt.state.next_forecast(),
-        Some(Forecast { mib: 14089, estimate: false, grows: false, ram_mib: 0, ram_grows: false })
+        Some(Forecast {
+            mib: 14089,
+            estimate: false,
+            grows: false,
+            ram_mib: 0,
+            ram_estimate: false,
+            shares_ram: false
+        })
     );
     // without its drafter it takes something else, which is not known yet
     rt.state.models[0].drafter = None;
@@ -703,7 +724,7 @@ fn every_scene_draws_in_both_themes_and_sizes() {
             }
         }
     }
-    assert_eq!(scenes::ALL.len(), 40);
+    assert_eq!(scenes::ALL.len(), 41);
 }
 
 #[test]

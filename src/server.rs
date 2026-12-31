@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
@@ -146,6 +147,13 @@ fn with_repeats(caps: &Caps, drafter: &str) -> String {
     if both { format!("{drafter},ngram-mod") } else { drafter.into() }
 }
 
+/// llama.cpp maps the model's file into memory. On Windows it cannot let go of the parts that went to the card
+/// (`unmap_fragment` does nothing there), so the whole file would stay in normal RAM beside them. Not for a model
+/// with a word table: that is only left on the disk when the file is mapped.
+fn keeps_the_file(windows: bool, caps: &Caps, meta: impl FnOnce() -> Option<Arc<gguf::Meta>>) -> bool {
+    windows && caps.has("--load-mode") && meta().is_some_and(|meta| !meta.has_table())
+}
+
 pub fn build_args(
     caps: &Caps,
     model: &ModelEntry,
@@ -241,6 +249,9 @@ pub fn build_args(
         }
     }
     push(experts.args(caps));
+    if experts == Experts::Plain && keeps_the_file(cfg!(windows), caps, || gguf::read(&model.path).ok()) {
+        push(&["--load-mode", "none"]);
+    }
     a.extend(model.extra_args.iter().cloned());
     Ok(a)
 }
@@ -395,6 +406,13 @@ pub struct Live {
     pub decoded: u32,
     /// An answer is being written.
     pub busy: bool,
+    /// What the engine keeps of the chat in normal RAM (MiB), as far as it says so. It grows with the chat.
+    pub host_mib: u64,
+}
+
+/// What an engine keeps in normal RAM on purpose now (MiB): what it did when it had loaded, and what the chat grew by.
+pub fn on_purpose(engine: &State, live: Option<&Live>) -> u64 {
+    engine.host_mib + live.map_or(0, |live| live.host_mib.saturating_sub(engine.chat_host_mib))
 }
 
 /// A count in an engine's answer; 0 when it is not there.
@@ -413,6 +431,7 @@ pub fn parse_slots(v: &Value) -> Option<Live> {
         used: count(&slot["n_prompt_tokens"]).saturating_add(decoded),
         decoded,
         busy: slot["is_processing"].as_bool().unwrap_or(false),
+        host_mib: 0,
     })
 }
 /// Asks the running engine what it does now, and how fast its last answer was. Nothing when it does not
@@ -633,6 +652,7 @@ mod tests {
             own_mib: None,
             report: None,
             host_mib: 0,
+            chat_host_mib: 0,
             ram_mib: 0,
             shares_ram: false,
         };
@@ -679,6 +699,19 @@ mod tests {
         ));
         assert!(args(&caps, &s).contains("--spec-type draft-dflash,ngram-mod "));
         assert!(args(&caps, &s).contains("--spec-draft-n-ubatch 256"));
+    }
+
+    #[test]
+    fn on_windows_the_model_file_does_not_stay_in_normal_ram() {
+        let caps = Caps::from_help("-lm, --load-mode MODE\n");
+        let plain = || Some(Arc::new(gguf::Meta::default()));
+        assert!(keeps_the_file(true, &caps, plain));
+        assert!(!keeps_the_file(false, &caps, plain), "Linux and macOS let go of it");
+        assert!(!keeps_the_file(true, &Caps::default(), plain), "an older engine");
+        let mut table = gguf::Meta::default();
+        table.kv.insert("general.architecture".into(), gguf::Value::Str("qwen4exp".into()));
+        table.kv.insert("qwen4exp.ple.layers".into(), gguf::Value::Array(1));
+        assert!(!keeps_the_file(true, &caps, || Some(Arc::new(table))), "11 GB would go to normal RAM");
     }
 
     #[test]
@@ -802,20 +835,20 @@ mod tests {
     }
 
     fn sample(busy: bool, decoded: u32) -> Live {
-        Live { ctx: 16384, used: 217 + decoded, decoded, busy }
+        Live { ctx: 16384, used: 217 + decoded, decoded, busy, host_mib: 0 }
     }
 
     #[test]
     fn reads_context_use_from_a_real_slots_answer() {
         let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/slots.json")).unwrap();
-        assert_eq!(parse_slots(&fixture), Some(Live { ctx: 16384, used: 217, decoded: 0, busy: false }));
+        assert_eq!(parse_slots(&fixture), Some(Live { ctx: 16384, used: 217, decoded: 0, busy: false, host_mib: 0 }));
     }
 
     #[test]
     fn a_busy_slot_counts_the_tokens_it_has_written() {
         let v = serde_json::json!([{"n_ctx": 8192, "is_processing": true, "n_prompt_tokens": 100,
             "next_token": [{"n_decoded": 40}]}]);
-        assert_eq!(parse_slots(&v), Some(Live { ctx: 8192, used: 140, decoded: 40, busy: true }));
+        assert_eq!(parse_slots(&v), Some(Live { ctx: 8192, used: 140, decoded: 40, busy: true, host_mib: 0 }));
     }
 
     #[test]

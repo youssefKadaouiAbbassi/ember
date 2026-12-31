@@ -16,13 +16,14 @@ Already have ember? Open it and press "Update to ...".
 
 New in this version:
 
-- **Normal RAM is always on screen, for every model.** It has the same bar as your GPU memory, right below it: what is free, what other programs use, and what the model you chose would take or takes. Before, ember only showed it when it expected a model to need normal RAM.
-- **The same two bars when you add a model.** You see what a version would take of both before you download it.
-- When you choose a model while another one runs, ember says how much normal RAM it would use.
+- **The normal RAM of Qwen4 models is right.** FLYX keeps a second copy of most of such a model in normal RAM, which makes long chats faster. ember did not count it: it said 0.8 GB for a model that takes about 9.5 GB.
+- **llama.cpp and FLYX are always the newest.** ember fetches a new build by itself when it opens and every six hours, while no model is in use. Before, you had to switch that on, and it waited until yours was a week old. You can switch it off in Settings.
+- A new llama.cpp no longer makes ember compare the engines again, which takes a minute or two. A new FLYX still does.
+- Windows: llama.cpp no longer keeps the whole model file in normal RAM after it went to the GPU.
+- Windows: a long chat on FLYX no longer counts as "overflowed into system RAM".
 
-New in alpha.22:
+New in alpha.23:
 
-- **Automatic updates, one switch for each.** In Settings, ember, llama.cpp and FLYX each have an "Automatic" switch, off until you switch it on.
-- Windows: installing or updating no longer opens a second setup window. "Cannot start" no longer shows while another model loads, and Stop and then Start works at once.
+- **Normal RAM is always on screen, for every model,** with the same bar as your GPU memory, also when you add a model.
 
 FLYX has not been tried on a Windows PC by us yet. If it does not start, ember uses llama.cpp and says so. It cannot open some files of Muse Glimmer 1.5, among them AtomicChat's; those stay on llama.cpp.

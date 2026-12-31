@@ -1,13 +1,14 @@
 //! Memory: what is taken, and what a model is expected to take.
 
 use super::{AppState, Run};
-use crate::fit::{self, Fit, Room};
+use crate::fit::{self, Fit, Parts, Room};
 use crate::gui::core::ModelInfo;
 use crate::hf::Version;
 use crate::memory::{self, Part, Segment};
-use crate::paths::State;
+use crate::paths::{Kind, State};
 
 /// What a model is expected to take of the card.
+#[expect(clippy::struct_excessive_bools, reason = "each one is a word in what the window says")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Forecast {
     pub mib: u64,
@@ -15,10 +16,12 @@ pub struct Forecast {
     pub estimate: bool,
     /// The context takes what is left, so this is the least.
     pub grows: bool,
-    /// Normal RAM it takes beside the card, by design. 0 for a model that fits.
+    /// Normal RAM it takes beside the card.
     pub ram_mib: u64,
-    /// It never ran here with a part in normal RAM, so that is the least: the engine adds to it.
-    pub ram_grows: bool,
+    /// Worked out from the file sizes, because it never ran here this way.
+    pub ram_estimate: bool,
+    /// A part of the model itself belongs there, by design.
+    pub shares_ram: bool,
 }
 
 /// The parts of normal RAM in use, in MiB.
@@ -27,8 +30,8 @@ pub struct RamStrip {
     pub others: u64,
     pub model: u64,
     pub planned: u64,
-    /// `planned` is the least.
-    pub grows: bool,
+    /// `planned` was not measured.
+    pub estimate: bool,
 }
 
 /// What a speed is like to work with.
@@ -83,13 +86,8 @@ impl AppState {
     pub fn ram_strip(&self) -> Option<RamStrip> {
         let used = self.ram.total_mib.checked_sub(self.ram.free_mib).filter(|_| self.ram.total_mib > 0)?;
         let model = if let Run::Running { state, .. } = &self.run { state.ram_mib.min(used) } else { 0 };
-        let (planned, grows) = match self.next_forecast().zip(self.picked()) {
-            Some((forecast, _)) if forecast.ram_mib > 0 => (forecast.ram_mib, forecast.ram_grows),
-            // the card holds it whole: what the engine took beside that, else what is known to go there
-            Some((_, m)) => (m.ram_beside_mib.unwrap_or(m.images_bytes >> 20), m.ram_beside_mib.is_none()),
-            None => (0, false),
-        };
-        Some(RamStrip { others: used - model, model, planned, grows })
+        let (planned, estimate) = self.next_forecast().map_or((0, false), |f| (f.ram_mib, f.ram_estimate));
+        Some(RamStrip { others: used - model, model, planned, estimate })
     }
 
     /// What other programs hold on the card now, or 2 GB when it cannot be read.
@@ -165,6 +163,31 @@ impl AppState {
         }
     }
 
+    /// The engine that is expected to win while the two were not compared: FLYX with experts. It does not open
+    /// every other model.
+    fn untried(&self, experts: bool) -> Option<Kind> {
+        (experts && self.has_flyx()).then_some(Kind::Flyx)
+    }
+
+    /// The least normal RAM (MiB) a model takes, and whether its word table is a part of that.
+    fn ram_least(&self, engine: Kind, parts: &Parts) -> (u64, bool) {
+        let images = parts.images >> 20;
+        let Some(room) = self.room() else { return (images, false) };
+        if engine == Kind::Flyx && self.has_flyx() {
+            return room.on_flyx(parts, !cfg!(windows));
+        }
+        (if parts.off_card { room.ram_for(parts.memory) } else { 0 } + images, false)
+    }
+
+    /// The same for a version that is not here yet, with its image projector or without.
+    pub fn version_ram(&self, version: &Version, images: bool) -> (u64, bool) {
+        let images = version.images.as_ref().filter(|_| images).map_or(0, |file| file.size);
+        let off_card = version.experts && self.fit_of(version).is_some_and(|fit| !fit.on_card());
+        let parts =
+            Parts { memory: version.in_memory(), table: version.table, images, experts: version.experts, off_card };
+        self.ram_least(self.prefs.defaults.engine.kind(self.untried(version.experts)), &parts)
+    }
+
     /// The same if nothing has to give way.
     pub(super) fn forecast_as_set(&self, m: &ModelInfo) -> Forecast {
         let drafter = m.drafter.is_some();
@@ -172,24 +195,45 @@ impl AppState {
         // also when there is too little normal RAM for it now: then the bar shows what is missing
         let off_card = |room: &Room| m.experts && room.ram > 0 && !fit::alone(m.memory_bytes, true, room).on_card();
         let room = self.room().filter(off_card);
+        let winner = m.race.as_ref().map(|(winner, _)| *winner);
+        let table = m.size_bytes.saturating_sub(m.memory_bytes);
+        let parts = Parts {
+            memory: m.memory_bytes,
+            table,
+            images: m.images_bytes,
+            experts: m.experts,
+            off_card: room.is_some(),
+        };
+        let engine = m.engine.kind(winner.or(self.untried(m.experts)));
+        let on_flyx = engine == Kind::Flyx && self.has_flyx();
+        let (least, _) = self.ram_least(engine, &parts);
+        let shares_ram = room.is_some() || (on_flyx && m.experts);
+        // FLYX takes less than before when there is no room for that now
+        let fits = |mib: &u64| !on_flyx || self.room().is_none_or(|room| room.spares(*mib));
+        let before = if room.is_some() { m.taken_ram_mib } else { m.ram_beside_mib }.filter(fits);
         // a limit that was lowered since leaves more to normal RAM than it took before
-        let least = |room: Room| room.ram_for(m.memory_bytes) + (m.images_bytes >> 20);
-        let ram_mib = room.map_or(0, |room| least(room).max(m.taken_ram_mib.unwrap_or(0)));
-        let ram_grows = ram_mib > 0 && m.taken_ram_mib.is_none();
+        let ram_mib = before.map_or(least, |before| if room.is_some() { before.max(least) } else { before });
+        let ram_estimate = ram_mib > 0 && before.is_none();
         let taken = self.taken.iter().find(|t| t.model == m.name && t.drafter == drafter).map(|t| {
             // the context's part grows evenly with it, the rest stays
             let context = t.context_mib * u64::from(ctx.unwrap_or(t.ctx)) / u64::from(t.ctx.max(1));
             let mib = t.mib.saturating_sub(t.context_mib) + context;
-            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false, ram_mib, ram_grows }
+            Forecast { mib, estimate: ctx != Some(t.ctx), grows: false, ram_mib, ram_estimate, shares_ram }
         });
         let tuned = m.measured_mib.filter(|(with, _)| *with == drafter);
-        let tuned =
-            tuned.map(|(_, mib)| Forecast { mib, estimate: ctx != m.auto_ctx, grows: false, ram_mib, ram_grows });
+        let tuned = tuned.map(|(_, mib)| Forecast {
+            mib,
+            estimate: ctx != m.auto_ctx,
+            grows: false,
+            ram_mib,
+            ram_estimate,
+            shares_ram,
+        });
         taken.or(tuned).unwrap_or_else(|| {
             if let Some(room) = room {
                 // the engine fills the card up to the margin
                 let mib = room.card.saturating_sub(room.keep);
-                return Forecast { mib, estimate: true, grows: false, ram_mib, ram_grows };
+                return Forecast { mib, estimate: true, grows: false, ram_mib, ram_estimate, shares_ram };
             }
             let extra = if drafter { (m.drafter_bytes >> 20) + fit::WORK_MIB } else { 0 };
             Forecast {
@@ -197,7 +241,8 @@ impl AppState {
                 estimate: true,
                 grows: ctx.is_none(),
                 ram_mib,
-                ram_grows,
+                ram_estimate,
+                shares_ram,
             }
         })
     }

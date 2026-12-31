@@ -63,6 +63,7 @@ pub fn live(status: &Value) -> Option<Live> {
         used: if busy { writing } else { kept.unwrap_or(0) },
         decoded,
         busy,
+        host_mib: context_mib(status, "host_bytes"),
     })
 }
 
@@ -73,10 +74,10 @@ pub fn last_speed(status: &Value) -> Option<f64> {
     last["decode_tok_s"].as_f64()
 }
 
-/// What the chat has on the card, in MiB.
-fn context_mib(status: &Value) -> u64 {
+/// What the chat has on the card (`device_bytes`) or in normal RAM (`host_bytes`), in MiB.
+fn context_mib(status: &Value, place: &str) -> u64 {
     let sessions = status["memory"]["sessions"].as_array().into_iter().flatten();
-    sessions.filter_map(|s| s["device_bytes"].as_u64()).sum::<u64>() >> 20
+    sessions.filter_map(|s| s[place].as_u64()).sum::<u64>() >> 20
 }
 
 /// Why it ended, in its own words.
@@ -123,8 +124,10 @@ impl Launch<'_> {
         let mut started = self
             .load(Kind::Flyx, (name, engine), &args, &env(), settings.clone(), None)
             .map_err(|e| reason(&self.log).map_or(e, |why| anyhow!(why)))?;
-        if let Some(status) = status(self.port) {
-            let context = context_mib(&status);
+        let status = status(self.port);
+        let chat = status.as_ref().map_or(0, |status| context_mib(status, "host_bytes"));
+        if let Some(status) = status {
+            let context = context_mib(&status, "device_bytes");
             started.state.ctx = live(&status).map_or(settings.ctx, |l| l.ctx);
             started.state.report = started.state.own_mib.map(|own| MemoryReport {
                 model: own.saturating_sub(context),
@@ -134,7 +137,9 @@ impl Launch<'_> {
             });
         }
         started.state.shares_ram = self.fit == Some(fit::Fit::Shared);
-        started.state.host_mib = started.state.ram_mib;
+        // it plans what goes to normal RAM and keeps the card's margin itself: what is there now is on purpose
+        let there = started.shared_mib.unwrap_or(started.state.ram_mib);
+        (started.state.host_mib, started.state.chat_host_mib) = (there, chat);
         started.state.save()?;
         Ok(started)
     }
@@ -155,16 +160,16 @@ mod tests {
         json!({
             "model": {"context": 65536},
             "state": state,
-            "memory": {"sessions": [{"id": 1, "tokens": 739, "device_bytes": 621_106_560}]},
+            "memory": {"sessions": [{"id": 1, "tokens": 739, "device_bytes": 621_106_560, "host_bytes": 284_047_104}]},
             "recent": [{"finished_at": 5.0, "decode_tok_s": 90.0}, {"finished_at": 9.0, "decode_tok_s": 117.6}],
         })
     }
 
     #[test]
     fn its_status_page_tells_context_speed_and_memory() {
-        assert_eq!(live(&page(1)), Some(Live { ctx: 65536, used: 311, decoded: 275, busy: true }));
-        assert_eq!(live(&page(0)), Some(Live { ctx: 65536, used: 739, decoded: 0, busy: false }));
-        assert_eq!((last_speed(&page(0)), context_mib(&page(0))), (Some(117.6), 592));
+        assert_eq!(live(&page(1)), Some(Live { ctx: 65536, used: 311, decoded: 275, busy: true, host_mib: 270 }));
+        assert_eq!(live(&page(0)), Some(Live { ctx: 65536, used: 739, decoded: 0, busy: false, host_mib: 270 }));
+        assert_eq!((last_speed(&page(0)), context_mib(&page(0), "device_bytes")), (Some(117.6), 592));
         assert_eq!((live(&json!({})), last_speed(&json!({}))), (None, None));
     }
 

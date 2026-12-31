@@ -361,7 +361,7 @@ pub fn newer(cfg: &Config, kind: Kind) -> Result<Option<Newer>> {
     let newest = opts.newest()?;
     let label = opts.pick(&newest).map_or_default(|picked| picked.label);
     let found = newer_than(engine, &newest.tag, now_unix());
-    Ok(found.map(|n| Newer { unasked: n.due && goes_on(cfg, (name, engine), &opts, &n.tag, &label), ..n }))
+    Ok(found.map(|n| Newer { unasked: goes_on(cfg, (name, engine), &opts, &n.tag, &label), ..n }))
 }
 
 /// Fetches the newest engine of this kind. After one that nobody asked for, what earlier ones of those brought

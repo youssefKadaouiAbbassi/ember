@@ -153,8 +153,9 @@ pub struct Race {
 impl Race {
     /// Whether it still counts for `model` as it is started now, with these versions.
     pub fn counts(&self, model: &ModelEntry, flyx: &str, llama: &str) -> bool {
-        // what FLYX refused it refuses again, and what was skipped stays skipped, whatever llama.cpp does meanwhile
-        let same_llama = self.llama == llama || self.flyx_tps.is_none();
+        // llama.cpp has a new build every few hours, which changes little. Only one that could not run the model
+        // may do so now, unless FLYX refused it too or the comparison was skipped
+        let same_llama = self.llama == llama || self.llama_tps.is_some() || self.flyx_tps.is_none();
         let same = (&self.draft, Some(self.drafts), self.ctx) == (&model.draft, model.drafter, model.ctx);
         same && self.flyx == flyx && same_llama
     }
@@ -251,8 +252,8 @@ pub struct Config {
     pub defaults: Defaults,
     /// The window installs a newer ember without being asked.
     pub auto_update: bool,
-    /// The engines it fetches a newer build of without being asked.
-    pub auto_engines: BTreeSet<Kind>,
+    /// The engines it always keeps at the newest build. Up to alpha.23 this was `auto_engines`, empty unless asked for.
+    pub newest_engines: BTreeSet<Kind>,
     /// The version of ember that was last installed over an older one.
     pub installed: Option<String>,
     /// The last engine that was downloaded and did not run here.
@@ -278,7 +279,7 @@ impl Default for Config {
             vram_cap_mib: None,
             defaults: Defaults::default(),
             auto_update: false,
-            auto_engines: BTreeSet::new(),
+            newest_engines: [Kind::Llama, Kind::Flyx].into(),
             installed: None,
             broken_engine: None,
             settled: true,
@@ -321,6 +322,9 @@ pub struct State {
     /// Working memory the engine keeps in system RAM on purpose. Windows counts it as shared too.
     #[serde(default)]
     pub host_mib: u64,
+    /// The chat's part of that, for an engine that says how large it is later: see `server::Live::host_mib`.
+    #[serde(default)]
+    pub chat_host_mib: u64,
     /// Normal RAM that went when it was loaded (MiB).
     #[serde(default)]
     pub ram_mib: u64,
@@ -513,7 +517,8 @@ mod tests {
         assert!(turn_at("start", &|waited| waited > Duration::from_millis(150)).unwrap().is_none());
         assert!(turn_at("engines", &|_| true).unwrap().is_some(), "another job");
         drop(first);
-        assert!(turn_at("start", &|_| true).unwrap().is_some());
+        // a program that another test starts at this moment holds a copy of the file until it runs
+        assert!(turn_at("start", &|waited| waited > Duration::from_secs(5)).unwrap().is_some());
         test_home::set(None);
         std::fs::remove_dir_all(&dir).ok();
     }

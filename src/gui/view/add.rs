@@ -284,10 +284,9 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
     let line = |words: String| text(words).font(figures(k.ty.ui.lh(18.0))).color(k.c.text_base).wrap();
     let fit = s.fit_of(version);
     let off_card = fit.is_some_and(|fit| !fit.on_card());
-    // a model of experts fills the card and goes on in normal RAM; the image projector is always there
-    let shared = s.room().filter(|_| off_card && version.experts);
-    let (on_card, beside) = shared.map_or((needs, 0), |room| (room.avail(), room.ram_for(version.in_memory())));
-    let in_ram = beside + version.images.as_ref().filter(|_| offer.images).map_or(0, |file| file.size >> 20);
+    // a model of experts that is bigger than the card fills it
+    let on_card = s.room().filter(|_| off_card && version.experts).map_or(needs, |room| room.avail());
+    let (in_ram, table_in_ram) = s.version_ram(version, offer.images);
     let said = match (fit, s.room()) {
         (Some(Fit::Shared), _) => vec![
             line("Bigger than your GPU, but made for this: it should still be fast.".into()),
@@ -303,7 +302,8 @@ fn choice(s: &AppState, offer: &Offer, version: &Version, k: &Kit) -> El {
         _ => vec![line(format!("Uses about {} GB of GPU memory.", gb(needs)))],
     };
     let table = (version.table > 0).then(|| {
-        line(format!("{} of it stays on your disk and takes no memory.", size(version.table))).color(k.c.text_muted)
+        let goes = if table_in_ram { "goes to your normal RAM" } else { "stays on your disk and takes no memory" };
+        line(format!("{} of it {goes}.", size(version.table))).color(k.c.text_muted)
     });
     let mut card = panel(k)
         .w_full()

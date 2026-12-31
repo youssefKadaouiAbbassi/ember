@@ -23,7 +23,7 @@ pub struct ModelInfo {
     /// Full path of the model file.
     pub file: String,
     pub size_bytes: u64,
-    /// The part of it that has to be in memory while the model runs.
+    /// The part of it that has to be in memory while the model runs. The rest is its word table.
     pub memory_bytes: u64,
     /// File name of the image projector in use.
     pub images: Option<String>,
@@ -269,7 +269,7 @@ impl Core for RealCore {
                 vram_cap_mib: cfg.vram_cap_mib,
                 safety_mib: cfg.safety_mib,
                 auto_update: cfg.auto_update,
-                auto_engines: cfg.auto_engines,
+                auto_engines: cfg.newest_engines,
                 models_dir: paths::models_dir(),
             },
             ram: gpu::ram(),
@@ -331,7 +331,7 @@ impl Core for RealCore {
             c.defaults = prefs.defaults.clone();
             (c.vram_cap_mib, c.safety_mib) = (prefs.vram_cap_mib, prefs.safety_mib);
             c.auto_update = prefs.auto_update;
-            c.auto_engines.clone_from(&prefs.auto_engines);
+            c.newest_engines.clone_from(&prefs.auto_engines);
         })?;
         Ok(())
     }

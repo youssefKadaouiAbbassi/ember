@@ -332,6 +332,31 @@ fn a_model_of_experts_bigger_than_the_card_is_offered_and_explained() {
 }
 
 #[test]
+fn a_version_says_where_its_word_table_goes() {
+    let mut s = scene("versions-table").0;
+    s.ram = Ram { total_mib: 65_229, free_mib: 57_139 };
+    s.prefs.defaults.engine = Choice::Auto;
+    let mut rt = window(s);
+    rt.click("version:IQ2_XXS");
+    rt.frame(1.0 / 60.0);
+    let share = |rt: &Runtime<AppState>| {
+        let Listing::Ready(offer) = &rt.state.listing else { panic!("versions are listed") };
+        rt.state.version_ram(offer.version().unwrap(), false)
+    };
+    let (mib, in_ram) = share(&rt);
+    assert_eq!(in_ram, !cfg!(windows), "on Windows FLYX reads it from the disk");
+    assert!(mib > 9000 && (mib > 19_000) == in_ram, "{mib}");
+    if in_ram {
+        assert_shows(&rt, "of it goes to your normal RAM.");
+    }
+    rt.state.prefs.defaults.engine = Choice::Llama;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert_shows(&rt, "of it stays on your disk and takes no memory.");
+    assert_eq!(share(&rt), (0, false));
+}
+
+#[test]
 fn the_main_screen_says_what_to_expect_of_a_model() {
     let mut rt = window_of(scene("idle-experts").0, MIN_SIZE);
     assert_shows(&rt, "of normal RAM. It should still be fast");

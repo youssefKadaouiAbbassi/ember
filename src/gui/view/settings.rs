@@ -22,7 +22,7 @@ pub fn page(s: &AppState, k: &Kit) -> El {
     let defaults = [context(s, k), drafter(s, k), images(s, k)].into_iter().chain(choice);
     let flyx = s.has_flyx().then(|| engine(s, Kind::Flyx, k));
     let updates = [ember(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx);
-    let unasked = "Automatic installs a newer version by itself, while no model is in use.";
+    let unasked = "Automatic installs the newest version by itself, while no model is in use.";
     let groups = col()
         .w_full()
         .max_w(560.0)

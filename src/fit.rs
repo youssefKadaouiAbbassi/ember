@@ -86,10 +86,46 @@ impl Room {
     pub fn ram_for(&self, size: u64) -> u64 {
         if self.holds_all(size) { size >> 20 } else { self.over(size) + SPLIT_MIB }
     }
+    /// The normal RAM (MiB) a model takes on FLYX, and whether its word table is a part of that. Where there is room
+    /// FLYX keeps a second copy of the experts there, also when the card holds them all: a long chat writes faster
+    /// with it. The table comes on top of that, but never on Windows (`keeps_tables`).
+    pub fn on_flyx(&self, parts: &Parts, keeps_tables: bool) -> (u64, bool) {
+        let copies = if parts.experts { (parts.memory >> 20).saturating_sub(ONLY_ON_CARD_MIB) } else { 0 };
+        let table = parts.table >> 20;
+        if keeps_tables && table > 0 && copies + table <= self.ram() {
+            return (FLYX_MIB + copies + table, true);
+        }
+        let least = if parts.off_card { self.over(parts.memory) + SPLIT_MIB } else { 0 };
+        (FLYX_MIB + if copies <= self.ram() { copies.max(least) } else { least }, false)
+    }
+    /// It leaves other programs enough normal RAM (MiB) when it takes this much.
+    pub fn spares(&self, mib: u64) -> bool {
+        mib <= self.ram() + FLYX_MIB
+    }
     /// Normal RAM (MiB) that has to be free before ember starts a model of experts of `size` bytes.
     pub fn ram_wanted(&self, size: u64) -> u64 {
         self.ram_for(size) + RAM_KEPT_MIB
     }
+}
+
+/// Normal RAM FLYX takes for itself: 0.8 to 1.2 GB with Qwen4 `AD-IQ2_XXS`.
+const FLYX_MIB: u64 = 1024;
+/// What of a model with experts is not in them, so that FLYX has it on the card only: 2.1 GB of Qwen4 `AD-IQ2_XXS`,
+/// 2.3 GB of `UD-IQ3_XXS`.
+const ONLY_ON_CARD_MIB: u64 = 2200;
+
+/// What of a model may be in normal RAM, in bytes.
+pub struct Parts {
+    /// What has to be in memory while it runs, on the card or not.
+    pub memory: u64,
+    /// Its word table, see `gguf::Meta::table_bytes`.
+    pub table: u64,
+    /// The image projector: llama.cpp keeps it there, FLYX on the disk.
+    pub images: u64,
+    /// See `gguf::Meta::has_experts`.
+    pub experts: bool,
+    /// It is made of experts and bigger than the card.
+    pub off_card: bool,
 }
 
 /// The least the engine needs beyond the file for its context and working memory, and what a
@@ -167,6 +203,19 @@ mod tests {
     /// A card with this much free, on a PC with 24 GB of free RAM.
     fn room(card_mib: u64) -> Room {
         Room { card: card_mib, keep: 512, ram: 24 << 10, beyond: 0 }
+    }
+
+    #[test]
+    fn flyx_keeps_a_second_copy_of_the_experts_where_there_is_room() {
+        // Qwen4 `AD-IQ2_XXS` on a 16 GB card: 9.5 GB measured with the table on the disk, 1.2 GB with little RAM free
+        let parts =
+            Parts { memory: 11_080 << 20, table: 10_987 << 20, images: 861 << 20, experts: true, off_card: false };
+        let room = |ram| Room { card: 15_400, keep: 1024, ram, beyond: 0 };
+        assert_eq!(room(57_139).on_flyx(&parts, false), (9904, false), "Windows");
+        assert_eq!(room(57_139).on_flyx(&parts, true), (20_891, true), "Linux");
+        assert_eq!(room(14_500).on_flyx(&parts, true), (9904, false));
+        assert_eq!(room(9000).on_flyx(&parts, true), (1024, false));
+        assert_eq!(room(57_139).on_flyx(&Parts { experts: false, table: 0, ..parts }, true), (1024, false));
     }
 
     #[test]

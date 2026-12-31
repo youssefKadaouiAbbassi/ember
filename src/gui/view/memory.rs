@@ -153,10 +153,6 @@ fn ram_verdict(s: &AppState, planned: u64) -> Option<(String, bool)> {
     Some((format!("{name} would leave {only}{} GB free", gb(left)), poor))
 }
 
-pub fn about(grows: bool) -> &'static str {
-    if grows { "at least" } else { "about" }
-}
-
 /// One memory: what is free of it, what there is to say about that, its bar, and what the colours mean.
 struct Meter {
     /// Of the figure, and of the bar.
@@ -197,7 +193,7 @@ fn meter(meter: &Meter, k: &Kit) -> El {
 
 /// Normal RAM, beside which a model may need a part of. It looks like the card's memory.
 fn ram(s: &AppState, k: &Kit) -> Option<Meter> {
-    let RamStrip { others, model, planned, grows } = s.ram_strip()?;
+    let RamStrip { others, model, planned, estimate } = s.ram_strip()?;
     let solid =
         |key, part, label: &str, mib| Block { key, label: label.into(), mib, ink: Ink::Solid(look::memory(part, k)) };
     let rest = if s.is_busy() { "In use" } else { name(Part::Other) };
@@ -206,8 +202,8 @@ fn ram(s: &AppState, k: &Kit) -> Option<Meter> {
         blocks.push(solid("ram:model", Part::Model, name(Part::Model), model));
     }
     if let Some(name) = s.selected().filter(|_| planned > 0) {
-        let least = if grows { " (at least)" } else { "" };
-        let label = format!("{}, once started{least}", hf::split_quant(name).0);
+        let guess = if estimate { " (estimate)" } else { "" };
+        let label = format!("{}, once started{guess}", hf::split_quant(name).0);
         blocks.push(Block { key: "ram:forecast", ..striped(label, planned, k) });
     }
     Some(Meter {

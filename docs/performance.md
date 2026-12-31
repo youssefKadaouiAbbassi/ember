@@ -74,7 +74,12 @@ Qwen4 35B-A3B, file `UD-IQ3_XXS`, on an RTX 4060 Ti 16 GB with Linux, 64K contex
 | llama.cpp | 39 and 41 |
 | FLYX | 97 and 108 |
 
-How much normal RAM FLYX takes depends on what is free: 5 to 17 GB for the Qwen4 file above. The window shows what it took last time.
+How much normal RAM FLYX takes depends on what is free: 5 to 17 GB for the Qwen4 file above. Where there is room it keeps a second
+copy of the experts there, also when the card holds the whole model. `AD-IQ2_XXS` (11.6 GB on a 16 GB card) took 9.5 GB. Without that
+copy it took 1.2 GB: short answers and reading 54,000 tokens were as fast, but the answer after those came at 58 tok/s instead of 104
+(one run). So ember lets FLYX have it, and keeps 4 GB free for other programs. On Linux the word table of a Qwen4 file (11 GB
+or more) goes to normal RAM too when there is room for both; on Windows FLYX reads it from the disk. llama.cpp always does. The window
+shows an estimate of all this before the first start, and then what it took last time.
 
 FLYX 0.4.3 opens some files of Muse Glimmer 1.5 and not others: not AtomicChat's, whose tokenizer is named `llama4` in the file, but
 those that Unsloth made and what is built on them. At 3 bits it is no faster on a 16 GB card. All with the DFlash drafter, on the same PC:

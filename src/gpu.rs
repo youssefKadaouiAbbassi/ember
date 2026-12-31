@@ -140,6 +140,25 @@ fn shared_with_gpu(total_mib: u64, available_mib: u64) -> Gpu {
     Gpu { name: String::new(), total_mib, used_mib: total_mib - available_mib.min(most), driver: String::new() }
 }
 
+/// Normal RAM (MiB) that is certainly the engine's own: on Linux all of it that is not a file's, on Windows what
+/// the card can reach. 0 when that cannot be told.
+pub fn held_mib(pid: u32) -> u64 {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).map_or(0, |status| own_kib(&status) >> 10)
+    } else {
+        shared_mib(pid).unwrap_or(0)
+    }
+}
+
+/// From Linux' account of a process, in KiB.
+fn own_kib(status: &str) -> u64 {
+    let kib = |line: &str| {
+        let size = line.strip_prefix("RssAnon:").or_else(|| line.strip_prefix("RssShmem:"))?;
+        size.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+    };
+    status.lines().filter_map(kib).sum()
+}
+
 /// Normal RAM beside the card's. Nothing on a Mac, where the card takes from the same memory.
 pub fn ram() -> Ram {
     if cfg!(target_os = "macos") { Ram::default() } else { read_ram().unwrap_or_default() }
@@ -293,6 +312,15 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_program_holds_itself_leaves_out_its_files() {
+        // FLYX with Qwen4 `AD-IQ2_XXS`, whose word table is in shared memory
+        let status =
+            "Name:\tflyx\nVmRSS:\t25280512 kB\nRssAnon:\t  587202 kB\nRssFile:\t13212057 kB\nRssShmem:\t11481907 kB\n";
+        assert_eq!(own_kib(status) >> 10, 11_786);
+        assert_eq!(own_kib("Name:\tkthreadd\n"), 0);
+    }
 
     #[test]
     fn hugging_face_is_told_which_card_this_is() {

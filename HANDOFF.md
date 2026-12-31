@@ -199,6 +199,18 @@ bar for normal RAM no longer depends on a guess. `meter` in `src/gui/view/memory
 their Qwen4-35B-A3B-Uncensored files (IQ2_XS fits the card, so it had none; IQ3_S and Q4_K_M had one). Trying a start in the window links the model
 into the real `~/.config/opencode`: put it back afterwards.
 
+alpha.24 (branch `flyx-ram`; the owner on 2026-12-31, of Qwen4 `AD-IQ2_XXS` with "0.8 GB" of RAM: "this is wrong this model takes a lot of ram to
+work"): where there is room FLYX keeps a second copy of the experts in normal RAM, also when the card holds the model (`Room::on_flyx`,
+`AppState::ram_least`). Measured with that file here, table on the disk: 9.5 GB of which 9.3 are pinned, the same with `--ram-reserve` 2.5;
+0.3 pinned with 9 or with `--backend-opt pinned_host_mb=1500`, and then 58 instead of 104 tok/s after a prompt of 54,000 tokens. FLYX's
+`--ple auto` adds the word table (10.7 GB) on Linux only, as its server.md says; not measured here, too little RAM. The projector is on the disk with FLYX. Through ember: 9904 MiB said, 9767 taken. An alpha.24 with llama.cpp b13844 went
+to b13846 by itself. Not tried on a Windows PC: `--load-mode none`, the overflow warning with FLYX. Muse IQ3_S with its
+projector on llama.cpp: 3.7 to 3.8 GB on Linux, also after four chats. On Windows llama.cpp cannot let go of a mapped file (`unmap_fragment` is
+empty there), so a model without a word table is started with `--load-mode none` (`server::keeps_the_file`): known from its source, not tried on
+Windows. What FLYX keeps on purpose is Windows' own number after loading plus what the chat grew by (`server::on_purpose`). The owner: "we want
+our thing to always ship latest": `Config::newest_engines`, both by default (alpha.22's `auto_engines` is no longer read), without the wait of a
+week, and `Race::counts` outlives a new llama.cpp.
+
 Signing is parked, the owner's word of 2026-12-31 ("No signing for now but keep the code and all"): updates signed with minisign are finished on
 the branch `signed-updates`, which compiles once the owner has made `minisign.pub`; its `HANDOFF.signed-updates.md` says how to go on. Windows
 through SignPath: `docs/superpowers/plans/2026-12-30-signing.md`.

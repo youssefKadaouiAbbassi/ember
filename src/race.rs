@@ -317,7 +317,10 @@ mod tests {
             why: None,
         };
         assert!(race.counts(&model, "v0.4.3", "b1"));
-        assert!(!race.counts(&model, "v0.4.4", "b1") && !race.counts(&model, "v0.4.3", "b2"));
+        assert!(!race.counts(&model, "v0.4.4", "b1"));
+        assert!(race.counts(&model, "v0.4.3", "b2"), "llama.cpp is a new one nearly every day");
+        let alone = Race { llama_tps: None, ..race.clone() };
+        assert!(!alone.counts(&model, "v0.4.3", "b2"), "a newer llama.cpp may be able to run it");
         assert!(!race.counts(&ModelEntry { ctx: Some(8192), ..model.clone() }, "v0.4.3", "b1"));
         assert!(!race.counts(&ModelEntry { drafter: Some(false), ..model.clone() }, "v0.4.3", "b1"));
         assert_eq!(result(&race), "FLYX (102 tok/s, llama.cpp 62)");

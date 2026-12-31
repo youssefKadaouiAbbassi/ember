@@ -483,10 +483,10 @@ fn status() -> Result<()> {
         out!("  API:      http://127.0.0.1:{}/v1", st.port);
         out!("  engine:   {}   pid {}   up {} min", st.engine, st.pid, up / 60);
         if let Some(mib) = gpu::shared_mib(st.pid) {
-            let bad = memory::overflow(Some(mib), st.host_mib) > 0;
+            let on_purpose = server::on_purpose(&st, server::now(&st).0.as_ref());
+            let bad = memory::overflow(Some(mib), on_purpose) > 0;
             out!(
-                "  system RAM used by the GPU: {mib} MiB, {} of it on purpose{}",
-                st.host_mib,
+                "  system RAM used by the GPU: {mib} MiB, {on_purpose} of it on purpose{}",
                 if bad { "  <- overflow: expect slowness" } else { "" }
             );
         }

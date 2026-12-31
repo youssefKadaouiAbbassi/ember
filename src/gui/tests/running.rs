@@ -200,7 +200,7 @@ fn stopping_without_a_memory_reading_still_says_stopped() {
 fn readings_give_context_use_and_speed() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
-    let live = |decoded| Some(Live { ctx: 65536, used: 3000 + decoded, decoded, busy: true });
+    let live = |decoded| Some(Live { ctx: 65536, used: 3000 + decoded, decoded, busy: true, host_mib: 0 });
     s.apply(Msg::Reading(Box::new(reading(Some("A"), live(0), None))), now);
     s.apply(Msg::Reading(Box::new(reading(Some("A"), live(80), None))), now + Duration::from_secs(2));
     let Run::Running { live: Some(l), tps, .. } = &s.run else { panic!("{:?}", s.run) };
@@ -211,11 +211,28 @@ fn readings_give_context_use_and_speed() {
 fn an_answer_that_fell_between_two_readings_still_shows_its_speed() {
     let (mut s, _, now) = app();
     running(&mut s, "A", now);
-    let idle = Live { ctx: 65536, used: 197, decoded: 0, busy: false };
+    let idle = Live { ctx: 65536, used: 197, decoded: 0, busy: false, host_mib: 0 };
     let mut late = reading(Some("A"), Some(idle), None);
     late.answered_tps = Some(39.5);
     s.apply(Msg::Reading(Box::new(late)), now);
     assert!(matches!(s.run, Run::Running { tps: Some(t), .. } if (t - 39.5).abs() < 0.01), "{:?}", s.run);
+}
+
+#[test]
+fn the_part_of_a_model_that_belongs_in_normal_ram_is_not_an_overflow() {
+    let (mut s, _, now) = app();
+    // Qwen4 on FLYX: its word table is where the card can reach it, which Windows counts like an overflow
+    let state = State { host_mib: 11_400, chat_host_mib: 270, ..engine("A") };
+    let read = |shared, chat| {
+        let live = Live { ctx: 65536, used: 3000, decoded: 0, busy: false, host_mib: chat };
+        Msg::Reading(Box::new(Reading { running: Some(state.clone()), ..reading(None, Some(live), Some(shared)) }))
+    };
+    s.apply(read(11_400, 270), now);
+    assert!(matches!(s.run, Run::Running { overflow: Some(0), .. }));
+    s.apply(read(14_900, 3_800), now);
+    assert!(matches!(s.run, Run::Running { overflow: Some(0), .. }), "a long chat");
+    s.apply(read(16_900, 3_800), now);
+    assert!(matches!(s.run, Run::Running { overflow: Some(1970), .. }), "a game took the card");
 }
 
 #[test]

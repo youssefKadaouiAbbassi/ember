@@ -37,7 +37,8 @@ A dot on the gear means that something newer waits in Settings, ember or an engi
 It looks for newer engines too, and Settings has an update button for each. The top of the window offers a newer FLYX at once
 and a newer llama.cpp when yours is a week old, because llama.cpp publishes new builds many times a day.
 
-ember, llama.cpp and FLYX each have an "Automatic" switch beside their button in Settings, off until you switch it on. What is
+ember, llama.cpp and FLYX each have an "Automatic" switch beside their button in Settings. It is on for the two engines, so that you
+always have their newest build, and off for ember itself. What is
 switched on updates by itself, once no model is in use and nothing is downloading. ember then closes and opens again; a version of it
 that could not be installed is left to the button. After a new engine the next start of a model compares the engines again. The engine
 from before stays on the disk, older ones that came automatically are deleted. An engine you chose yourself is left alone: one you

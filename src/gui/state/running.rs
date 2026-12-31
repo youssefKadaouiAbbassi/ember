@@ -7,7 +7,7 @@ use crate::gui::core::{ModelInfo, Reading};
 use crate::http::gb;
 use crate::paths::{Kind, State};
 use crate::run::{self, Started, Stopped};
-use crate::server::{Live, SpeedMeter};
+use crate::server::{self, Live, SpeedMeter};
 use crate::{engine, memory, opencode};
 use std::time::Instant;
 
@@ -53,8 +53,8 @@ pub enum Run {
 }
 
 /// How much of the engine spilled into system RAM, when that can be read.
-pub(super) fn spilled(shared_mib: Option<u64>, engine: &State) -> Option<u64> {
-    shared_mib.map(|mib| memory::overflow(Some(mib), engine.host_mib))
+pub(super) fn spilled(shared_mib: Option<u64>, engine: &State, live: Option<&Live>) -> Option<u64> {
+    shared_mib.map(|mib| memory::overflow(Some(mib), server::on_purpose(engine, live)))
 }
 
 impl AppState {
@@ -136,7 +136,7 @@ impl AppState {
             if started.gpu_after.is_some() {
                 self.gpu = started.gpu_after;
             }
-            let overflow = spilled(started.shared_mib, &started.state);
+            let overflow = spilled(started.shared_mib, &started.state, None);
             self.show_running(started.state, overflow);
         }
     }
@@ -168,7 +168,7 @@ impl AppState {
         match (&mut self.run, reading.running) {
             // stopped and started from the command line, or it was still loading when it was seen
             (Run::Running { state, .. }, Some(now)) if now.pid != state.pid || now.own_mib != state.own_mib => {
-                let overflow = spilled(reading.shared_mib, &now);
+                let overflow = spilled(reading.shared_mib, &now, reading.live.as_ref());
                 self.show_running(now, overflow);
             }
             (Run::Running { live, tps, overflow, state, .. }, Some(_)) => {
@@ -177,8 +177,8 @@ impl AppState {
                     // a short answer comes and goes between two readings: the engine knows its speed
                     *tps = if sample.busy { sampled } else { reading.answered_tps.or(sampled) };
                 }
+                *overflow = spilled(reading.shared_mib, state, reading.live.as_ref());
                 *live = reading.live;
-                *overflow = spilled(reading.shared_mib, state);
             }
             (Run::Running { model, state, .. }, None) => {
                 self.run = Run::Failed {
@@ -191,7 +191,7 @@ impl AppState {
             }
             // started from the command line while the window was open
             (Run::Idle | Run::Failed { .. }, Some(state)) => {
-                let overflow = spilled(reading.shared_mib, &state);
+                let overflow = spilled(reading.shared_mib, &state, reading.live.as_ref());
                 self.show_running(state, overflow);
             }
             (Run::Idle | Run::Failed { .. }, None)

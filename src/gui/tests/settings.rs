@@ -415,7 +415,7 @@ fn normal_ram_has_the_same_bar_as_the_card_for_every_model() {
     assert_eq!(rt.state.next_forecast().map(|f| f.ram_mib), Some(13_300), "what it took on FLYX before");
     rt.state.models[1].taken_ram_mib = None;
     let first = rt.state.next_forecast().unwrap();
-    assert!(first.ram_grows && first.ram_mib < 13_300, "only the least is known before it ran");
+    assert!(first.ram_estimate && first.ram_mib < 13_300, "only the least is known before it ran");
     rt.click(&format!("start:{experts}"));
     assert!(shows(&rt, "ram-strip") && !shows(&rt, "ram:forecast"), "it stays while the model is loaded");
 
@@ -434,7 +434,7 @@ fn normal_ram_has_the_same_bar_as_the_card_for_every_model() {
     let mut rt = show("idle");
     let (card, ram) = (rect(&rt, "strip"), rect(&rt, "ram-strip"));
     assert_eq!((card[0], card[2], card[3]), (ram[0], ram[2], ram[3]), "one look for both");
-    let planned = |rt: &Runtime<AppState>| rt.state.ram_strip().map(|ram| (ram.planned, ram.grows));
+    let planned = |rt: &Runtime<AppState>| rt.state.ram_strip().map(|ram| (ram.planned, ram.estimate));
     let chosen = rt.state.models.iter().position(|m| Some(m.name.as_str()) == rt.state.selected()).unwrap();
     assert_eq!(planned(&rt), Some((3671, true)), "the image projector is kept in normal RAM");
     assert!(shows(&rt, "ram:forecast"));
@@ -459,4 +459,43 @@ fn normal_ram_has_the_same_bar_as_the_card_for_every_model() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert!(!shows(&rt, "ram-strip"), "a Mac has one memory for both");
+}
+
+/// The owner on 2026-12-31, of `AD-IQ2_XXS` with "0.8 GB" of RAM: "this is wrong this model takes a lot of ram to work".
+#[test]
+fn what_flyx_keeps_in_normal_ram_is_counted_though_the_card_holds_the_model() {
+    let (mut s, _) = scene("idle-table");
+    let planned = |s: &AppState| s.ram_strip().map(|ram| (ram.planned, ram.estimate)).unwrap();
+    // a second copy of the experts; the word table too, but not on Windows
+    let (copies, images) = (1024 + 11_080 - 2200, 861);
+    let all = copies + if cfg!(windows) { 0 } else { 22_067 - 11_080 };
+    assert_eq!(planned(&s), (all, true));
+    s.models[1].race = None;
+    assert_eq!(planned(&s).0, all, "not compared yet: FLYX is the faster one with such a model");
+    s.models[1].engine = Choice::Llama;
+    assert_eq!(planned(&s).0, images, "llama.cpp keeps only the images' part there");
+    s.models[1].engine = Choice::Flyx;
+    s.models[1].ram_beside_mib = Some(12_400);
+    assert_eq!(planned(&s), (12_400, false), "what it really took");
+    s.ram.free_mib = 14_000;
+    assert_eq!(planned(&s), (copies, true), "there is no room for that now");
+    s.ram.free_mib = 9_000;
+    assert_eq!(planned(&s), (1024, true), "nor for the copies");
+}
+
+/// The owner on 2026-12-31: "the llama cpp version packaged in our thing is always outdated, we want our thing to always
+/// ship latest".
+#[test]
+fn both_engines_are_kept_at_the_newest_build_unless_that_is_switched_off() {
+    let _home = TempHome::new("newest");
+    let auto = || RealCore.snapshot().unwrap().prefs.auto_engines;
+    let both = [Kind::Llama, Kind::Flyx].into();
+    assert_eq!(auto(), both);
+    // alpha.22 and alpha.23 wrote that nobody had asked for it
+    let old = r#"{ "auto_update": false, "auto_engines": [] }"#;
+    std::fs::write(crate::paths::home().join("config.json"), old).unwrap();
+    assert_eq!(auto(), both);
+    let prefs = RealCore.snapshot().unwrap().prefs;
+    RealCore.set_prefs(&Prefs { auto_engines: [Kind::Flyx].into(), ..prefs }).unwrap();
+    assert_eq!(auto(), [Kind::Flyx].into(), "somebody switched it off");
 }

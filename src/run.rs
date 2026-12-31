@@ -489,7 +489,8 @@ fn settle(
     let log_text = server::log_text(&state.log);
     state.report = memory::parse_report(&log_text);
     state.host_mib = memory::parse_host(&log_text);
-    state.ram_mib = free_ram_mib.saturating_sub(gpu::ram().free_mib);
+    // other programs may have given some back while it loaded, so not less than what it holds itself
+    state.ram_mib = free_ram_mib.saturating_sub(gpu::ram().free_mib).max(gpu::held_mib(state.pid));
     state.own_mib = if cfg!(target_os = "macos") {
         // the GPU shares the memory with everything else, so a difference says little
         state.report.as_ref().map(memory::MemoryReport::total)
