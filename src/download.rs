@@ -261,14 +261,20 @@ impl Stream {
     /// the end.
     fn take(&self) -> Result<Option<(Vec<u8>, u64)>> {
         let mut state = lock(&self.state);
-        let nothing = |state: &State| state.blocks.front().is_some_and(|b| b.data.is_empty() && !b.complete);
+        // without a block it is the end, or a connection is just about to ask for the next one
+        let missing = |state: &State| self.size.is_some_and(|size| state.next < size);
+        let nothing = |state: &State| state.blocks.front().map_or(missing(state), |b| b.data.is_empty() && !b.complete);
         let ended = |state: &State| state.failure.is_some() && self.size.is_none();
         if nothing(&state) && !ended(&state) {
             let waited = self.changed.wait_timeout(state, Duration::from_millis(200));
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
-        let Some(block) = state.blocks.front_mut() else { return Ok(None) };
-        let (data, complete) = (std::mem::take(&mut block.data), block.complete);
+        let more = missing(&state);
+        let (data, complete) = match state.blocks.front_mut() {
+            Some(block) => (std::mem::take(&mut block.data), block.complete),
+            None if more => (Vec::new(), false),
+            None => return Ok(None),
+        };
         if complete {
             state.blocks.pop_front();
             state.first += 1;
@@ -663,6 +669,21 @@ mod tests {
             }
         });
         (url, log)
+    }
+
+    #[test]
+    fn a_file_is_not_at_its_end_while_nobody_has_asked_for_the_next_block_yet() {
+        let stream = Stream::new(0, 10, Some(20));
+        assert!(stream.put(0, &[1; 10]));
+        stream.complete(0);
+        assert_eq!(stream.take().unwrap(), Some((vec![1; 10], 10)));
+        assert_eq!(stream.take().unwrap(), Some((Vec::new(), 10)), "ten bytes are missing");
+        let (block, start, end) = stream.claim().unwrap();
+        assert_eq!((block, start, end), (1, 10, 20));
+        assert!(stream.put(block, &[2; 10]));
+        stream.complete(block);
+        assert_eq!(stream.take().unwrap(), Some((vec![2; 10], 20)));
+        assert_eq!(stream.take().unwrap(), None);
     }
 
     #[test]
