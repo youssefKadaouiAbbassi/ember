@@ -29,8 +29,9 @@ yourself; Settings has the choice for all models.
 ## Updates
 
 When ember opens, and every six hours while it is open, it asks GitHub whether there is a newer version and shows an
-"Update to ..." button if so. It installs only when you press it (or run `ember update`), checks the download first, and
-keeps models and settings. A model that is running goes on running. Nothing looks for updates while ember is closed.
+"Update to ..." button if so. It installs only when you press it (or run `ember update`), checks first that the download is
+signed by ember's maker, and keeps models and settings. A model that is running goes on running. Nothing looks for updates
+while ember is closed.
 
 With "Update automatically" switched on in Settings, ember installs a newer version of itself without the press, once no model
 is in use and nothing is downloading, and opens again. A version that could not be installed is left to the button. Engines are

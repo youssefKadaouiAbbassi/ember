@@ -4,8 +4,9 @@ Goal: a Windows window for ember (Rune, GPU-drawn) that adds, downloads and star
 core; llama.cpp only (magnitude 0.3.51 was measured on 2026-12-24: it cannot load Muse IQ3_S with its drafter in
 16 GB and gives 17 tok/s without it, against ember's 46).
 
-Releasing: bump `Cargo.toml`, rewrite `docs/release-notes.md`, merge, push a tag `v*`. GitHub
-(`.github/workflows/build.yml`) builds, uses and publishes `ember-setup.exe`, `ember-macos.dmg` and
+Releasing: bump `Cargo.toml`, rewrite `docs/release-notes.md`, merge, push a tag `v*`. GitHub makes a draft; the owner runs
+`scripts/sign-release.sh VERSION`, which signs and publishes it. GitHub
+(`.github/workflows/build.yml`) builds and uses `ember-setup.exe`, `ember-macos.dmg` and
 `ember-linux.AppImage` (`scripts/bundle.sh`, `scripts/smoke.sh`). Pushing a change to `.github/workflows` needs SSH:
 the `gh` token has no `workflow` scope. Every release is published as "Latest", alphas too (the owner chose this on
 2026-12-25), because the download links in the README follow it. The window is the "Launcher": one model in a

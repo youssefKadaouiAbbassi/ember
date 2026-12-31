@@ -31,6 +31,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04
 # revision. Colours, type and controls are rune-kit's own.
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "5f6a44bebfe71ff04f8e9eadd8fa63f0735800f2" }
 semver = "1.0.28"
+minisign-verify = "0.3.2"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"

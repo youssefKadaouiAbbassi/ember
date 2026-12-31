@@ -17,6 +17,10 @@ Once it is active, this page says from which version on.
   else are reviewed before they go in.
 - **Approvers:** [youssefKadaouiAbbassi](https://github.com/youssefKadaouiAbbassi). Every release is approved by hand.
 
+- **Updates:** ember installs an update of itself only when it is signed with a second key, which is not on GitHub
+  ([`minisign.pub`](../minisign.pub) is its public half). To check a download by hand:
+  `minisign -V -p minisign.pub -m checksums.txt -x checksums.txt.minisig`, then `sha256sum --check checksums.txt`.
+
 ## Privacy policy
 
 ember has no account, no statistics and no server of its own. Models run on your computer, and what you write to them stays
