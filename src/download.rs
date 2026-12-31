@@ -16,10 +16,12 @@ use ureq::ResponseExt;
 /// On a line of 1 Gbit/s, six rounds in turn on a file of 5 GB (2026-12-30): one connection got 32 to
 /// 88 MB/s, 61 on average; eight got 73 to 101, 88 on average. Sixteen were not faster.
 pub const CONNECTIONS: usize = 8;
-/// What one request asks for.
+/// What one request asks for at the most.
 const BLOCK: u64 = if cfg!(test) { 64 << 10 } else { 8 << 20 };
+/// And at the least, until the speed is known.
+const LEAST: u64 = BLOCK / 8;
 /// How many blocks may be under way or wait for the one before them. Their size is the most memory a
-/// download takes, and the most that has to be fetched again after it was cancelled.
+/// download takes, and the most that has to be fetched again after it was cancelled: two seconds' worth.
 const AHEAD: usize = 2 * CONNECTIONS;
 /// How long a download may go without a single byte before it counts as interrupted.
 const STALLED: Duration = Duration::from_mins(1);
@@ -166,10 +168,23 @@ struct State {
     /// Bytes that arrived, those before this download included.
     arrived: u64,
     heard: Instant,
+    /// When this download began, and what was there before it.
+    began: (Instant, u64),
     /// Why nothing arrives.
     failure: Option<Error>,
     /// Nobody wants any more of it.
     over: bool,
+}
+
+impl State {
+    /// What one connection fetches in a second.
+    fn block(&self) -> u64 {
+        let (since, before) = self.began;
+        let speed = (self.arrived - before) as f64 / since.elapsed().as_secs_f64().max(0.1);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a speed")]
+        let block = (speed / CONNECTIONS as f64) as u64;
+        block.clamp(LEAST, BLOCK)
+    }
 }
 
 #[derive(Default)]
@@ -183,7 +198,7 @@ impl Stream {
     fn new(have: u64, next: u64, size: Option<u64>) -> Stream {
         let blocks = VecDeque::from([Block::default()]);
         let (heard, failure) = (Instant::now(), None);
-        let state = State { blocks, first: 0, next, arrived: have, heard, failure, over: false };
+        let state = State { blocks, first: 0, next, arrived: have, heard, began: (heard, have), failure, over: false };
         Stream { size, state: Mutex::new(state), changed: Condvar::new() }
     }
 
@@ -198,7 +213,7 @@ impl Stream {
         while state.blocks.len() >= AHEAD && !state.over {
             state = self.wait(state);
         }
-        let (start, end) = (state.next, size.min(state.next + BLOCK));
+        let (start, end) = (state.next, size.min(state.next + state.block()));
         if state.over || start == end {
             return None;
         }
@@ -358,11 +373,11 @@ pub fn fetch(
     }
     let mut have = file.metadata()?.len();
     let source = Source { url: url.into(), bearer: bearer.map(str::to_string), direct: Mutex::new(None) };
-    let mut resp = source.ask(have, have + BLOCK)?;
+    let mut resp = source.ask(have, have + LEAST)?;
     if resp.status().as_u16() == 416 && size_in(&resp) != Some(have) {
         // the partial file is longer than what is there now: start over
         have = 0;
-        resp = source.ask(0, BLOCK)?;
+        resp = source.ask(0, LEAST)?;
     }
     let status = resp.status().as_u16();
     let total = match status {
@@ -391,7 +406,7 @@ pub fn fetch(
     let mut done = have;
     if status != 416 {
         let size = total.filter(|_| status == 206);
-        let end = size.map_or(u64::MAX, |size| size.min(have + BLOCK));
+        let end = size.map_or(u64::MAX, |size| size.min(have + LEAST));
         let stream = Arc::new(Stream::new(have, end, size));
         let mut told = have;
         let result = write_all(&stream, source, (resp, have, end), &mut file, &mut |piece, arrived| {
@@ -431,7 +446,7 @@ fn write_all(
     file: &mut File,
     after: &mut dyn FnMut(&[u8], u64) -> Result<()>,
 ) -> Result<()> {
-    let blocks = stream.size.map_or(1, |size| (size - first.1).div_ceil(BLOCK));
+    let blocks = stream.size.map_or(1, |size| (size - first.1).div_ceil(LEAST));
     let connections = usize::try_from(blocks).map_or(CONNECTIONS, |blocks| blocks.min(CONNECTIONS));
     let (source, mut first) = (Arc::new(source), Some(first));
     for _ in 0..connections {
@@ -646,6 +661,22 @@ mod tests {
             }
         });
         (url, log)
+    }
+
+    #[test]
+    fn a_slow_line_gets_small_blocks() {
+        let stream = Stream::new(100, 200, Some(1 << 40));
+        let claimed = |arrived| {
+            let mut state = lock(&stream.state);
+            (state.began.0, state.arrived) = (Instant::now().checked_sub(Duration::from_secs(10)).unwrap(), arrived);
+            drop(state);
+            let (_, start, end) = stream.claim().unwrap();
+            end - start
+        };
+        assert_eq!(claimed(100), LEAST);
+        let some = claimed(100 + 10 * CONNECTIONS as u64 * 3 * LEAST);
+        assert!((2 * LEAST..=3 * LEAST).contains(&some), "{some}");
+        assert_eq!(claimed(1 << 39), BLOCK);
     }
 
     fn sample() -> (Arc<Vec<u8>>, String) {
