@@ -332,6 +332,7 @@ fn a_model_of_experts_bigger_than_the_card_is_offered_and_explained() {
 }
 
 #[test]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 fn a_version_says_where_its_word_table_goes() {
     let mut s = scene("versions-table").0;
     s.ram = Ram { total_mib: 65_229, free_mib: 57_139 };

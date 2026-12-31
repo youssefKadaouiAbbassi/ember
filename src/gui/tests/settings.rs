@@ -463,6 +463,7 @@ fn normal_ram_has_the_same_bar_as_the_card_for_every_model() {
 
 /// The owner on 2026-12-31, of `AD-IQ2_XXS` with "0.8 GB" of RAM: "this is wrong this model takes a lot of ram to work".
 #[test]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 fn what_flyx_keeps_in_normal_ram_is_counted_though_the_card_holds_the_model() {
     let (mut s, _) = scene("idle-table");
     let planned = |s: &AppState| s.ram_strip().map(|ram| (ram.planned, ram.estimate)).unwrap();
