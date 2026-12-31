@@ -61,7 +61,7 @@ fn every_other_job_ends_in_a_message() {
     assert!(matches!(run(&core, choice)[..], [Msg::Snapshot(_)]));
     let prefs = Prefs { vram_cap_mib: Some(8192), ..Prefs::default() };
     assert!(matches!(run(&core, Job::SetPrefs(prefs))[..], [Msg::Snapshot(_)]));
-    let fetched = run(&core, Job::UpdateEngine(Kind::Llama));
+    let fetched = run(&core, Job::UpdateEngine { kind: Kind::Llama, unasked: false });
     assert!(
         matches!(&fetched[..], [Msg::FetchingEngine(..), Msg::EngineUpdated(_, Ok(_)), Msg::Snapshot(_)]),
         "{fetched:?}"

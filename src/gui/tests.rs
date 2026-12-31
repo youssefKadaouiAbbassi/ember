@@ -122,7 +122,6 @@ fn snapshot(running: Option<&str>) -> Snapshot {
         running: running.map(engine),
         prefs: Prefs { safety_mib: 512, ..Prefs::default() },
         ram: Ram { total_mib: 32 << 10, free_mib: 20 << 10 },
-        installed: None,
         pending: None,
     }
 }
@@ -238,9 +237,9 @@ impl Core for FakeCore {
         Ok(())
     }
     fn newer_engine(&self, _: Kind) -> Result<Option<Newer>> {
-        Ok(Some(Newer { tag: "b2".into(), due: true }))
+        Ok(Some(Newer { tag: "b2".into(), due: true, unasked: false }))
     }
-    fn update_engine(&self, _: Kind, on: &dyn Fn(Event)) -> Result<String> {
+    fn update_engine(&self, _: Kind, _: bool, on: &dyn Fn(Event)) -> Result<String> {
         on(Event::Progress { done: 1, total: 2 });
         Ok("b2-cuda".into())
     }

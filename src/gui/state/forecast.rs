@@ -177,7 +177,9 @@ impl AppState {
     pub(super) fn forecast_as_set(&self, m: &ModelInfo) -> Forecast {
         let drafter = m.drafter.is_some();
         let ctx = m.ctx.or(m.auto_ctx);
-        let room = self.room().filter(|_| self.fit_alone_of(m) == Some(Fit::Shared));
+        // also when there is too little normal RAM for it now: then the bar shows what is missing
+        let off_card = |room: &Room| m.experts && room.ram > 0 && !fit::alone(m.memory_bytes, true, room).on_card();
+        let room = self.room().filter(off_card);
         // a limit that was lowered since leaves more to normal RAM than it took before
         let ram_mib = room.map_or(0, |room| room.ram_for(m.memory_bytes).max(m.taken_ram_mib.unwrap_or(0)));
         let ram_grows = ram_mib > 0 && m.taken_ram_mib.is_none();

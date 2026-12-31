@@ -2,8 +2,7 @@
 //! handed to the setup. Nothing is looked up or installed unless ember is open and asks.
 
 use crate::events::{Cancel, Event};
-use crate::paths::{self, Config};
-use crate::{download, github, install};
+use crate::{download, github, install, paths};
 use anyhow::{Context, Result};
 use semver::Version;
 
@@ -78,15 +77,7 @@ pub fn apply(release: &Release, cancel: &Cancel, on: &dyn Fn(Event)) -> Result<(
     download::fetch(&release.url, &setup, None, Some(&release.sha256), cancel, &|done, total| {
         on(Event::Progress { done, total });
     })?;
-    // noted before, because the setup closes this ember: a version whose setup does not work is not
-    // installed again and again. One that was not even downloaded is tried again
-    let before = Config::load()?.installed;
-    Config::update(|c| c.installed = Some(release.version.clone()))?;
-    let done = install::replace_with(&setup).context("the update could not be started");
-    if done.is_err() {
-        Config::update(|c| c.installed = before)?;
-    }
-    done
+    install::replace_with(&setup).context("the update could not be started")
 }
 
 #[cfg(test)]
@@ -114,19 +105,6 @@ mod tests {
         assert_eq!(left, ["0.2.0-alpha.11"]);
         paths::test_home::set(None);
         std::fs::remove_dir_all(&home).ok();
-    }
-
-    #[test]
-    fn an_update_that_did_not_arrive_is_tried_again() {
-        let home = std::env::temp_dir().join(format!("ember-update-lost-{}", std::process::id()));
-        paths::test_home::set(Some(home.clone()));
-        // nobody listens there
-        let release = Release { url: "http://127.0.0.1:9/ember-setup.exe".into(), ..Release::sample("9.0.0") };
-        let failed = apply(&release, &Cancel::default(), &|_| {}).is_err();
-        let noted = Config::load().unwrap().installed;
-        paths::test_home::set(None);
-        std::fs::remove_dir_all(&home).ok();
-        assert!(failed && noted.is_none(), "{noted:?}");
     }
 
     #[test]

@@ -56,9 +56,9 @@ pub fn run_job(core: &dyn Core, job: Job, send: &dyn Fn(Msg)) {
         Job::LookForEngine(kind) => {
             send(Msg::EngineLooked(kind, core.newer_engine(kind).map_err(|e| format!("{e:#}"))));
         }
-        Job::UpdateEngine(kind) => {
+        Job::UpdateEngine { kind, unasked } => {
             let forward = paced(|event| send(Msg::FetchingEngine(kind, event)));
-            send(Msg::EngineUpdated(kind, core.update_engine(kind, &forward).map_err(|e| format!("{e:#}"))));
+            send(Msg::EngineUpdated(kind, core.update_engine(kind, unasked, &forward).map_err(|e| format!("{e:#}"))));
             snapshot();
         }
         Job::RememberSpeed { model, tps } => {

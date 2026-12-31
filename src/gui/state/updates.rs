@@ -1,6 +1,6 @@
 //! Newer versions of ember and of the engines: looking for them, offering and installing them.
 
-use super::{AppState, Job, Listing, Over, Page, Run, percent_of};
+use super::{AppState, Job, Listing, Run, percent_of};
 use crate::engine::Newer;
 use crate::events::Event;
 use crate::http::first_line;
@@ -63,6 +63,8 @@ pub struct Engine {
     /// The build in use, once there is one.
     pub name: Option<String>,
     pub update: Update<Newer>,
+    /// Its last update failed. The next automatic one waits for the next look.
+    pub failed: bool,
 }
 
 /// The version in an engine's name: `b13805` of `b13805-cuda13.5`, `0.4.3` of `flyx-0.4.3`.
@@ -117,18 +119,20 @@ impl AppState {
         matches!(self.update, Update::Ready(_)) || waits(Kind::Llama) || waits(Kind::Flyx)
     }
 
-    /// With automatic updates on, installs a newer ember as soon as that disturbs nobody: no model
-    /// is in use, and nothing is being chosen or typed.
-    pub(super) fn update_unasked(&mut self) {
-        let Update::Ready(to) = &self.update else { return };
-        let untried = self.tried.as_ref() != Some(&to.version);
+    /// With automatic updates on, fetches newer engines, one after the other, while no model is in use.
+    pub(super) fn update_engines_unasked(&mut self) {
         let quiet = matches!(self.run, Run::Idle | Run::Failed { .. })
-            && self.page != Page::Add
-            && self.over == Over::Nothing
-            && self.dialog.is_none()
-            && !self.picker.is_open();
-        if self.prefs.auto_update && untried && quiet {
-            self.press_update();
+            && !matches!(self.update, Update::Fetching { .. })
+            && self.can_update();
+        if !self.prefs.auto_update || !quiet {
+            return;
+        }
+        let waits = |kind: &Kind| {
+            let engine = self.engine(*kind);
+            !engine.failed && matches!(&engine.update, Update::Ready(newer) if newer.unasked)
+        };
+        if let Some(kind) = [Kind::Llama, Kind::Flyx].into_iter().find(waits) {
+            self.fetch_engine(kind, true);
         }
     }
 
@@ -152,21 +156,25 @@ impl AppState {
     }
 
     pub fn update_engine(&mut self, kind: Kind) {
-        if self.held_by_update() {
-            return;
+        if !self.held_by_update() {
+            self.fetch_engine(kind, false);
         }
+    }
+
+    fn fetch_engine(&mut self, kind: Kind, unasked: bool) {
         let engine = self.engine_mut(kind);
         if let Update::Ready(to) = &engine.update {
             engine.update = Update::Fetching { to: to.clone(), percent: 0 };
-            self.send(Job::UpdateEngine(kind));
+            self.send(Job::UpdateEngine { kind, unasked });
         }
     }
 
     pub(super) fn engine_updated(&mut self, kind: Kind, done: Result<String, String>) {
-        let update = &mut self.engine_mut(kind).update;
+        let engine = self.engine_mut(kind);
+        engine.failed = done.is_err();
         match done {
-            Ok(_) => *update = Update::Newest,
-            Err(_) => update.failed(),
+            Ok(_) => engine.update = Update::Newest,
+            Err(_) => engine.update.failed(),
         }
         self.notice = Some(match done {
             Ok(name) if matches!(self.run, Run::Running { .. }) => {

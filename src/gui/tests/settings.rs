@@ -133,7 +133,7 @@ fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     };
-    let newer = |due| Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due })));
+    let newer = |due| Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due, unasked: false })));
     // most days there is a newer build: only the settings say so, until the one in use is old
     show(&mut rt, Page::Home, newer(false));
     assert!(rt.find("update-engine").is_none());
@@ -141,7 +141,7 @@ fn an_engine_update_is_offered_only_while_there_is_a_newer_one() {
     assert_shows(&rt, "Update to b2");
     show(&mut rt, Page::Home, newer(true));
     rt.click("update-engine");
-    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine(Kind::Llama)]));
+    assert!(matches!(&jobs.take()[..], [Job::UpdateEngine { kind: Kind::Llama, unasked: false }]));
     rt.state.update_engine(Kind::Llama);
     assert!(jobs.is_empty(), "once is enough");
     show(&mut rt, Page::Home, Msg::FetchingEngine(Kind::Llama, Event::Progress { done: 1, total: 2 }));
@@ -328,7 +328,7 @@ mod second_engine {
         let (mut s, jobs, now) = app();
         s.gpu = Some(with_driver("591.44"));
         s.flyx.name = Some("flyx-0.4.3".into());
-        let found = Some(Newer { tag: "v0.4.4".into(), due: true });
+        let found = Some(Newer { tag: "v0.4.4".into(), due: true, unasked: false });
         s.apply(Msg::EngineLooked(Kind::Flyx, Ok(found)), now);
         let mut rt = window(s);
         assert_shows(&rt, "Update FLYX");
@@ -337,7 +337,7 @@ mod second_engine {
         rt.frame(1.0 / 60.0);
         assert_shows(&rt, "0.4.3");
         rt.click("update-engine:flyx");
-        assert!(matches!(&jobs.take()[..], [Job::UpdateEngine(Kind::Flyx)]));
+        assert!(matches!(&jobs.take()[..], [Job::UpdateEngine { kind: Kind::Flyx, unasked: false }]));
         rt.state.apply(Msg::EngineUpdated(Kind::Flyx, Ok("flyx-0.4.4".into())), now);
         assert_eq!(rt.state.notice.as_deref(), Some("Updated to FLYX 0.4.4."));
         assert_eq!(rt.state.llama.update, Update::Unknown);
@@ -388,6 +388,13 @@ fn normal_ram_has_a_bar_while_a_model_has_a_part_of_it_there() {
     assert!(first.ram_grows && first.ram_mib < 13_300, "only the least is known before it ran");
     rt.click(&format!("start:{experts}"));
     assert!(shows(&rt, "ram-strip") && !shows(&rt, "ram:forecast"), "it stays while the model is loaded");
+
+    let mut rt = show("idle-experts");
+    rt.state.ram.free_mib = 6_000;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_shows(&rt, "Cannot start");
+    assert!(shows(&rt, "ram:forecast"), "it says that normal RAM is missing, so it shows it");
 
     let rt = show("running-experts");
     let share = rect(&rt, "ram:model")[2] / rect(&rt, "ram-strip")[2];

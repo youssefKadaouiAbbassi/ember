@@ -21,8 +21,8 @@ pub fn page(s: &AppState, k: &Kit) -> El {
     let choice = s.has_flyx().then(|| engine_choice(s, k));
     let defaults = [context(s, k), drafter(s, k), images(s, k)].into_iter().chain(choice);
     let flyx = s.has_flyx().then(|| engine(s, Kind::Flyx, k));
-    let ember =
-        [version(s, k), auto_update(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx).chain([folder(s, k)]);
+    let ember = [version(s, k), engine(s, Kind::Llama, k)].into_iter().chain(flyx);
+    let ember = ember.chain([auto_update(s, k), folder(s, k)]);
     let groups = col()
         .w_full()
         .max_w(560.0)
@@ -118,8 +118,12 @@ fn version(s: &AppState, k: &Kit) -> El {
 }
 
 fn auto_update(s: &AppState, k: &Kit) -> El {
-    let about = "Installs a newer ember by itself when no model is in use, and opens again";
-    switch("auto-update", "Update automatically", about, s.prefs.auto_update, |p, on| p.auto_update = on, k)
+    let about = if s.has_flyx() {
+        "Fetches a newer llama.cpp or FLYX when no model is in use"
+    } else {
+        "Fetches a newer llama.cpp when no model is in use"
+    };
+    switch("auto-update", "Update engines automatically", about, s.prefs.auto_update, |p, on| p.auto_update = on, k)
 }
 
 /// The button for a newer version: to look for one, and to take it once there is one.

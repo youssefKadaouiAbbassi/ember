@@ -78,39 +78,45 @@ fn a_newer_ember_is_offered_and_installs_only_when_pressed() {
     assert_eq!(rt.state.apply(Msg::UpdateStarted(Ok(())), now), Next::Quit);
 }
 
-/// The owner on 2026-12-30: "there should be an auto update button".
+/// The owner on 2026-12-31: "auto updates should only exist for llama cpp and FLYX".
 #[test]
-fn with_automatic_updates_a_newer_ember_installs_itself_when_nobody_is_disturbed() {
-    let found = |version: &str| Msg::Looked(Ok(Some(Release::sample(version))));
+fn automatic_updates_are_for_engines_and_never_for_ember() {
     let (mut s, jobs, now) = app();
+    let found = |kind, unasked| Msg::EngineLooked(kind, Ok(Some(Newer { tag: "b2".into(), due: true, unasked })));
+    let fetched = |jobs: &Jobs| match &jobs.take()[..] {
+        [] => None,
+        [Job::UpdateEngine { kind, unasked: true }] => Some(*kind),
+        _ => panic!("something else began"),
+    };
+    s.apply(found(Kind::Llama, true), now);
+    assert_eq!(fetched(&jobs), None, "it is switched off");
+    s.prefs.auto_update = true;
+    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
+    assert_eq!(fetched(&jobs), Some(Kind::Llama));
+    s.apply(found(Kind::Flyx, true), now);
+    assert_eq!(fetched(&jobs), None, "one after the other");
+    s.apply(Msg::EngineUpdated(Kind::Llama, Err("offline".into())), now);
+    assert_eq!(fetched(&jobs), Some(Kind::Flyx), "and one that failed waits");
+    s.apply(Msg::EngineUpdated(Kind::Flyx, Ok("flyx-2".into())), now);
+    assert_eq!(fetched(&jobs), None);
     running(&mut s, "A", now);
     s.prefs.auto_update = true;
-    s.apply(found("9.0.0"), now);
-    assert!(jobs.is_empty(), "a model is in use");
+    s.apply(found(Kind::Llama, true), now);
+    assert_eq!(fetched(&jobs), None, "a model is in use");
     s.run = Run::Idle;
-    s.show_page(Page::Add);
-    s.apply(Msg::Looked(Err("offline".into())), now);
-    assert!(jobs.is_empty(), "a model is being chosen");
-    s.show_page(Page::Home);
-    s.picker.open();
-    s.apply(Msg::Looked(Err("offline".into())), now);
-    assert!(jobs.is_empty(), "the list of models is open");
-    s.picker.close();
-    s.apply(Msg::Looked(Err("offline".into())), now);
-    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.0"));
-    // one that fails is left to the button, a newer one is not
-    s.apply(Msg::UpdateStarted(Err("the disk is full".into())), now);
-    s.apply(found("9.0.0"), now);
-    assert!(jobs.is_empty() && s.can_update());
-    s.apply(found("9.0.1"), now);
-    assert!(matches!(&jobs.take()[..], [Job::Update(to)] if to.version == "9.0.1"));
+    s.apply(found(Kind::Llama, false), now);
+    assert_eq!(fetched(&jobs), None, "it was chosen by hand");
+    s.apply(found(Kind::Llama, true), now);
+    assert_eq!(fetched(&jobs), Some(Kind::Llama), "the next look tries again");
+    s.apply(Msg::EngineUpdated(Kind::Llama, Ok("b2".into())), now);
+    assert!(jobs.is_empty() && s.can_update(), "ember itself waits for the press");
 }
 
 #[test]
 fn nothing_begins_while_ember_updates_itself() {
     let (mut s, jobs, now) = app();
     running(&mut s, "A", now);
-    s.apply(Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due: true }))), now);
+    s.apply(Msg::EngineLooked(Kind::Llama, Ok(Some(Newer { tag: "b2".into(), due: true, unasked: false }))), now);
     s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
     s.press_update();
     assert!(matches!(&jobs.take()[..], [Job::Update(_)]));
@@ -118,15 +124,6 @@ fn nothing_begins_while_ember_updates_itself() {
     s.update_engine(Kind::Llama);
     assert!(jobs.is_empty(), "the setup would cut it off");
     assert!(s.notice.as_deref().is_some_and(|n| n.contains("updating itself")));
-}
-
-#[test]
-fn a_version_that_was_installed_and_is_still_offered_is_not_installed_again_unasked() {
-    let (mut s, jobs, now) = app();
-    let prefs = Prefs { auto_update: true, ..Prefs::default() };
-    s.apply(Msg::Snapshot(Box::new(Snapshot { prefs, installed: Some("9.0.0".into()), ..snapshot(None) })), now);
-    s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);
-    assert!(!jobs.take().iter().any(|job| matches!(job, Job::Update(_))));
 }
 
 /// The owner on 2026-12-30: "a dot on the gear icon when an update regardless".
@@ -140,8 +137,9 @@ fn the_gear_has_a_dot_while_anything_newer_waits() {
         rt.frame(1.0 / 60.0);
         rt.find("update-dot").is_some()
     };
-    let engine =
-        |kind, newer: Option<&str>| Msg::EngineLooked(kind, Ok(newer.map(|tag| Newer { tag: tag.into(), due: false })));
+    let engine = |kind, newer: Option<&str>| {
+        Msg::EngineLooked(kind, Ok(newer.map(|tag| Newer { tag: tag.into(), due: false, unasked: false })))
+    };
     assert!(!dot(Msg::Looked(Ok(None))));
     for kind in [Kind::Llama, Kind::Flyx] {
         assert!(dot(engine(kind, Some("b2"))));
@@ -153,7 +151,7 @@ fn the_gear_has_a_dot_while_anything_newer_waits() {
 #[test]
 fn an_update_waits_for_an_engine_that_is_being_fetched() {
     let (mut s, jobs, now) = app();
-    s.apply(Msg::EngineLooked(Kind::Flyx, Ok(Some(Newer { tag: "v2".into(), due: true }))), now);
+    s.apply(Msg::EngineLooked(Kind::Flyx, Ok(Some(Newer { tag: "v2".into(), due: true, unasked: false }))), now);
     s.update_engine(Kind::Flyx);
     jobs.take();
     s.apply(Msg::Looked(Ok(Some(Release::sample("9.0.0")))), now);

@@ -5,7 +5,7 @@ use crate::events::{Cancel, Event, Step};
 use crate::github::{self, Release};
 use crate::paths::{self, Config, EngineEntry, Kind};
 use crate::run::now_unix;
-use crate::{download, gpu, http};
+use crate::{download, gpu, http, server};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
@@ -317,6 +317,8 @@ pub struct Newer {
     /// The one in use is old enough to say so outside the settings. llama.cpp publishes dozens of builds
     /// a day, so there is nearly always a newer one.
     pub due: bool,
+    /// ember may take it without being asked, when that is switched on.
+    pub unasked: bool,
 }
 
 /// After this long a newer engine is proposed.
@@ -330,21 +332,64 @@ fn number(tag: &str) -> Option<semver::Version> {
     }
 }
 
+/// Whether `newest` would only go on with what ember picked. An older build, or one for another backend, was
+/// chosen by the user, and one that did not run here would not run the next time.
+fn goes_on(cfg: &Config, (name, engine): (&str, &EngineEntry), opts: &InstallOpts, newest: &str, label: &str) -> bool {
+    let newer_here = |e: &EngineEntry| e.kind == engine.kind && number(&e.tag) > number(&engine.tag);
+    name == opts.name(&engine.tag, label)
+        && !cfg.engines.values().any(newer_here)
+        && cfg.broken_engine.as_ref() != Some(&opts.name(newest, label))
+}
+
 fn newer_than(engine: &EngineEntry, newest: &str, now: u64) -> Option<Newer> {
     // llama.cpp has a new build every hour or so, FLYX a version every few weeks
     let due = engine.kind == Kind::Flyx || now.saturating_sub(engine.fetched_unix) >= DUE_SECONDS;
-    (newest.starts_with('b') == engine.tag.starts_with('b') && number(newest)? > number(&engine.tag)?)
-        .then(|| Newer { tag: newest.to_string(), due })
+    (newest.starts_with('b') == engine.tag.starts_with('b') && number(newest)? > number(&engine.tag)?).then(|| Newer {
+        tag: newest.to_string(),
+        due,
+        unasked: false,
+    })
 }
 
 /// Asks GitHub for a build newer than the engine of this kind that is in use.
 pub fn newer(cfg: &Config, kind: Kind) -> Result<Option<Newer>> {
-    let Some((_, engine)) = cfg.engine_of(kind) else { return Ok(None) };
+    let Some((name, engine)) = cfg.engine_of(kind) else { return Ok(None) };
     if engine.source != kind.repo() {
         bail!("this engine did not come from {}, so ember does not know what is newer", kind.repo());
     }
-    let newest = InstallOpts::of(kind).newest()?;
-    Ok(newer_than(engine, &newest.tag, now_unix()))
+    let opts = InstallOpts::of(kind);
+    let newest = opts.newest()?;
+    let label = opts.pick(&newest).map_or_default(|picked| picked.label);
+    let found = newer_than(engine, &newest.tag, now_unix());
+    Ok(found.map(|n| Newer { unasked: n.due && goes_on(cfg, (name, engine), &opts, &n.tag, &label), ..n }))
+}
+
+/// Fetches the newest engine of this kind. After one that nobody asked for, what earlier ones of those brought
+/// is deleted, except the engine that was in use until now.
+pub fn update(kind: Kind, unasked: bool, on: &dyn Fn(Event)) -> Result<String> {
+    let mut cfg = Config::load()?;
+    let before = cfg.engine_of(kind).map(|(name, _)| name.clone());
+    let name = install(&mut cfg, &InstallOpts::of(kind), &Cancel::default(), on)?;
+    if unasked {
+        let running = server::running().map(|state| state.engine);
+        let kept = [Some(name.clone()), before, running];
+        clear_unasked(&mut cfg, kind, &name, &kept)?;
+    }
+    Ok(name)
+}
+
+/// Notes that `new` came unasked, and deletes the others that did, except those `kept`.
+fn clear_unasked(cfg: &mut Config, kind: Kind, new: &str, kept: &[Option<String>]) -> Result<()> {
+    *cfg = Config::update(|c| {
+        if let Some(engine) = c.engines.get_mut(new) {
+            engine.unasked = true;
+        }
+    })?;
+    let old = |(name, e): &(&String, &EngineEntry)| {
+        e.kind == kind && e.unasked && !kept.iter().flatten().any(|kept| kept == *name)
+    };
+    let old: Vec<String> = cfg.engines.iter().filter(old).map(|(name, _)| name.clone()).collect();
+    old.iter().try_for_each(|name| remove(cfg, name))
 }
 
 /// Download a build, unpack it, check that it runs and make it the active engine.
@@ -415,10 +460,18 @@ pub fn install(cfg: &mut Config, opts: &InstallOpts, cancel: &Cancel, on: &dyn F
         if fresh {
             // it would be found the next time and never fetched again
             std::fs::remove_dir_all(&dir).ok();
+            Config::update(|c| c.broken_engine = Some(name))?;
         }
         return Err(why);
     }
-    let entry = EngineEntry { kind: opts.kind, server, tag, source: opts.repo.clone(), fetched_unix: now_unix() };
+    let entry = EngineEntry {
+        kind: opts.kind,
+        server,
+        tag,
+        source: opts.repo.clone(),
+        fetched_unix: now_unix(),
+        unasked: false,
+    };
     *cfg = Config::update(|c| {
         c.engines.insert(name.clone(), entry);
         c.use_engine(opts.kind, Some(name.clone()));
@@ -441,7 +494,8 @@ pub fn add(cfg: &mut Config, path: &Path, name: Option<String>) -> Result<String
     });
     *cfg = Config::update(|c| {
         let kind = Kind::Llama;
-        let entry = EngineEntry { kind, server, tag: "local".into(), source: "local".into(), fetched_unix: 0 };
+        let entry =
+            EngineEntry { kind, server, tag: "local".into(), source: "local".into(), fetched_unix: 0, unasked: false };
         c.engines.insert(name.clone(), entry);
         c.engine = Some(name.clone());
     })?;
@@ -501,6 +555,7 @@ mod tests {
             tag: "b9999".into(),
             source: DEFAULT_REPO.into(),
             fetched_unix: 1_000_000,
+            unasked: false,
         };
         let found = |tag: &str, days: u64| newer_than(&engine, tag, 1_000_000 + days * 86_400).map(|n| n.due);
         assert_eq!(found("b9999", 30), None, "it was just updated");
@@ -510,6 +565,47 @@ mod tests {
         assert_eq!(found("v2.0.0", 30), None);
         let flyx = EngineEntry { kind: Kind::Flyx, tag: "v0.4.9".into(), ..engine.clone() };
         assert!(newer_than(&flyx, "v0.4.10", 0).is_some() && newer_than(&flyx, "v0.4.9", 0).is_none());
+    }
+
+    fn build(tag: &str) -> EngineEntry {
+        let server = paths::engines_dir().join(format!("{tag}-cuda13.5")).join("llama-server");
+        let source = DEFAULT_REPO.into();
+        EngineEntry { kind: Kind::Llama, server, tag: tag.into(), source, fetched_unix: 0, unasked: true }
+    }
+
+    #[test]
+    fn an_engine_somebody_chose_by_hand_is_not_updated_unasked() {
+        let opts = InstallOpts::of(Kind::Llama);
+        let mut cfg = Config::default();
+        let mut may = |name: &str, tag: &str, more: &[&str], broken: Option<&str>| {
+            cfg.engines = more.iter().map(|tag| (format!("{tag}-cuda13.5"), build(tag))).collect();
+            cfg.broken_engine = broken.map(String::from);
+            goes_on(&cfg, (name, &build(tag)), &opts, "b30", "cuda13.5")
+        };
+        assert!(may("b20-cuda13.5", "b20", &["b10", "b20"], None));
+        assert!(!may("b20-cuda12.4", "b20", &[], None), "made for an older driver");
+        assert!(!may("b10-cuda13.5", "b10", &["b10", "b20"], None), "the user went back to it");
+        assert!(!may("b20-cuda13.5", "b20", &[], Some("b30-cuda13.5")), "it did not run here");
+    }
+
+    #[test]
+    fn engines_that_came_unasked_do_not_pile_up() {
+        let home = std::env::temp_dir().join(format!("ember-unasked-{}", std::process::id()));
+        paths::test_home::set(Some(home.clone()));
+        let name = |tag: &str| format!("{tag}-cuda13.5");
+        let mut cfg = Config::update(|c| {
+            for tag in ["b1", "b2", "b3", "b4"] {
+                std::fs::create_dir_all(build(tag).server.parent().unwrap()).unwrap();
+                c.engines.insert(name(tag), EngineEntry { unasked: tag != "b1" && tag != "b4", ..build(tag) });
+            }
+            c.engine = Some(name("b4"));
+        })
+        .unwrap();
+        clear_unasked(&mut cfg, Kind::Llama, &name("b4"), &[Some(name("b4")), Some(name("b3")), None]).unwrap();
+        assert_eq!(cfg.engines.keys().collect::<Vec<_>>(), ["b1-cuda13.5", "b3-cuda13.5", "b4-cuda13.5"]);
+        assert!(cfg.engines[&name("b4")].unasked && !paths::engines_dir().join(name("b2")).exists());
+        std::fs::remove_dir_all(home).unwrap();
+        paths::test_home::set(None);
     }
 
     #[test]
@@ -538,8 +634,14 @@ mod tests {
     fn removing_an_engine_deletes_only_its_own_folder() {
         let home = std::env::temp_dir().join(format!("ember-remove-engine-{}", std::process::id()));
         paths::test_home::set(Some(home.clone()));
-        let entry =
-            |server| EngineEntry { kind: Kind::Llama, server, tag: "t".into(), source: "s".into(), fetched_unix: 0 };
+        let entry = |server| EngineEntry {
+            kind: Kind::Llama,
+            server,
+            tag: "t".into(),
+            source: "s".into(),
+            fetched_unix: 0,
+            unasked: false,
+        };
         let own = paths::engines_dir().join("b1-cuda");
         std::fs::create_dir_all(&own).unwrap();
         let mut cfg = Config::update(|c| {

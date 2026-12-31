@@ -171,6 +171,9 @@ pub struct EngineEntry {
     /// When it was downloaded. For one from before this was noted it counts from now.
     #[serde(default = "crate::run::now_unix")]
     pub fetched_unix: u64,
+    /// An automatic update brought it, so a later one may delete it.
+    #[serde(default)]
+    pub unasked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -243,10 +246,10 @@ pub struct Config {
     /// The most GPU memory (MiB) a model may take. None: all that is free.
     pub vram_cap_mib: Option<u64>,
     pub defaults: Defaults,
-    /// The window installs a newer ember without being asked.
+    /// The window fetches newer engines without being asked. Never a newer ember.
     pub auto_update: bool,
-    /// The version of ember that was last installed over an older one.
-    pub installed: Option<String>,
+    /// The last engine that was downloaded and did not run here.
+    pub broken_engine: Option<String>,
     /// False in a config from before models had defaults to follow: see `models::settle_old`.
     #[serde(default)]
     pub settled: bool,
@@ -268,7 +271,7 @@ impl Default for Config {
             vram_cap_mib: None,
             defaults: Defaults::default(),
             auto_update: false,
-            installed: None,
+            broken_engine: None,
             settled: true,
             min_ctx: 16384,
             gpu_index: 0,

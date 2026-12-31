@@ -159,7 +159,7 @@ fn notice(s: &mut AppState) {
     idle(s);
     s.notice = Some("Stopped. 13.8 GB of GPU memory is free again.".into());
     // not old enough for the title bar: only the dot on the gear says it
-    s.llama.update = Update::Ready(Newer { tag: "b13810".into(), due: false });
+    s.llama.update = Update::Ready(Newer { tag: "b13810".into(), due: false, unasked: false });
 }
 
 fn fetching(s: &mut AppState) {
@@ -462,8 +462,8 @@ fn settings_limit(s: &mut AppState) {
     s.prefs.defaults = Defaults { ctx: Some(32_768), images: false, drafter: true, engine: Choice::Auto };
     s.update = Update::Newest;
     s.flyx.name = Some(FLYX.into());
-    s.flyx.update = Update::Ready(Newer { tag: "v0.4.4".into(), due: true });
-    s.llama.update = Update::Fetching { to: Newer { tag: "b13810".into(), due: true }, percent: 42 };
+    s.flyx.update = Update::Ready(Newer { tag: "v0.4.4".into(), due: true, unasked: false });
+    s.llama.update = Update::Fetching { to: Newer { tag: "b13810".into(), due: true, unasked: false }, percent: 42 };
 }
 
 /// A model with a context and a drafter setting of its own.

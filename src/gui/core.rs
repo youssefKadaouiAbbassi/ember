@@ -75,7 +75,7 @@ pub struct Prefs {
     pub vram_cap_mib: Option<u64>,
     /// What stays free on the card for other programs.
     pub safety_mib: u64,
-    /// A newer ember is installed without being asked.
+    /// Newer engines are fetched without being asked.
     pub auto_update: bool,
     /// Where downloads go. Only shown.
     pub models_dir: PathBuf,
@@ -112,8 +112,6 @@ pub struct Snapshot {
     pub running: Option<State>,
     pub prefs: Prefs,
     pub ram: Ram,
-    /// The version of ember that was last installed over an older one.
-    pub installed: Option<String>,
     /// A download that was started and never finished, with the bytes that already arrived.
     pub pending: Option<(Pending, u64)>,
 }
@@ -148,8 +146,8 @@ pub trait Core: Send + Sync {
     fn compare_again(&self, model: &str) -> Result<()>;
     /// An engine newer than the one of its kind that is in use.
     fn newer_engine(&self, kind: Kind) -> Result<Option<Newer>>;
-    /// Fetches the newest engine of its kind and returns its name.
-    fn update_engine(&self, kind: Kind, on: &dyn Fn(Event)) -> Result<String>;
+    /// Fetches the newest engine of its kind and returns its name. `unasked`: an automatic update.
+    fn update_engine(&self, kind: Kind, unasked: bool, on: &dyn Fn(Event)) -> Result<String>;
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()>;
     /// Unregisters a model. Its files are deleted only when asked, and only from ember's own folder.
     fn remove(&self, model: &str, delete_files: bool) -> Result<()>;
@@ -262,7 +260,6 @@ impl Core for RealCore {
                 models_dir: paths::models_dir(),
             },
             ram: gpu::ram(),
-            installed: cfg.installed,
             pending: Pending::load().map(|p| {
                 let arrived = p.arrived();
                 (p, arrived)
@@ -328,8 +325,8 @@ impl Core for RealCore {
         engine::newer(&Config::load()?, kind)
     }
 
-    fn update_engine(&self, kind: Kind, on: &dyn Fn(Event)) -> Result<String> {
-        engine::install(&mut Config::load()?, &engine::InstallOpts::of(kind), &Cancel::default(), on)
+    fn update_engine(&self, kind: Kind, unasked: bool, on: &dyn Fn(Event)) -> Result<String> {
+        engine::update(kind, unasked, on)
     }
 
     fn remember_speed(&self, model: &str, tps: f64) -> Result<()> {
