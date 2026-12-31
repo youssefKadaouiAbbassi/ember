@@ -175,6 +175,16 @@ a setup that does not work is not run for ever. Engines are left out on purpose 
 `has_update`: also for a llama.cpp the title bar does not offer yet, so it is there on most days. Tried with a copy that called itself alpha.18 and
 took the published alpha.19 on Linux; not tried on Windows or a Mac.
 
+alpha.21 (branch `no-debt`): the audit of 2026-12-30, `docs/superpowers/plans/2026-12-30-no-debt.md`: 21 bugs, rustls, NVML, downloads
+over eight connections, a newer Rune, `opt-level = 3`. The owner: "size doesn't really matter what matters is performance". The Windows setup
+is ember itself under another name; `scripts/smoke-setup.sh` updates the published release with it on GitHub's machine. Never tried: "Best
+drafter" on Windows with an NVIDIA card (black console windows), AMD and Intel cards, a Mac by hand, the drafter search on a model with a
+drafter inside. With two NVIDIA cards "it fits" can be wrong (`docs/install.md`, `gpu_index`).
+
+Signing is parked, the owner's word of 2026-12-31 ("No signing for now but keep the code and all"): updates signed with minisign are finished on
+the branch `signed-updates`, which compiles once the owner has made `minisign.pub`; its `HANDOFF.signed-updates.md` says how to go on. Windows
+through SignPath: `docs/superpowers/plans/2026-12-30-signing.md`.
+
 Things learnt: stop needs `server::reap` (20 s hang without it). A window fully covered on Wayland gets no frames.
 `release_gpu_when_closed` is on since Rune `5f6a44be`; the one before crashed in the tray with it. Sizes are GiB written "GB".
 Remove deletes files only when asked, only under ember's `models/`, never a file another model uses.
