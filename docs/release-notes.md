@@ -20,7 +20,6 @@ New in this version:
 - **A smoother window.** It draws about twice as fast.
 - **No graphics memory in the tray.** Close the window while a model runs, and ember gives back the bit of graphics memory its own window took.
 - **Your comments stay in opencode's settings** when ember adds a model there.
-- **Smaller setup for Windows.**
 - **Better drafter search.** "Best drafter" also compares with a drafter that is built into the model.
 
 Fixed, among others:
